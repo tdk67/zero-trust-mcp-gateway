@@ -1,0 +1,9 @@
+# Conformance-only override for T-02c (before tickets-api is implemented in T-04).
+services:
+  tickets-api:
+    image: traefik/whoami:v1.10
+    command: ["--port", "8001"]
+    build: !reset null
+    depends_on: !reset {}
+    volumes: !reset []
+    environment: !reset {}

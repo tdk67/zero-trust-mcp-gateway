@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import stat
 from pathlib import Path
 
@@ -49,13 +50,15 @@ def test_provision_all_default_syncs_secrets_orders_wrapping_last_and_is_idempot
     bao = FakeOpenBaoAdminClient(timeline=timeline)
     kc = FakeKeycloakAdminSyncClient(timeline=timeline)
     secrets_dir = tmp_path / "openbao-secrets"
+    pg_pw = secrets.token_urlsafe(16)
+    demo_pw = secrets.token_urlsafe(16)
 
     summary = provision_all(
         openbao=bao,
         keycloak=kc,
         cfg=cfg,
-        postgres_password="pg-test-password",
-        demo_user_password="demo-test-password",
+        postgres_password=pg_pw,
+        demo_user_password=demo_pw,
         secrets_dir=secrets_dir,
     )
 
@@ -75,7 +78,7 @@ def test_provision_all_default_syncs_secrets_orders_wrapping_last_and_is_idempot
     # Local demo user passwords pushed for non-lab users only
     assert set(kc.user_passwords.keys()) == {"alice", "charlie", "diana", "bob"}
     assert "lab-admin" not in kc.user_passwords
-    assert all(pw == "demo-test-password" for pw in kc.user_passwords.values())
+    assert all(pw == demo_pw for pw in kc.user_passwords.values())
 
     # Wrapped secret_id files written for all 5 services (no tester in default profile)
     expected_services = {"web-bff", "ai-agent", "mcp-gateway", "tickets-mcp-server", "tickets-api"}
@@ -111,8 +114,8 @@ def test_provision_all_default_syncs_secrets_orders_wrapping_last_and_is_idempot
         openbao=bao,
         keycloak=kc,
         cfg=cfg,
-        postgres_password="pg-test-password",
-        demo_user_password="demo-test-password",
+        postgres_password=pg_pw,
+        demo_user_password=demo_pw,
         secrets_dir=secrets_dir,
     )
     assert kc.client_secrets == first_secrets
@@ -130,8 +133,8 @@ def test_provision_all_test_profile_includes_lab_entities_and_unwrapped_tester(
         openbao=bao,
         keycloak=kc,
         cfg=cfg,
-        postgres_password="pg-test-password",
-        demo_user_password="demo-test-password",
+        postgres_password=secrets.token_urlsafe(16),
+        demo_user_password=secrets.token_urlsafe(16),
         secrets_dir=secrets_dir,
     )
 
@@ -161,15 +164,17 @@ def test_cli_main_fails_fast_on_missing_env_and_uses_explicit_cli_flags(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    root_tok = secrets.token_urlsafe(16)
+    pg_pw = secrets.token_urlsafe(16)
     monkeypatch.delenv("KEYCLOAK_ADMIN_PASSWORD", raising=False)
     monkeypatch.delenv("LAB_DEMO_USER_PASSWORD", raising=False)
-    monkeypatch.setenv("OPENBAO_ROOT_TOKEN", "root-tok-secret")
-    monkeypatch.setenv("POSTGRES_PASSWORD", "pg-pw-secret")
+    monkeypatch.setenv("OPENBAO_ROOT_TOKEN", root_tok)
+    monkeypatch.setenv("POSTGRES_PASSWORD", pg_pw)
 
     with pytest.raises(ValidationError) as exc_info:
         main(["--profile", "default"])
-    assert "root-tok-secret" not in str(exc_info.value)
-    assert "pg-pw-secret" not in str(exc_info.value)
+    assert root_tok not in str(exc_info.value)
+    assert pg_pw not in str(exc_info.value)
 
     seen_urls: dict[str, str] = {}
 
@@ -200,8 +205,8 @@ def test_cli_main_fails_fast_on_missing_env_and_uses_explicit_cli_flags(
     monkeypatch.setattr(openbao_init, "HttpOpenBaoAdminClient", StubBao)
     monkeypatch.setattr(openbao_init, "HttpKeycloakAdminSyncClient", StubKc)
     monkeypatch.setenv("OPENBAO_URL", "http://should-be-ignored:9999")
-    monkeypatch.setenv("KEYCLOAK_ADMIN_PASSWORD", "kc-admin-pw")
-    monkeypatch.setenv("LAB_DEMO_USER_PASSWORD", "demo-pw")
+    monkeypatch.setenv("KEYCLOAK_ADMIN_PASSWORD", secrets.token_urlsafe(16))
+    monkeypatch.setenv("LAB_DEMO_USER_PASSWORD", secrets.token_urlsafe(16))
 
     secrets_dir = tmp_path / "cli-secrets"
     rc = main(
@@ -222,3 +227,30 @@ def test_cli_main_fails_fast_on_missing_env_and_uses_explicit_cli_flags(
         "keycloak_url": "http://127.0.0.1:8080",
     }
     assert (secrets_dir / "tester" / "approle.json").exists()
+
+    exec_calls: list[tuple[str, list[str], dict[str, str]]] = []
+
+    def _fake_execvpe(file: str, argv_list: list[str], env_map: dict[str, str]) -> None:
+        exec_calls.append((file, argv_list, dict(env_map)))
+
+    monkeypatch.setattr(os, "execvpe", _fake_execvpe)
+    ready_file = tmp_path / "openbao-init.ready"
+    rc_hold = main(
+        [
+            "--profile",
+            "test",
+            "--openbao-url",
+            "http://127.0.0.1:8200",
+            "--keycloak-url",
+            "http://127.0.0.1:8080",
+            "--secrets-dir",
+            str(secrets_dir),
+            "--hold-ready-file",
+            str(ready_file),
+        ]
+    )
+    assert rc_hold == 0
+    assert ready_file.read_text(encoding="utf-8") == "ready\n"
+    assert len(exec_calls) == 1
+    assert exec_calls[0][2] == {}
+    assert "signal.pause()" in " ".join(exec_calls[0][1])

@@ -702,6 +702,23 @@ def provision_all(
     return {"synced": synced, "delivered": {k: str(v) for k, v in delivered.items()}}
 
 
+def _hold_tmpfs_mounts(ready_file: Path) -> None:
+    """Mark readiness and replace process with an env-scrubbed pause holder for tmpfs mounts."""
+    ready_file.parent.mkdir(parents=True, exist_ok=True)
+    ready_file.write_text("ready\n", encoding="utf-8")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execvpe(
+        sys.executable,
+        [
+            sys.executable,
+            "-c",
+            "import signal, sys; signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); signal.pause()",
+        ],
+        {},
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -729,6 +746,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Only provision OpenBao core mounts, keys, DB roles, policies, and AppRoles (skip Keycloak sync and secret_id delivery).",
     )
+    parser.add_argument(
+        "--hold-ready-file",
+        default=None,
+        help="Optional path to touch after provisioning before exec-ing into an env-scrubbed pause holder to pin tmpfs mounts.",
+    )
     args = parser.parse_args(argv)
 
     cfg = load_config(profile=args.profile)
@@ -736,6 +758,7 @@ def main(argv: list[str] | None = None) -> int:
         ("--openbao-url", args.openbao_url),
         ("--keycloak-url", args.keycloak_url),
         ("--secrets-dir", args.secrets_dir),
+        ("--hold-ready-file", args.hold_ready_file),
     ):
         if raw_val is not None and not raw_val.strip():
             raise ValueError(f"{flag_name} must be non-empty when provided")
@@ -785,6 +808,8 @@ def main(argv: list[str] | None = None) -> int:
         f"clients={len(summary['synced']['clients'])}, users={len(summary['synced']['users'])}, "
         f"approles={len(summary['delivered'])})."
     )
+    if args.hold_ready_file is not None:
+        _hold_tmpfs_mounts(Path(args.hold_ready_file.strip()))
     return 0
 
 

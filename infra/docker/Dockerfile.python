@@ -1,0 +1,65 @@
+# Shared multi-stage Python 3.12 + uv runtime and tester image (non-root UID 1000).
+
+FROM python:3.12-slim AS base
+
+COPY --from=ghcr.io/astral-sh/uv:0.8.15 /uv /usr/local/bin/uv
+
+RUN groupadd --gid 1000 appuser \
+    && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin appuser \
+    && mkdir -p /app /run/openbao-secrets \
+    && chown -R appuser:appuser /app /run/openbao-secrets
+
+WORKDIR /app
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_PROJECT_ENVIRONMENT=/app/.venv \
+    VIRTUAL_ENV=/app/.venv \
+    UV_CACHE_DIR=/tmp/uv-cache \
+    PATH="/app/.venv/bin:$PATH"
+
+
+FROM base AS runtime
+
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project \
+    && rm -rf /tmp/uv-cache \
+    && mkdir -p /tmp/uv-cache \
+    && chown appuser:appuser /tmp/uv-cache
+
+COPY config.json ./
+COPY src/ ./src/
+COPY scripts/ ./scripts/
+COPY tests/__init__.py ./tests/__init__.py
+COPY tests/support/ ./tests/support/
+
+RUN chown -R appuser:appuser /app
+
+ENV UV_NO_SYNC=1 \
+    UV_OFFLINE=1
+
+USER appuser
+
+
+FROM base AS tester
+
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-install-project \
+    && rm -rf /tmp/uv-cache \
+    && mkdir -p /tmp/uv-cache \
+    && chown appuser:appuser /tmp/uv-cache
+
+COPY config.json ./
+COPY src/ ./src/
+COPY scripts/ ./scripts/
+COPY infra/ ./infra/
+COPY tests/ ./tests/
+
+RUN chown -R appuser:appuser /app
+
+ENV UV_NO_SYNC=1 \
+    UV_OFFLINE=1
+
+USER appuser
+
+ENTRYPOINT ["python", "-m", "tests.support.tester_entrypoint"]

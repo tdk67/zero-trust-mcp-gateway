@@ -23,7 +23,7 @@
 │   ├── reset_lab.py
 │   └── secret_scan.py
 ├── infra/
-│   ├── docker/Dockerfile.python
+│   ├── docker/ (Dockerfile.python, Dockerfile.keycloak)
 │   ├── postgres/init-dbs.sql
 │   ├── keycloak/ (realm-export.json, realm-export.test.json)
 │   └── apisix/ (config.yaml, apisix.yaml, apisix.test.yaml)
@@ -156,12 +156,12 @@ flowchart TD
 - **Definition of Done:** Complete Secret Inventory (`DESIGN §6.2`) provisioning script verified against live `postgres`, `openbao` (dev mode), and `keycloak`.
 
 #### `T-02c` — Shared Python Dockerfile, Hardened 12-Network `docker-compose.yml` & `tester` Conformance Gate
-- **Estimate:** `4h`
+- **Estimate:** `4h` *(Complete — `87.6s` cold boot `<= 120s`, `10/10` conformance + `3/3` repeat `tester` run)*
 - **Dependencies:** `T-02b-2`
 - **Traces To:** `FR-4, NFR-1, NFR-3` / `DESIGN §2.1–2.4, §8.1`
-- **Scope:** `infra/docker/Dockerfile.python`, `docker-compose.yml`, `tests/support/tester_entrypoint.py`, `tests/integration/test_harness_smoke.py`, `tests/integration/test_realm_conformance.py`
+- **Scope:** `infra/docker/Dockerfile.python`, `infra/docker/Dockerfile.keycloak`, `docker-compose.yml`, `docker-compose.test.yml`, `tests/support/tester_entrypoint.py`, `tests/integration/conftest.py`, `tests/integration/compose.conformance.yml`, `tests/integration/test_harness_smoke.py`, `tests/integration/test_realm_conformance.py`, `tests/unit/test_compose_and_forwarder.py`
 - **Pre-Task Check (Fails Before):** `docker compose config --quiet` fails (missing `docker-compose.yml`).
-- **Post-Task Verification:** `docker compose config --quiet` passes (`exit 0`); `openbao-init` depends on `keycloak` healthy and writes wrapped files last, while runtime services `depends_on: openbao-init: service_completed_successfully` and unwrap as their first startup step; `docker compose up -d postgres mailpit keycloak openbao openbao-init apisix` converges healthy in `<= 120s`; `docker compose run --rm tester uv run pytest tests/integration/test_harness_smoke.py tests/integration/test_realm_conformance.py -v` passes (`exit 0`): proves `tester` loopback forwarders (`127.0.0.1:{8080,3000,8025}`) + PKCE + Mailpit smoke, live Postgres `has_database_privilege` isolation (including `postgres` maintenance DB denied to dynamic roles), all Spike 0A/0B assertions against the shipping `test`-profile realm & APISIX config (`spike_config.json` frozen as historical once green), and APISIX route matching (`POST /api/v1/tickets/:ticket_id/triage` -> `tickets:triage`, `POST /api/v1/tickets/:ticket_id/refund` -> `tickets:refund`, `GET /api/v1/tickets/mine` vs `GET /api/v1/tickets/:ticket_id`, `DELETE /api/v1/tickets/:ticket_id`, and `DELETE /api/v1/tickets/T-1/triage` -> `404`).
+- **Post-Task Verification:** `docker compose config --quiet` and `docker compose -f docker-compose.yml -f docker-compose.test.yml config --quiet` pass (`exit 0`); `openbao-init` depends on `keycloak` healthy, writes wrapped files last, touches `/tmp/openbao-init.ready`, and `execve`s with an empty env `{}` into an idle pause holder to pin the `tmpfs` mounts in RAM, while runtime services `depends_on: openbao-init: service_healthy` and unwrap as their first startup step; `docker compose -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml up -d --wait postgres mailpit keycloak openbao openbao-init tickets-api apisix` converges healthy in `<= 120s`; `docker compose -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml run --rm tester uv run pytest tests/integration/test_harness_smoke.py tests/integration/test_realm_conformance.py -v` passes (`exit 0`, including repeated `tester` runs): proves `tester` loopback forwarders (`127.0.0.1:{8080,3000,8025}`) + PKCE + Mailpit smoke, live Postgres `has_database_privilege` isolation (including `postgres` maintenance DB denied to dynamic roles), all Spike 0A/0B assertions against the shipping `test`-profile realm & APISIX config (`spike_config.json` frozen as historical once green), and APISIX route matching (`POST /api/v1/tickets/:ticket_id/triage` -> `tickets:triage`, `POST /api/v1/tickets/:ticket_id/refund` -> `tickets:refund`, `GET /api/v1/tickets/mine` vs `GET /api/v1/tickets/:ticket_id`, `DELETE /api/v1/tickets/:ticket_id`, and `DELETE /api/v1/tickets/T-1/triage` -> `404`).
 - **Definition of Done:** Hardened base infrastructure stack, `tester` loopback forwarders, Postgres DB isolation checks, and shipping-realm conformance suite pass within budget.
 
 #### `T-03a` — Shared `jwt_auth.py` (JWKS, `ClockPort`, `roles ∩ scopes`) & `openbao_client.py`

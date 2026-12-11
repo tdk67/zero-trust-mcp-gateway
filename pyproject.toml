@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Zero-Trust Access Control Lab for AI Agents over MCP"
 requires-python = ">=3.12"
 dependencies = [
+    "asyncpg>=0.30.0",
     "cryptography>=44.0.0",
     "httpx>=0.28.1",
     "pydantic>=2.10.0",
@@ -19,7 +20,10 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests/unit"]
 pythonpath = ["."]
-markers = ["spike: Phase 0 live infrastructure spike tests"]
+markers = [
+    "spike: Phase 0 live infrastructure spike tests",
+    "integration: Tier 2 full-stack integration tests running inside tester container",
+]
 addopts = "-m 'not spike'"

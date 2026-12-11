@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import secrets
 from pathlib import Path
 from typing import Any
 
@@ -143,7 +144,8 @@ def test_postgres_init_sql_enforces_isolation_and_append_only_audit() -> None:
 def test_openbao_core_provisioning_default_and_idempotency() -> None:
     cfg = load_config(profile="default")
     fake = FakeOpenBaoAdminClient()
-    provision_openbao_core(fake, cfg, postgres_password="test-pg-pass-not-real")
+    pg_pw = secrets.token_urlsafe(16)
+    provision_openbao_core(fake, cfg, postgres_password=pg_pw)
 
     assert {"secret/", "transit/", "database/"} <= set(fake.mounts)
     assert "approle/" in fake.auth_methods
@@ -162,7 +164,7 @@ def test_openbao_core_provisioning_default_and_idempotency() -> None:
     assert len(hmac_hex) == 64
 
     # Idempotent re-run does not re-enable mounts/auth or overwrite existing HMAC key
-    provision_openbao_core(fake, cfg, postgres_password="test-pg-pass-not-real")
+    provision_openbao_core(fake, cfg, postgres_password=pg_pw)
     assert len(fake.mount_calls) == 3
     assert len(fake.auth_calls) == 1
     assert fake.store["secret/data/audit/hmac-key"]["data"]["key_hex"] == hmac_hex
@@ -270,7 +272,7 @@ def test_openbao_core_provisioning_test_profile_adds_tester_role() -> None:
     cfg = load_config(profile="test")
     assert cfg.lab_mode is True
     fake = FakeOpenBaoAdminClient()
-    provision_openbao_core(fake, cfg, postgres_password="test-pg-pass-not-real")
+    provision_openbao_core(fake, cfg, postgres_password=secrets.token_urlsafe(16))
 
     tester_role = fake.store["auth/approle/role/tester-role"]
     assert tester_role["token_period"] == "180s"
@@ -293,7 +295,7 @@ def test_transit_key_type_mismatch_raises_value_error() -> None:
     fake.write("transit/keys/hitl-assertion", {"data": {"type": "ed25519"}})
 
     with pytest.raises(ValueError, match="mismatched|type"):
-        provision_openbao_core(fake, cfg, postgres_password="test-pg-pass-not-real")
+        provision_openbao_core(fake, cfg, postgres_password=secrets.token_urlsafe(16))
 
 
 def test_http_openbao_unwrap_data_raises_when_data_missing() -> None:

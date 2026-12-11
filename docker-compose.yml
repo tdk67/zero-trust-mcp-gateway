@@ -1,0 +1,410 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - ./infra/postgres/init-dbs.sql:/docker-entrypoint-initdb.d/01-init-dbs.sql:ro
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d tickets"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks:
+      - data
+
+  mailpit:
+    image: axllent/mailpit:v1.21.8
+    ports:
+      - "127.0.0.1:8025:8025"
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    networks:
+      - edge
+      - smtp
+
+  openbao:
+    image: ghcr.io/openbao/openbao:2.1.0
+    command: ["server", "-dev", "-dev-listen-address=0.0.0.0:8200"]
+    environment:
+      BAO_DEV_ROOT_TOKEN_ID: ${OPENBAO_ROOT_TOKEN}
+    cap_add:
+      - IPC_LOCK
+    healthcheck:
+      test: ["CMD", "bao", "status", "-address=http://127.0.0.1:8200"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks:
+      - data
+      - idp-edge
+      - idp-agent
+      - idp-mcp
+      - idp-backend
+
+  keycloak:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.keycloak
+    command: ["start", "--optimized", "--import-realm"]
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
+      KC_DB_USERNAME: postgres
+      KC_DB_PASSWORD: ${POSTGRES_PASSWORD}
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD}
+      KC_HOSTNAME: http://localhost:8080
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_HTTP_ENABLED: "true"
+      KC_HEALTH_ENABLED: "true"
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./infra/keycloak/realm-export.json:/opt/keycloak/data/import/realm-export.json:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "exec 3<>/dev/tcp/127.0.0.1/9000 && echo -e 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3",
+        ]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mailpit:
+        condition: service_healthy
+    networks:
+      - edge
+      - data
+      - idp-edge
+      - idp-agent
+      - idp-mcp
+      - idp-backend
+      - smtp
+
+  openbao-init:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.python
+      target: runtime
+    command: ["python", "scripts/openbao_init.py", "--hold-ready-file", "/tmp/openbao-init.ready"]
+    environment:
+      APP_PROFILE: default
+      OPENBAO_ROOT_TOKEN: ${OPENBAO_ROOT_TOKEN}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD}
+      LAB_DEMO_USER_PASSWORD: ${LAB_DEMO_USER_PASSWORD}
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/openbao-init.ready"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - secrets_web_bff:/run/openbao-secrets/web-bff:rw
+      - secrets_ai_agent:/run/openbao-secrets/ai-agent:rw
+      - secrets_mcp_gateway:/run/openbao-secrets/mcp-gateway:rw
+      - secrets_tickets_mcp:/run/openbao-secrets/tickets-mcp-server:rw
+      - secrets_tickets_api:/run/openbao-secrets/tickets-api:rw
+      - secrets_tester:/run/openbao-secrets/tester:rw
+    depends_on:
+      postgres:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+      openbao:
+        condition: service_healthy
+    networks:
+      - idp-edge
+
+  apisix:
+    image: apache/apisix:3.11.0-debian
+    environment:
+      APISIX_SESSION_SECRET: ${APISIX_SESSION_SECRET}
+    volumes:
+      - ./infra/apisix/config.yaml:/usr/local/apisix/conf/config.yaml:ro
+      - ./infra/apisix/apisix.yaml:/usr/local/apisix/conf/apisix.yaml:ro
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bash",
+          "-c",
+          "exec 3<>/dev/tcp/127.0.0.1/9080 && printf 'GET /api/v1/tickets HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q '401'",
+        ]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    depends_on:
+      keycloak:
+        condition: service_healthy
+    networks:
+      - api
+      - backend
+      - idp-backend
+
+  tickets-api:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.python
+      target: runtime
+    command: ["uvicorn", "src.tickets_api.main:app", "--host", "0.0.0.0", "--port", "8001"]
+    environment:
+      APP_PROFILE: default
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - secrets_tickets_api:/run/openbao-secrets:ro
+    depends_on:
+      openbao-init:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    networks:
+      - backend
+      - data
+      - idp-backend
+
+  tickets-mcp-server:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.python
+      target: runtime
+    command: ["uvicorn", "src.tickets_mcp_server.main:app", "--host", "0.0.0.0", "--port", "8002"]
+    environment:
+      APP_PROFILE: default
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - secrets_tickets_mcp:/run/openbao-secrets:ro
+    depends_on:
+      openbao-init:
+        condition: service_healthy
+      apisix:
+        condition: service_healthy
+    networks:
+      - mcp
+      - api
+      - idp-mcp
+
+  tickets-mcp-mutable:
+    profiles: ["test"]
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.python
+      target: runtime
+    command:
+      [
+        "uvicorn",
+        "src.tickets_mcp_server.main:create_mutable_app",
+        "--factory",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8003",
+      ]
+    environment:
+      APP_PROFILE: default
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      openbao-init:
+        condition: service_healthy
+    networks:
+      - mcp
+      - idp-mcp
+
+  mcp-gateway:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.python
+      target: runtime
+    command: ["uvicorn", "src.mcp_gateway.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      APP_PROFILE: default
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - secrets_mcp_gateway:/run/openbao-secrets:ro
+    depends_on:
+      openbao-init:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      tickets-mcp-server:
+        condition: service_started
+    networks:
+      - agent
+      - mcp
+      - data
+      - idp-mcp
+
+  ai-agent:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.python
+      target: runtime
+    command: ["uvicorn", "src.ai_agent.main:app", "--host", "0.0.0.0", "--port", "8004"]
+    environment:
+      APP_PROFILE: default
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - secrets_ai_agent:/run/openbao-secrets:ro
+    depends_on:
+      openbao-init:
+        condition: service_healthy
+      mcp-gateway:
+        condition: service_started
+    networks:
+      - agent
+      - idp-agent
+      - llm-egress
+
+  web-bff:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.python
+      target: runtime
+    command: ["uvicorn", "src.web_bff.main:app", "--host", "0.0.0.0", "--port", "8005"]
+    environment:
+      APP_PROFILE: default
+      BFF_SESSION_SECRET: ${BFF_SESSION_SECRET}
+    ports:
+      - "127.0.0.1:3000:8005"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - secrets_web_bff:/run/openbao-secrets:ro
+    depends_on:
+      openbao-init:
+        condition: service_healthy
+      apisix:
+        condition: service_healthy
+      mcp-gateway:
+        condition: service_started
+      ai-agent:
+        condition: service_started
+    networks:
+      - edge
+      - agent
+      - api
+      - idp-edge
+
+  tester:
+    profiles: ["test"]
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.python
+      target: tester
+    environment:
+      APP_PROFILE: test
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD}
+      LAB_DEMO_USER_PASSWORD: ${LAB_DEMO_USER_PASSWORD}
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - secrets_tester:/run/openbao-secrets:ro
+    depends_on:
+      openbao-init:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+      apisix:
+        condition: service_healthy
+    networks:
+      - edge
+      - agent
+      - mcp
+      - api
+      - backend
+      - data
+
+volumes:
+  pg_data:
+  secrets_web_bff:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,uid=1000,gid=1000,mode=0700"
+  secrets_ai_agent:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,uid=1000,gid=1000,mode=0700"
+  secrets_mcp_gateway:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,uid=1000,gid=1000,mode=0700"
+  secrets_tickets_mcp:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,uid=1000,gid=1000,mode=0700"
+  secrets_tickets_api:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,uid=1000,gid=1000,mode=0700"
+  secrets_tester:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,uid=1000,gid=1000,mode=0700"
+
+networks:
+  edge:
+    internal: false
+  agent:
+    internal: true
+  mcp:
+    internal: true
+  api:
+    internal: true
+  backend:
+    internal: true
+  data:
+    internal: true
+  idp-edge:
+    internal: true
+  idp-agent:
+    internal: true
+  idp-mcp:
+    internal: true
+  idp-backend:
+    internal: true
+  smtp:
+    internal: true
+  llm-egress:
+    internal: false

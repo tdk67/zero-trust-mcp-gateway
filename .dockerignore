@@ -1,0 +1,11 @@
+.git
+.githooks
+.venv
+.env
+.pytest_cache
+__pycache__
+*.pyc
+*.pyo
+reviews
+idea.txt
+tests/spikes/.generated

@@ -1,0 +1,41 @@
+services:
+  keycloak:
+    volumes: !override
+      - ./infra/keycloak/realm-export.test.json:/opt/keycloak/data/import/realm-export.test.json:ro
+
+  openbao-init:
+    environment:
+      APP_PROFILE: test
+
+  apisix:
+    volumes: !override
+      - ./infra/apisix/config.yaml:/usr/local/apisix/conf/config.yaml:ro
+      - ./infra/apisix/apisix.test.yaml:/usr/local/apisix/conf/apisix.yaml:ro
+
+  tickets-api:
+    environment:
+      APP_PROFILE: test
+
+  tickets-mcp-server:
+    environment:
+      APP_PROFILE: test
+
+  tickets-mcp-mutable:
+    environment:
+      APP_PROFILE: test
+
+  mcp-gateway:
+    environment:
+      APP_PROFILE: test
+
+  ai-agent:
+    environment:
+      APP_PROFILE: test
+
+  web-bff:
+    environment:
+      APP_PROFILE: test
+
+  tester:
+    environment:
+      APP_PROFILE: test

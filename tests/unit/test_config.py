@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, get_type_hints
@@ -201,14 +202,16 @@ def test_unknown_profile_raises_value_error() -> None:
 
 
 def test_validate_required_env_rejects_missing_or_blank_without_leaking_values() -> None:
-    secret_val = "SUPERSECRETVALUE123"
+    secret_val = secrets.token_urlsafe(16)
+    other_secret = secrets.token_urlsafe(16)
+    valid_pw = secrets.token_urlsafe(16)
     with pytest.raises(ValidationError) as exc_missing:
         validate_required_env(
             ["POSTGRES_PASSWORD", "OPENBAO_ROOT_TOKEN"],
-            env={"POSTGRES_PASSWORD": secret_val, "OTHER_SECRET": "ANOTHERSECRET999"},
+            env={"POSTGRES_PASSWORD": secret_val, "OTHER_SECRET": other_secret},
         )
     assert secret_val not in str(exc_missing.value)
-    assert "ANOTHERSECRET999" not in str(exc_missing.value)
+    assert other_secret not in str(exc_missing.value)
     assert "input_value=" not in str(exc_missing.value)
 
     with pytest.raises(ValidationError) as exc_blank:
@@ -219,8 +222,8 @@ def test_validate_required_env_rejects_missing_or_blank_without_leaking_values()
     assert secret_val not in str(exc_blank.value)
     assert "input_value=" not in str(exc_blank.value)
 
-    ok = validate_required_env(["POSTGRES_PASSWORD"], env={"POSTGRES_PASSWORD": "local-dev-pw"})
-    assert ok == {"POSTGRES_PASSWORD": "local-dev-pw"}
+    ok = validate_required_env(["POSTGRES_PASSWORD"], env={"POSTGRES_PASSWORD": valid_pw})
+    assert ok == {"POSTGRES_PASSWORD": valid_pw}
 
 
 def test_all_10_hexagonal_ports_dtos_and_clocks() -> None:
@@ -250,11 +253,17 @@ def test_all_10_hexagonal_ports_dtos_and_clocks() -> None:
     with pytest.raises(ValueError, match="timezone-aware"):
         FrozenClock(datetime(2026, 12, 11, 12, 0, 0))
 
-    lease = DbLease(username="v-role", password="pw", lease_id="database/creds/1", ttl_seconds=180)
+    lease = DbLease(
+        username="v-role",
+        password=secrets.token_urlsafe(12),
+        lease_id="database/creds/1",
+        ttl_seconds=180,
+    )
     assert lease.ttl_seconds == 180
 
+    tok_val = secrets.token_urlsafe(12)
     ex = ExchangedToken(
-        access_token="tok",
+        access_token=tok_val,
         expires_at=datetime(2026, 12, 11, 12, 5, 0, tzinfo=UTC),
         scope="tickets:read_all",
     )
@@ -262,7 +271,7 @@ def test_all_10_hexagonal_ports_dtos_and_clocks() -> None:
 
     with pytest.raises(ValidationError):
         ExchangedToken(
-            access_token="tok",
+            access_token=tok_val,
             expires_at=datetime(2026, 12, 11, 12, 5, 0),
             scope="tickets:read_all",
         )
@@ -287,8 +296,9 @@ def test_all_10_hexagonal_ports_dtos_and_clocks() -> None:
 
 
 def test_secret_scan_detects_violations_and_passes_on_repo(tmp_path: Path) -> None:
+    probe = lambda: secrets.token_hex(8)  # noqa: E731
     (tmp_path / ".gitignore").write_text(".env\n", encoding="utf-8")
-    (tmp_path / ".env.example").write_text("POSTGRES_PASSWORD=leaked\n", encoding="utf-8")
+    (tmp_path / ".env.example").write_text(f"POSTGRES_PASSWORD={probe()}\n", encoding="utf-8")
     (tmp_path / "bad.py").write_text(
         'KEY = "' + "-----BEGIN RSA " + 'PRIVATE KEY-----"\n'
         'PATH_STR = "' + "C:\\" + "Users\\alice\\proj" + '"\n',
@@ -300,7 +310,7 @@ def test_secret_scan_detects_violations_and_passes_on_repo(tmp_path: Path) -> No
                 "users": [
                     {
                         "username": "alice",
-                        "credentials": [{"type": "password", "value": "leaked-user-pass"}],
+                        "credentials": [{"type": "password", "value": probe()}],
                     }
                 ]
             },
@@ -309,15 +319,15 @@ def test_secret_scan_detects_violations_and_passes_on_repo(tmp_path: Path) -> No
         encoding="utf-8",
     )
     (tmp_path / "inline_secret.json").write_text(
-        '{"ok": 1, "secret": "inline-secret-value", "api_key": "inline-key"}\n',
+        json.dumps({"ok": 1, "secret": probe(), "api_key": probe()}) + "\n",
         encoding="utf-8",
     )
     (tmp_path / "inline_value.json").write_text(
-        '{"value": "leaked-cred", malformed_trailing\n',
+        f'{{"value": "{probe()}", malformed_trailing\n',
         encoding="utf-8",
     )
     (tmp_path / "extra_keys.yaml").write_text(
-        "secret_id: leaked-secret-id\ntoken: leaked-token\nprivate_key: leaked-pk\n",
+        f"secret_id: {probe()}\ntoken: {probe()}\nprivate_key: {probe()}\n",
         encoding="utf-8",
     )
     (tmp_path / "safe_apisix.yaml").write_text(

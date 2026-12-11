@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 from pathlib import Path
 from typing import Any
 
@@ -164,7 +165,7 @@ def test_shipping_realm_structural_parity_with_verified_spike_realm(
         "SPIKE_MCP_GW_SECRET",
         "SPIKE_TMCP_SECRET",
     ):
-        monkeypatch.setenv(env_name, "dummy-test-value")
+        monkeypatch.setenv(env_name, secrets.token_urlsafe(16))
 
     spike_cfg = load_spike_config()
     spike_realm: dict[str, Any] = build_spike_realm(spike_cfg)
