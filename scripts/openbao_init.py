@@ -1,26 +1,41 @@
-"""OpenBao core provisioning (T-02b-1): mounts, Transit ECDSA P-256, dynamic PG roles, policies, AppRoles."""
+"""OpenBao and Keycloak bootstrap provisioning (T-02b-1 + T-02b-2).
+
+Note: `OpenBaoAdminPort` and `KeycloakAdminSyncPort` are synchronous one-shot
+bootstrap ports for provisioning only, distinct from the async runtime ports
+in `src/shared/ports.py`.
+"""
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import secrets
 import sys
+import tempfile
+import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import httpx
+import jwt
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from src.shared.config import AppConfig, load_config, validate_required_env  # noqa: E402
+from src.shared.config import (  # noqa: E402
+    AppConfig,
+    ConfidentialOidcClientConfig,
+    load_config,
+    validate_required_env,
+)
 
 
 @runtime_checkable
 class OpenBaoAdminPort(Protocol):
-    """Minimal administrative boundary for provisioning OpenBao engines, policies, and AppRoles."""
+    """Synchronous bootstrap boundary for provisioning OpenBao engines, policies, and AppRoles."""
 
     def list_mounts(self) -> dict[str, Any]: ...
 
@@ -33,6 +48,138 @@ class OpenBaoAdminPort(Protocol):
     def write(self, path: str, payload: dict[str, Any]) -> None: ...
 
     def read(self, path: str) -> dict[str, Any] | None: ...
+
+    def read_role_id(self, approle_mount: str, role_name: str) -> str: ...
+
+    def create_secret_id(
+        self,
+        approle_mount: str,
+        role_name: str,
+        wrap_ttl_seconds: int | None = None,
+    ) -> str: ...
+
+
+@runtime_checkable
+class KeycloakAdminSyncPort(Protocol):
+    """Synchronous bootstrap boundary for syncing client secrets and demo user passwords."""
+
+    def set_client_secret(self, client_id: str, secret: str) -> None: ...
+
+    def set_user_password(self, username: str, password: str) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class DbConnectionSpec:
+    conn_name: str
+    db_name: str
+    allowed_roles: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DbRoleSpec:
+    role_name: str
+    conn_name: str
+    pg_group: str
+
+
+@dataclass(frozen=True, slots=True)
+class ServiceAccessSpec:
+    service_name: str
+    approle_name: str
+    policy_name: str
+    keycloak_client_id: str | None = None
+    kv_read_all_clients: bool = False
+    read_audit_hmac: bool = False
+    db_roles: tuple[str, ...] = ()
+    transit_read: bool = False
+    transit_sign: bool = False
+    can_manage_leases: bool = False
+    wrap_secret_id: bool = True
+    single_use_secret_id: bool = True
+    lab_only: bool = False
+
+
+DB_CONNECTION_SPECS: tuple[DbConnectionSpec, ...] = (
+    DbConnectionSpec("tickets-db", "tickets", ("tickets-api-role",)),
+    DbConnectionSpec("gateway-db", "gateway", ("gateway-role",)),
+    DbConnectionSpec(
+        "audit-db",
+        "audit",
+        (
+            "audit-writer-gateway-role",
+            "audit-writer-tickets-role",
+            "audit-reader-inspector-role",
+        ),
+    ),
+)
+
+DB_ROLE_SPECS: tuple[DbRoleSpec, ...] = (
+    DbRoleSpec("tickets-api-role", "tickets-db", "tickets_app"),
+    DbRoleSpec("gateway-role", "gateway-db", "gateway_app"),
+    DbRoleSpec("audit-writer-gateway-role", "audit-db", "audit_writer"),
+    DbRoleSpec("audit-writer-tickets-role", "audit-db", "audit_writer"),
+    DbRoleSpec("audit-reader-inspector-role", "audit-db", "audit_reader"),
+)
+
+SERVICE_ACCESS_SPECS: tuple[ServiceAccessSpec, ...] = (
+    ServiceAccessSpec(
+        service_name="web-bff",
+        approle_name="web-bff-role",
+        policy_name="web-bff-policy",
+        keycloak_client_id="web-app",
+    ),
+    ServiceAccessSpec(
+        service_name="ai-agent",
+        approle_name="ai-agent-role",
+        policy_name="ai-agent-policy",
+        keycloak_client_id="ai-agent",
+    ),
+    ServiceAccessSpec(
+        service_name="mcp-gateway",
+        approle_name="mcp-gateway-role",
+        policy_name="mcp-gateway-policy",
+        keycloak_client_id="mcp-gateway",
+        read_audit_hmac=True,
+        db_roles=(
+            "gateway-role",
+            "audit-writer-gateway-role",
+            "audit-reader-inspector-role",
+        ),
+        transit_read=True,
+        transit_sign=True,
+    ),
+    ServiceAccessSpec(
+        service_name="tickets-mcp-server",
+        approle_name="tickets-mcp-role",
+        policy_name="tickets-mcp-policy",
+        keycloak_client_id="tickets-mcp-server",
+    ),
+    ServiceAccessSpec(
+        service_name="tickets-api",
+        approle_name="tickets-api-role",
+        policy_name="tickets-api-policy",
+        read_audit_hmac=True,
+        db_roles=("tickets-api-role", "audit-writer-tickets-role"),
+        transit_read=True,
+    ),
+    ServiceAccessSpec(
+        service_name="tester",
+        approle_name="tester-role",
+        policy_name="tester-policy",
+        kv_read_all_clients=True,
+        db_roles=("tickets-api-role",),
+        transit_read=True,
+        can_manage_leases=True,
+        wrap_secret_id=False,
+        single_use_secret_id=False,
+        lab_only=True,
+    ),
+)
+
+
+def active_service_specs(cfg: AppConfig) -> tuple[ServiceAccessSpec, ...]:
+    """Return service access specs active for the configured lab_mode."""
+    return tuple(spec for spec in SERVICE_ACCESS_SPECS if cfg.lab_mode or not spec.lab_only)
 
 
 class HttpOpenBaoAdminClient:
@@ -54,10 +201,13 @@ class HttpOpenBaoAdminClient:
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    def _unwrap_data(self, resp: httpx.Response) -> dict[str, Any]:
+    @staticmethod
+    def _unwrap_data(resp: httpx.Response) -> dict[str, Any]:
         resp.raise_for_status()
         body = resp.json()
-        return dict(body.get("data", body))
+        if not isinstance(body, dict) or "data" not in body or not isinstance(body["data"], dict):
+            raise ValueError("OpenBao response JSON missing required 'data' object")
+        return dict(body["data"])
 
     def list_mounts(self) -> dict[str, Any]:
         return self._unwrap_data(self._client.get("/v1/sys/mounts"))
@@ -90,36 +240,166 @@ class HttpOpenBaoAdminClient:
         if resp.status_code == 404:
             return None
         resp.raise_for_status()
-        return dict(resp.json())
+        body = resp.json()
+        if not isinstance(body, dict):
+            raise ValueError("OpenBao read response JSON must be an object")
+        return dict(body)
+
+    def read_role_id(self, approle_mount: str, role_name: str) -> str:
+        mount = approle_mount.strip("/")
+        data = self._unwrap_data(self._client.get(f"/v1/auth/{mount}/role/{role_name}/role-id"))
+        role_id = data.get("role_id")
+        if not isinstance(role_id, str) or not role_id:
+            raise ValueError(f"OpenBao role_id missing for {role_name!r}")
+        return role_id
+
+    def create_secret_id(
+        self,
+        approle_mount: str,
+        role_name: str,
+        wrap_ttl_seconds: int | None = None,
+    ) -> str:
+        mount = approle_mount.strip("/")
+        headers: dict[str, str] = {}
+        if wrap_ttl_seconds is not None:
+            headers["X-Vault-Wrap-TTL"] = f"{wrap_ttl_seconds}s"
+        resp = self._client.post(
+            f"/v1/auth/{mount}/role/{role_name}/secret-id",
+            json={},
+            headers=headers,
+        )
+        resp.raise_for_status()
+        body = resp.json()
+        if not isinstance(body, dict):
+            raise ValueError("OpenBao secret-id response JSON must be an object")
+        if wrap_ttl_seconds is not None:
+            wrap_info = body.get("wrap_info")
+            token = wrap_info.get("token") if isinstance(wrap_info, dict) else None
+            if not isinstance(token, str) or not token:
+                raise ValueError(f"OpenBao wrap_info.token missing for {role_name!r}")
+            return token
+        data = body.get("data")
+        secret_id = data.get("secret_id") if isinstance(data, dict) else None
+        if not isinstance(secret_id, str) or not secret_id:
+            raise ValueError(f"OpenBao secret_id missing for {role_name!r}")
+        return secret_id
+
+
+class HttpKeycloakAdminSyncClient:
+    """HTTP Keycloak Admin REST client for syncing client secrets and local demo passwords."""
+
+    def __init__(
+        self,
+        base_url: str,
+        realm: str,
+        admin_password: str,
+        timeout_seconds: float,
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._realm = realm
+        self._admin_password = admin_password
+        self._client = httpx.Client(base_url=self._base_url, timeout=timeout_seconds)
+        self._cached_token: str | None = None
+        self._token_expires_at: float = 0.0
+
+    def close(self) -> None:
+        self._client.close()
+
+    def __enter__(self) -> HttpKeycloakAdminSyncClient:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def _admin_token(self) -> str:
+        now = time.time()
+        if self._cached_token is not None and now < (self._token_expires_at - 10.0):
+            return self._cached_token
+        resp = self._client.post(
+            "/realms/master/protocol/openid-connect/token",
+            data={
+                "grant_type": "password",
+                "client_id": "admin-cli",
+                "username": "admin",
+                "password": self._admin_password,
+            },
+        )
+        resp.raise_for_status()
+        token = resp.json().get("access_token")
+        if not isinstance(token, str) or not token:
+            raise RuntimeError("Keycloak admin login response missing access_token")
+        claims = jwt.decode(token, options={"verify_signature": False})
+        if "exp" not in claims:
+            raise RuntimeError("Keycloak admin token missing required 'exp' claim")
+        self._cached_token = token
+        self._token_expires_at = float(claims["exp"])
+        return token
+
+    def _headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self._admin_token()}"}
+
+    def set_client_secret(self, client_id: str, secret: str) -> None:
+        headers = self._headers()
+        list_resp = self._client.get(
+            f"/admin/realms/{self._realm}/clients",
+            headers=headers,
+            params={"clientId": client_id},
+        )
+        list_resp.raise_for_status()
+        matches = [c for c in list_resp.json() if c.get("clientId") == client_id]
+        if not matches:
+            raise RuntimeError(f"Keycloak client {client_id!r} not found in realm {self._realm!r}")
+        client_uuid = matches[0]["id"]
+
+        rep_resp = self._client.get(
+            f"/admin/realms/{self._realm}/clients/{client_uuid}",
+            headers=headers,
+        )
+        rep_resp.raise_for_status()
+        rep = dict(rep_resp.json())
+        rep["secret"] = secret
+        put_resp = self._client.put(
+            f"/admin/realms/{self._realm}/clients/{client_uuid}",
+            headers=headers,
+            json=rep,
+        )
+        put_resp.raise_for_status()
+
+    def set_user_password(self, username: str, password: str) -> None:
+        headers = self._headers()
+        list_resp = self._client.get(
+            f"/admin/realms/{self._realm}/users",
+            headers=headers,
+            params={"username": username, "exact": "true"},
+        )
+        list_resp.raise_for_status()
+        matches = [u for u in list_resp.json() if u.get("username") == username]
+        if not matches:
+            raise RuntimeError(f"Keycloak user {username!r} not found in realm {self._realm!r}")
+        user_uuid = matches[0]["id"]
+
+        put_resp = self._client.put(
+            f"/admin/realms/{self._realm}/users/{user_uuid}/reset-password",
+            headers=headers,
+            json={"type": "password", "value": password, "temporary": False},
+        )
+        put_resp.raise_for_status()
 
 
 def build_database_connections(cfg: AppConfig, postgres_password: str) -> dict[str, dict[str, Any]]:
     """Build isolated PostgreSQL connection configs for tickets, gateway, and audit databases."""
     pg = cfg.services.postgres
     base_url = f"postgresql://{{{{username}}}}:{{{{password}}}}@{pg.host}:{pg.port}"
-    specs = (
-        ("tickets-db", "tickets", ["tickets-api-role"]),
-        ("gateway-db", "gateway", ["gateway-role"]),
-        (
-            "audit-db",
-            "audit",
-            [
-                "audit-writer-gateway-role",
-                "audit-writer-tickets-role",
-                "audit-reader-inspector-role",
-            ],
-        ),
-    )
     return {
-        conn_name: {
+        spec.conn_name: {
             "plugin_name": "postgresql-database-plugin",
-            "connection_url": f"{base_url}/{db_name}?sslmode=disable",
-            "allowed_roles": allowed_roles,
+            "connection_url": f"{base_url}/{spec.db_name}?sslmode=disable",
+            "allowed_roles": list(spec.allowed_roles),
             "username": "postgres",
             "password": postgres_password,
             "verify_connection": True,
         }
-        for conn_name, db_name, allowed_roles in specs
+        for spec in DB_CONNECTION_SPECS
     }
 
 
@@ -140,18 +420,11 @@ def build_database_roles(cfg: AppConfig) -> dict[str, dict[str, Any]]:
     """Build all 5 dynamic PostgreSQL role definitions with <=300s TTLs and active backend termination."""
     default_ttl = f"{cfg.openbao.db_default_ttl_seconds}s"
     max_ttl = f"{cfg.openbao.db_max_ttl_seconds}s"
-    role_defs = (
-        ("tickets-api-role", "tickets-db", "tickets_app"),
-        ("gateway-role", "gateway-db", "gateway_app"),
-        ("audit-writer-gateway-role", "audit-db", "audit_writer"),
-        ("audit-writer-tickets-role", "audit-db", "audit_writer"),
-        ("audit-reader-inspector-role", "audit-db", "audit_reader"),
-    )
     roles: dict[str, dict[str, Any]] = {}
-    for role_name, db_name, pg_group in role_defs:
-        creation, revocation = _pg_role_statements(pg_group)
-        roles[role_name] = {
-            "db_name": db_name,
+    for spec in DB_ROLE_SPECS:
+        creation, revocation = _pg_role_statements(spec.pg_group)
+        roles[spec.role_name] = {
+            "db_name": spec.conn_name,
             "creation_statements": creation,
             "revocation_statements": revocation,
             "default_ttl": default_ttl,
@@ -177,8 +450,7 @@ def _hcl_policy(rules: list[tuple[str, list[str]]]) -> str:
     return "\n\n".join(blocks) + "\n"
 
 
-def build_policies(cfg: AppConfig) -> dict[str, str]:
-    """Build least-privilege HCL ACL policies for runtime services (plus tester when lab_mode)."""
+def _policy_rules_for_service(spec: ServiceAccessSpec, cfg: AppConfig) -> list[tuple[str, list[str]]]:
     kv = cfg.openbao.kv_mount.strip("/")
     db = cfg.openbao.database_mount.strip("/")
     tr = cfg.openbao.transit_mount.strip("/")
@@ -186,76 +458,54 @@ def build_policies(cfg: AppConfig) -> dict[str, str]:
     hmac_path = cfg.openbao.audit_hmac_kv_path.strip("/")
     hitl_key = cfg.hitl.transit_key_name
 
-    policies: dict[str, str] = {
-        "web-bff-policy": _hcl_policy(
-            [(f"{kv}/data/{kc_prefix}/web-app", ["read"])]
-        ),
-        "ai-agent-policy": _hcl_policy(
-            [(f"{kv}/data/{kc_prefix}/ai-agent", ["read"])]
-        ),
-        "mcp-gateway-policy": _hcl_policy(
+    rules: list[tuple[str, list[str]]] = []
+    if spec.kv_read_all_clients:
+        rules.append((f"{kv}/data/{kc_prefix}/*", ["read"]))
+    elif spec.keycloak_client_id is not None:
+        rules.append((f"{kv}/data/{kc_prefix}/{spec.keycloak_client_id}", ["read"]))
+    if spec.read_audit_hmac:
+        rules.append((f"{kv}/data/{hmac_path}", ["read"]))
+    for db_role in spec.db_roles:
+        rules.append((f"{db}/creds/{db_role}", ["read"]))
+    if spec.transit_read:
+        rules.append((f"{tr}/keys/{hitl_key}", ["read"]))
+    if spec.transit_sign:
+        rules.append((f"{tr}/sign/{hitl_key}", ["update"]))
+    if spec.can_manage_leases:
+        rules.extend(
             [
-                (f"{kv}/data/{kc_prefix}/mcp-gateway", ["read"]),
-                (f"{kv}/data/{hmac_path}", ["read"]),
-                (f"{db}/creds/gateway-role", ["read"]),
-                (f"{db}/creds/audit-writer-gateway-role", ["read"]),
-                (f"{db}/creds/audit-reader-inspector-role", ["read"]),
-                (f"{tr}/keys/{hitl_key}", ["read"]),
-                (f"{tr}/sign/{hitl_key}", ["update"]),
-            ]
-        ),
-        "tickets-mcp-policy": _hcl_policy(
-            [(f"{kv}/data/{kc_prefix}/tickets-mcp-server", ["read"])]
-        ),
-        "tickets-api-policy": _hcl_policy(
-            [
-                (f"{kv}/data/{hmac_path}", ["read"]),
-                (f"{db}/creds/tickets-api-role", ["read"]),
-                (f"{db}/creds/audit-writer-tickets-role", ["read"]),
-                (f"{tr}/keys/{hitl_key}", ["read"]),
-            ]
-        ),
-    }
-
-    if cfg.lab_mode:
-        policies["tester-policy"] = _hcl_policy(
-            [
-                (f"{kv}/data/{kc_prefix}/*", ["read"]),
-                (f"{tr}/keys/{hitl_key}", ["read"]),
                 ("sys/leases/lookup", ["update"]),
+                ("sys/leases/lookup/*", ["list", "update"]),
                 ("sys/leases/revoke", ["update"]),
                 ("auth/token/revoke-accessor", ["update"]),
             ]
         )
-    return policies
+    return rules
+
+
+def build_policies(cfg: AppConfig) -> dict[str, str]:
+    """Build least-privilege HCL ACL policies derived from SERVICE_ACCESS_SPECS."""
+    return {
+        spec.policy_name: _hcl_policy(_policy_rules_for_service(spec, cfg))
+        for spec in active_service_specs(cfg)
+    }
 
 
 def build_approle_specs(cfg: AppConfig) -> dict[str, dict[str, Any]]:
-    """Build single-use secret_id AppRole definitions for the 5 services (+ tester when lab_mode)."""
-    role_to_policy = [
-        ("web-bff-role", "web-bff-policy"),
-        ("ai-agent-role", "ai-agent-policy"),
-        ("mcp-gateway-role", "mcp-gateway-policy"),
-        ("tickets-mcp-role", "tickets-mcp-policy"),
-        ("tickets-api-role", "tickets-api-policy"),
-    ]
-    if cfg.lab_mode:
-        role_to_policy.append(("tester-role", "tester-policy"))
-
-    ttl = f"{cfg.openbao.approle_token_ttl_seconds}s"
-    max_ttl = f"{cfg.openbao.approle_token_max_ttl_seconds}s"
-    return {
-        role_name: {
+    """Build periodic-token AppRole definitions derived from SERVICE_ACCESS_SPECS."""
+    period = f"{cfg.openbao.approle_token_period_seconds}s"
+    wrap_ttl = f"{cfg.openbao.secret_id_wrap_ttl_seconds}s"
+    specs: dict[str, dict[str, Any]] = {}
+    for spec in active_service_specs(cfg):
+        specs[spec.approle_name] = {
             "bind_secret_id": True,
-            "secret_id_num_uses": 1,
-            "secret_id_ttl": max_ttl,
-            "token_ttl": ttl,
-            "token_max_ttl": max_ttl,
-            "token_policies": [policy_name],
+            "secret_id_num_uses": 1 if spec.single_use_secret_id else 0,
+            "secret_id_ttl": wrap_ttl if spec.single_use_secret_id else "0s",
+            "token_period": period,
+            "token_policies": [spec.policy_name],
             "token_type": "service",
         }
-        for role_name, policy_name in role_to_policy
-    }
+    return specs
 
 
 def _ensure_mount(
@@ -277,6 +527,29 @@ def _ensure_auth(client: OpenBaoAdminPort, auth_path: str, auth_type: str) -> No
         client.enable_auth(auth_path, auth_type)
 
 
+def _extract_kv_v2_data(doc: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(doc, dict):
+        return None
+    inner = doc.get("data")
+    if not isinstance(inner, dict):
+        return None
+    nested = inner.get("data")
+    if isinstance(nested, dict):
+        return nested
+    return inner
+
+
+def _extract_transit_type(doc: dict[str, Any] | None) -> str | None:
+    if not isinstance(doc, dict):
+        return None
+    inner = doc.get("data")
+    if isinstance(inner, dict) and isinstance(inner.get("type"), str):
+        return inner["type"]
+    if isinstance(doc.get("type"), str):
+        return doc["type"]
+    return None
+
+
 def provision_openbao_core(
     client: OpenBaoAdminPort,
     cfg: AppConfig,
@@ -293,11 +566,18 @@ def provision_openbao_core(
     _ensure_mount(client, db, "database")
     _ensure_auth(client, ar, "approle")
 
-    # Transit asymmetric key for HITL assertions
-    client.write(
-        f"{tr}/keys/{cfg.hitl.transit_key_name}",
-        build_transit_key_spec(cfg),
-    )
+    # Transit asymmetric key for HITL assertions (fail fast if existing key has mismatched type)
+    transit_path = f"{tr}/keys/{cfg.hitl.transit_key_name}"
+    existing_transit = client.read(transit_path)
+    if existing_transit is not None:
+        existing_type = _extract_transit_type(existing_transit)
+        if existing_type is not None and existing_type != cfg.hitl.transit_key_type:
+            raise ValueError(
+                f"Existing Transit key {cfg.hitl.transit_key_name!r} has type {existing_type!r}, "
+                f"expected {cfg.hitl.transit_key_type!r}"
+            )
+    else:
+        client.write(transit_path, build_transit_key_spec(cfg))
 
     # Audit HMAC-SHA256 key (generated once via CSPRNG if absent)
     hmac_kv_path = f"{kv}/data/{cfg.openbao.audit_hmac_kv_path.strip('/')}"
@@ -319,6 +599,109 @@ def provision_openbao_core(
         client.write(f"auth/{ar}/role/{role_name}", role_payload)
 
 
+def sync_keycloak_secrets(
+    openbao: OpenBaoAdminPort,
+    keycloak: KeycloakAdminSyncPort,
+    cfg: AppConfig,
+    demo_user_password: str,
+) -> dict[str, list[str]]:
+    """Generate/reuse KV v2 client secrets and sync client secrets + demo user passwords into Keycloak."""
+    kv = cfg.openbao.kv_mount.strip("/")
+    kc_prefix = cfg.openbao.keycloak_clients_kv_prefix.strip("/")
+
+    synced_clients: list[str] = []
+    for client_id in sorted(cfg.active_clients()):
+        ccfg = cfg.active_clients()[client_id]
+        if not isinstance(ccfg, ConfidentialOidcClientConfig):
+            continue
+        kv_path = f"{kv}/data/{kc_prefix}/{client_id}"
+        existing_data = _extract_kv_v2_data(openbao.read(kv_path))
+        secret = existing_data.get("client_secret") if existing_data else None
+        if not isinstance(secret, str) or not secret:
+            secret = secrets.token_urlsafe(32)
+            openbao.write(kv_path, {"data": {"client_secret": secret}})
+        keycloak.set_client_secret(client_id, secret)
+        synced_clients.append(client_id)
+
+    synced_users: list[str] = []
+    for username in sorted(cfg.active_seed_users()):
+        keycloak.set_user_password(username, demo_user_password)
+        synced_users.append(username)
+
+    return {"clients": synced_clients, "users": synced_users}
+
+
+def _write_readonly_json_atomic(target: Path, payload: dict[str, Any]) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        os.chmod(target, 0o600)
+    serialized = json.dumps(payload, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".approle.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(serialized)
+        os.chmod(tmp_path, 0o400)
+        os.replace(tmp_path, target)
+        os.chmod(target, 0o400)
+    except Exception:
+        if tmp_path.exists():
+            os.chmod(tmp_path, 0o600)
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def deliver_approle_credentials(
+    openbao: OpenBaoAdminPort,
+    cfg: AppConfig,
+    secrets_dir: Path,
+) -> dict[str, Path]:
+    """Write per-service approle.json files (0400) to tmpfs targets; wrapped tokens issued last."""
+    ar = cfg.openbao.approle_mount.strip("/")
+    delivered: dict[str, Path] = {}
+    for spec in active_service_specs(cfg):
+        role_id = openbao.read_role_id(ar, spec.approle_name)
+        if spec.wrap_secret_id:
+            wrapped_token = openbao.create_secret_id(
+                ar,
+                spec.approle_name,
+                wrap_ttl_seconds=cfg.openbao.secret_id_wrap_ttl_seconds,
+            )
+            payload: dict[str, Any] = {
+                "role_name": spec.approle_name,
+                "role_id": role_id,
+                "wrapped_secret_id": wrapped_token,
+                "wrapped": True,
+            }
+        else:
+            secret_id = openbao.create_secret_id(ar, spec.approle_name, wrap_ttl_seconds=None)
+            payload = {
+                "role_name": spec.approle_name,
+                "role_id": role_id,
+                "secret_id": secret_id,
+                "wrapped": False,
+            }
+        target = secrets_dir / spec.service_name / "approle.json"
+        _write_readonly_json_atomic(target, payload)
+        delivered[spec.service_name] = target
+    return delivered
+
+
+def provision_all(
+    openbao: OpenBaoAdminPort,
+    keycloak: KeycloakAdminSyncPort,
+    cfg: AppConfig,
+    postgres_password: str,
+    demo_user_password: str,
+    secrets_dir: Path,
+) -> dict[str, Any]:
+    """Run full bootstrap sequence: OpenBao core -> Keycloak sync -> wrapped tmpfs delivery (last)."""
+    provision_openbao_core(openbao, cfg, postgres_password)
+    synced = sync_keycloak_secrets(openbao, keycloak, cfg, demo_user_password)
+    delivered = deliver_approle_credentials(openbao, cfg, secrets_dir)
+    return {"synced": synced, "delivered": {k: str(v) for k, v in delivered.items()}}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -326,19 +709,82 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional configuration profile override (defaults to APP_PROFILE or config.json profile).",
     )
+    parser.add_argument(
+        "--openbao-url",
+        default=None,
+        help="Optional OpenBao base URL override (defaults to config.json openbao.url).",
+    )
+    parser.add_argument(
+        "--keycloak-url",
+        default=None,
+        help="Optional Keycloak internal base URL override (defaults to config.json oidc.internal_url).",
+    )
+    parser.add_argument(
+        "--secrets-dir",
+        default=None,
+        help="Optional AppRole tmpfs delivery directory (defaults to config.json openbao.secrets_dir).",
+    )
+    parser.add_argument(
+        "--core-only",
+        action="store_true",
+        help="Only provision OpenBao core mounts, keys, DB roles, policies, and AppRoles (skip Keycloak sync and secret_id delivery).",
+    )
     args = parser.parse_args(argv)
 
     cfg = load_config(profile=args.profile)
-    env_vals = validate_required_env(["OPENBAO_ROOT_TOKEN", "POSTGRES_PASSWORD"])
-    openbao_url = os.getenv("OPENBAO_URL") or cfg.openbao.url
+    for flag_name, raw_val in (
+        ("--openbao-url", args.openbao_url),
+        ("--keycloak-url", args.keycloak_url),
+        ("--secrets-dir", args.secrets_dir),
+    ):
+        if raw_val is not None and not raw_val.strip():
+            raise ValueError(f"{flag_name} must be non-empty when provided")
 
+    openbao_url = args.openbao_url.strip() if args.openbao_url is not None else cfg.openbao.url
+    keycloak_url = (
+        args.keycloak_url.strip() if args.keycloak_url is not None else cfg.oidc.internal_url
+    )
+    secrets_dir = Path(
+        args.secrets_dir.strip() if args.secrets_dir is not None else cfg.openbao.secrets_dir
+    )
+
+    required_keys = ["OPENBAO_ROOT_TOKEN", "POSTGRES_PASSWORD"]
+    if not args.core_only:
+        required_keys.extend(["KEYCLOAK_ADMIN_PASSWORD", "LAB_DEMO_USER_PASSWORD"])
+    env_vals = validate_required_env(required_keys)
+
+    timeout = float(cfg.timeouts.http_seconds)
     with HttpOpenBaoAdminClient(
         base_url=openbao_url,
         root_token=env_vals["OPENBAO_ROOT_TOKEN"],
-        timeout_seconds=float(cfg.timeouts.http_seconds),
-    ) as client:
-        provision_openbao_core(client, cfg, env_vals["POSTGRES_PASSWORD"])
-    print(f"OpenBao core provisioning complete (profile={cfg.profile}, lab_mode={cfg.lab_mode}).")
+        timeout_seconds=timeout,
+    ) as openbao_client:
+        if args.core_only:
+            provision_openbao_core(openbao_client, cfg, env_vals["POSTGRES_PASSWORD"])
+            print(
+                f"OpenBao core provisioning complete (profile={cfg.profile}, lab_mode={cfg.lab_mode})."
+            )
+            return 0
+
+        with HttpKeycloakAdminSyncClient(
+            base_url=keycloak_url,
+            realm=cfg.oidc.realm,
+            admin_password=env_vals["KEYCLOAK_ADMIN_PASSWORD"],
+            timeout_seconds=timeout,
+        ) as keycloak_client:
+            summary = provision_all(
+                openbao=openbao_client,
+                keycloak=keycloak_client,
+                cfg=cfg,
+                postgres_password=env_vals["POSTGRES_PASSWORD"],
+                demo_user_password=env_vals["LAB_DEMO_USER_PASSWORD"],
+                secrets_dir=secrets_dir,
+            )
+    print(
+        f"OpenBao + Keycloak bootstrap complete (profile={cfg.profile}, lab_mode={cfg.lab_mode}, "
+        f"clients={len(summary['synced']['clients'])}, users={len(summary['synced']['users'])}, "
+        f"approles={len(summary['delivered'])})."
+    )
     return 0
 
 

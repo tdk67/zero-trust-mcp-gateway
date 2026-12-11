@@ -334,15 +334,15 @@
   },
   "openbao": {
     "url": "http://openbao:8200",
+    "secrets_dir": "/run/openbao-secrets",
     "kv_mount": "secret",
     "transit_mount": "transit",
     "database_mount": "database",
     "approle_mount": "approle",
     "audit_hmac_kv_path": "audit/hmac-key",
     "keycloak_clients_kv_prefix": "keycloak/clients",
-    "secret_id_wrap_ttl_seconds": 60,
-    "approle_token_ttl_seconds": 180,
-    "approle_token_max_ttl_seconds": 300,
+    "secret_id_wrap_ttl_seconds": 120,
+    "approle_token_period_seconds": 180,
     "db_default_ttl_seconds": 180,
     "db_max_ttl_seconds": 300,
     "db_pool_max_lifetime_seconds": 120

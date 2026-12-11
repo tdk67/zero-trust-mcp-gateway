@@ -7,19 +7,16 @@ CREATE DATABASE tickets;
 CREATE DATABASE gateway;
 CREATE DATABASE audit;
 
+REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;
 REVOKE ALL ON DATABASE keycloak FROM PUBLIC;
 REVOKE ALL ON DATABASE tickets FROM PUBLIC;
 REVOKE ALL ON DATABASE gateway FROM PUBLIC;
 REVOKE ALL ON DATABASE audit FROM PUBLIC;
 
--- 2. NOLOGIN Alembic/schema owner roles (managed by superuser)
+-- 2. NOLOGIN Alembic/schema owner roles (Alembic migrations connect as postgres and execute SET ROLE <db>_owner before DDL)
 CREATE ROLE tickets_owner NOLOGIN;
 CREATE ROLE gateway_owner NOLOGIN;
 CREATE ROLE audit_owner NOLOGIN;
-
-GRANT tickets_owner TO postgres;
-GRANT gateway_owner TO postgres;
-GRANT audit_owner TO postgres;
 
 -- 3. NOLOGIN least-privilege runtime group roles (inherited by OpenBao dynamic roles)
 CREATE ROLE tickets_app NOLOGIN;
@@ -54,15 +51,15 @@ ALTER DEFAULT PRIVILEGES FOR ROLE gateway_owner IN SCHEMA public
 ALTER DEFAULT PRIVILEGES FOR ROLE gateway_owner IN SCHEMA public
     GRANT USAGE, SELECT ON SEQUENCES TO gateway_app;
 
--- 6. Audit DB privileges (append-only writer: SELECT + INSERT only; reader: SELECT only)
+-- 6. Audit DB privileges (append-only writer: INSERT only; reader: SELECT only)
 \connect audit
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 ALTER SCHEMA public OWNER TO audit_owner;
 GRANT USAGE ON SCHEMA public TO audit_writer, audit_reader;
 
 ALTER DEFAULT PRIVILEGES FOR ROLE audit_owner IN SCHEMA public
-    GRANT SELECT, INSERT ON TABLES TO audit_writer;
+    GRANT INSERT ON TABLES TO audit_writer;
 ALTER DEFAULT PRIVILEGES FOR ROLE audit_owner IN SCHEMA public
-    GRANT USAGE, SELECT ON SEQUENCES TO audit_writer;
+    GRANT USAGE ON SEQUENCES TO audit_writer;
 ALTER DEFAULT PRIVILEGES FOR ROLE audit_owner IN SCHEMA public
     GRANT SELECT ON TABLES TO audit_reader;

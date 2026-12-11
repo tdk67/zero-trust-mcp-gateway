@@ -40,8 +40,11 @@ SECRET_KEY_NAMES = (
 )
 _SECRET_KEYS_ALT = "|".join(SECRET_KEY_NAMES)
 _SECRET_KEY_SET = frozenset(SECRET_KEY_NAMES)
+JSON_SECRET_KEY_NAMES = (*SECRET_KEY_NAMES, "value")
+_JSON_SECRET_KEYS_ALT = "|".join(JSON_SECRET_KEY_NAMES)
+_JSON_SECRET_KEY_SET = frozenset(JSON_SECRET_KEY_NAMES)
 JSON_INLINE_SECRET_RE = re.compile(
-    rf'"({_SECRET_KEYS_ALT})"\s*:\s*"([^"]*)"'
+    rf'"({_JSON_SECRET_KEYS_ALT})"\s*:\s*"([^"]*)"'
 )
 YAML_SECRET_RE = re.compile(
     rf'^\s*(?:"({_SECRET_KEYS_ALT})"|({_SECRET_KEYS_ALT}))\s*:\s*(.+?)\s*$'
@@ -111,31 +114,29 @@ def _is_safe_secret_value(raw_val: Any) -> bool:
     return False
 
 
-def _walk_structured_secrets(node: Any, in_credentials: bool = False) -> list[tuple[str, str]]:
+def _walk_structured_secrets(node: Any, is_json: bool = False) -> list[tuple[str, str]]:
     leaks: list[tuple[str, str]] = []
+    key_set = _JSON_SECRET_KEY_SET if is_json else _SECRET_KEY_SET
     if isinstance(node, dict):
         for k, v in node.items():
             key_str = str(k)
             key_lower = key_str.lower()
-            if key_lower in _SECRET_KEY_SET and isinstance(v, str) and not _is_safe_secret_value(v):
+            if key_lower in key_set and isinstance(v, str) and not _is_safe_secret_value(v):
                 leaks.append((key_str, v))
-            elif in_credentials and key_lower == "value" and isinstance(v, str) and not _is_safe_secret_value(v):
-                leaks.append(("credentials.value", v))
-            elif key_lower == "credentials" and isinstance(v, list):
-                leaks.extend(_walk_structured_secrets(v, in_credentials=True))
             else:
-                leaks.extend(_walk_structured_secrets(v, in_credentials=False))
+                leaks.extend(_walk_structured_secrets(v, is_json=is_json))
     elif isinstance(node, list):
         for item in node:
-            leaks.extend(_walk_structured_secrets(item, in_credentials=in_credentials))
+            leaks.extend(_walk_structured_secrets(item, is_json=is_json))
     return leaks
 
 
 def _scan_structured_tree(path: Path, text: str, relpath: str) -> list[ScanFinding]:
     findings: list[ScanFinding] = []
     docs: list[Any] = []
+    is_json = path.suffix.lower() == ".json"
     try:
-        if path.suffix.lower() == ".json":
+        if is_json:
             docs = [json.loads(text)]
         else:
             docs = [d for d in yaml.safe_load_all(text) if d is not None]
@@ -144,7 +145,7 @@ def _scan_structured_tree(path: Path, text: str, relpath: str) -> list[ScanFindi
 
     lines = text.splitlines()
     for doc in docs:
-        for key_name, secret_val in _walk_structured_secrets(doc):
+        for key_name, secret_val in _walk_structured_secrets(doc, is_json=is_json):
             lineno = 1
             for idx, line in enumerate(lines, start=1):
                 if secret_val in line and "secret-scan: ignore" not in line:

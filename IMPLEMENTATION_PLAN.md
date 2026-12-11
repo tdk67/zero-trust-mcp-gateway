@@ -2,7 +2,7 @@
 
 **Document Altitude:** `IN WHAT ORDER, VERIFIED HOW` only (P1, P3, P5). Product requirements live in `PRD.md`; architecture, contracts, and ADRs live in `DESIGN.md`; accepted local-lab trade-offs live in `LIMITATIONS.md`.  
 **Total Effort:** `26` focused half-day tasks (`<= 4h` each, `96.5h` nominal / ~`100–120h` realistic human-engineer baselines — task estimates intentionally predict human engineering time rather than AI-assisted run durations), organized into **Phase 0 Spikes** plus **Milestones A, B, and C** so each milestone ends in a runnable, showable lab.  
-**Execution Environment Note:** Python unit tests and Phase 0 spikes run from repository root via `uv run pytest` (`-m spike` for spikes). Tier 2 full-stack integration tests run inside the Compose `tester` container (`docker compose run --rm tester uv run pytest tests/integration`). Container commands run via `docker compose` natively on Linux/macOS or inside your WSL2 Docker distro (e.g., `wsl -d <WSL_DISTRO> -- ...`) on Windows without machine-specific paths.
+**Execution Environment Note:** Python unit tests and Phase 0 spikes run from repository root via `uv run pytest` (`-m spike` for spikes). On a fresh clone, enable repo hooks once via `git config core.hooksPath .githooks` (runs `scripts/secret_scan.py` and `scripts/generate_infra.py --check` on commit). Tier 2 full-stack integration tests run inside the Compose `tester` container (`docker compose run --rm tester uv run pytest tests/integration`). Container commands run via `docker compose` natively on Linux/macOS or inside your WSL2 Docker distro (e.g., `wsl -d <WSL_DISTRO> -- ...`) on Windows without machine-specific paths.
 
 ---
 
@@ -137,22 +137,22 @@ flowchart TD
 - **Post-Task Verification:** `uv run pytest tests/unit/test_infra_generator.py -v; uv run python scripts/generate_infra.py --check` passes (`exit 0`): ports the proven spike builders onto `AppConfig`, generates per-profile realm/APISIX outputs (`lab_mode` gating `lab-admin`, `test-short-ttl`, `tickets:admin_reset`, and `/api/v1/admin/reset`), zero plaintext client secrets or user passwords (`openbao-init` pushes both post-import), `bearerOnly` resource-only audience clients (`tickets-api`, `mcp-gateway-hitl`, `mcp-gateway-telemetry`), `Full scope allowed = false`, optional operation scopes with narrowed client & `clientScope` role-scope mappings, `customer` default role composite, per-client `access.token.lifespan` (`300s`/`60s`), `apisix/config.yaml` with `radixtree_uri_with_parameter` and `:ticket_id` routes sourced from `config.json`, `apisix*.yaml` with `unused-bearer-only-jwks`, `$ENV://APISIX_SESSION_SECRET`, `set_access_token_header: false`, `iat_slack: <jwt_leeway_seconds>`, `accept_unsupported_alg: false`, fail-closed Lua (`Content-Type: application/json`, sanitized `X-Correlation-Id`), and `group: "tickets-api"` matching `config.json`, plus structural parity diff against the spike realm.
 - **Definition of Done:** Single-source infra generator passes drift, per-profile, lifespan, secret-exclusion, and spike-parity checks.
 
-#### `T-02b-1` — Postgres Multi-DB Init & OpenBao Roles (`5` AppRoles, Transit `ecdsa-p256`, Dynamic PG Roles)
-- **Estimate:** `3.5h`
+#### `T-02b-1` — Postgres Multi-DB Init & OpenBao Core Roles (Periodic AppRoles, Transit `ecdsa-p256`, Dynamic PG Roles)
+- **Estimate:** `3.5h` *(Complete)*
 - **Dependencies:** `T-02a`
 - **Traces To:** `FR-7, FR-10, NFR-1` / `DESIGN §1 (ADR-4, ADR-6, ADR-9), §4.6, §6.2`
 - **Scope:** `infra/postgres/init-dbs.sql`, `scripts/openbao_init.py` (DB + Transit + AppRole setup), `tests/unit/test_openbao_roles.py`
 - **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_openbao_roles.py` fails (`exit != 0`).
-- **Post-Task Verification:** `uv run pytest tests/unit/test_openbao_roles.py -v` passes (`exit 0`): configures Postgres isolated DBs/owner roles (`tickets`, `gateway`, `audit`), 5 runtime AppRoles (`web-bff-role`, `ai-agent-role`, `mcp-gateway-role`, `tickets-mcp-role`, `tickets-api-role`) plus `lab_mode`-gated `tester-role`, Transit `ecdsa-p256` key `hitl-assertion` (sign for `mcp-gateway`, public-key read only for `tickets-api`), audit HMAC key, and dynamic PG roles (`tickets-api-role`, `gateway-role`, `audit-writer-*`, `audit-reader-inspector`) with `pg_terminate_backend` revocation.
-- **Definition of Done:** Postgres multi-DB SQL and OpenBao role/Transit/DB-engine provisioning pass unit verification.
+- **Post-Task Verification:** `uv run pytest tests/unit/test_openbao_roles.py -v` passes (`exit 0`): configures Postgres isolated DBs/owner roles (`tickets`, `gateway`, `audit`, `REVOKE CONNECT ON DATABASE postgres FROM PUBLIC`), `audit_writer` (`INSERT` only) / `audit_reader` (`SELECT` only) verified via SQL statement parser, 5 runtime periodic AppRoles (`token_period = 180s`, no `token_max_ttl`: `web-bff-role`, `ai-agent-role`, `mcp-gateway-role`, `tickets-mcp-role`, `tickets-api-role`) plus `lab_mode`-gated `tester-role` (`secret_id_num_uses = 0`), Transit `ecdsa-p256` key `hitl-assertion` (sign for `mcp-gateway`, public-key read only for `tickets-api`), audit HMAC key, and dynamic PG roles (`tickets-api-role`, `gateway-role`, `audit-writer-gateway-role`, `audit-writer-tickets-role`, `audit-reader-inspector-role`) with `pg_terminate_backend` revocation.
+- **Definition of Done:** Postgres multi-DB SQL and OpenBao core role/Transit/DB-engine provisioning pass unit verification.
 
 #### `T-02b-2` — OpenBao Keycloak Client-Secret Sync, KV v2 & Wrapped `tmpfs` `secret_id` Delivery
-- **Estimate:** `3.5h`
+- **Estimate:** `3.5h` *(Complete)*
 - **Dependencies:** `T-02b-1`
 - **Traces To:** `FR-1, FR-10, NFR-1` / `DESIGN §1 (ADR-4), §4.6, §6.2`
-- **Scope:** `scripts/openbao_init.py` (Keycloak Admin API secret sync + KV v2 + wrapped `secret_id` writer), `tests/unit/test_openbao_init.py`
+- **Scope:** `scripts/openbao_init.py` (Keycloak Admin API secret sync + KV v2 + `secret_id` `tmpfs` delivery), `tests/unit/test_openbao_init.py`
 - **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_openbao_init.py` fails (`exit != 0`).
-- **Post-Task Verification:** `uv run pytest tests/unit/test_openbao_init.py -v` passes (`exit 0`): generates CSPRNG client secrets for all active confidential clients (`web-app`, `ai-agent`, `mcp-gateway`, `tickets-mcp-server`, plus `lab-admin` and `test-short-ttl` when `lab_mode`), stores them in OpenBao KV v2, pushes client secrets + local demo user passwords (`alice`, `charlie`, `diana`, `bob`, plus `lab-admin` when `lab_mode`, sourced from `LAB_DEMO_USER_PASSWORD`) via Keycloak Admin API, and writes response-wrapped `secret_id` files (`0400`) to per-service `tmpfs` targets (plus `tester` when `lab_mode`).
+- **Post-Task Verification:** `uv run pytest tests/unit/test_openbao_init.py -v` passes (`exit 0`): generates CSPRNG client secrets for all active confidential clients (`web-app`, `ai-agent`, `mcp-gateway`, `tickets-mcp-server`, plus `lab-admin` and `test-short-ttl` when `lab_mode`), stores them in OpenBao KV v2, pushes client secrets + local demo user passwords (`alice`, `charlie`, `diana`, `bob`, plus `lab-admin` when `lab_mode`, sourced from `LAB_DEMO_USER_PASSWORD`) via Keycloak Admin API, and writes response-wrapped `secret_id` files (`wrap_ttl = 120s >= startup_seconds`, `0400`) as its **last** step to per-service `tmpfs` targets (plus unwrapped `tester` when `lab_mode`).
 - **Definition of Done:** Complete Secret Inventory (`DESIGN §6.2`) provisioning script verified against live `postgres`, `openbao` (dev mode), and `keycloak`.
 
 #### `T-02c` — Shared Python Dockerfile, Hardened 12-Network `docker-compose.yml` & `tester` Conformance Gate
@@ -161,8 +161,8 @@ flowchart TD
 - **Traces To:** `FR-4, NFR-1, NFR-3` / `DESIGN §2.1–2.4, §8.1`
 - **Scope:** `infra/docker/Dockerfile.python`, `docker-compose.yml`, `tests/support/tester_entrypoint.py`, `tests/integration/test_harness_smoke.py`, `tests/integration/test_realm_conformance.py`
 - **Pre-Task Check (Fails Before):** `docker compose config --quiet` fails (missing `docker-compose.yml`).
-- **Post-Task Verification:** `docker compose config --quiet` passes (`exit 0`); `docker compose up -d postgres mailpit keycloak openbao openbao-init apisix` converges healthy in `<= 120s`; `docker compose run --rm tester uv run pytest tests/integration/test_harness_smoke.py tests/integration/test_realm_conformance.py -v` passes (`exit 0`): proves `tester` loopback forwarders (`127.0.0.1:{8080,3000,8025}`) + PKCE + Mailpit smoke, re-proves all Spike 0A/0B assertions against the shipping `test`-profile realm & APISIX config (`spike_config.json` frozen as historical once green), and verifies APISIX route matching (`POST /api/v1/tickets/:ticket_id/triage` -> `tickets:triage`, `POST /api/v1/tickets/:ticket_id/refund` -> `tickets:refund`, `GET /api/v1/tickets/mine` vs `GET /api/v1/tickets/:ticket_id`, `DELETE /api/v1/tickets/:ticket_id`, and `DELETE /api/v1/tickets/T-1/triage` -> `404`).
-- **Definition of Done:** Hardened base infrastructure stack, `tester` loopback forwarders, and shipping-realm conformance suite pass within budget.
+- **Post-Task Verification:** `docker compose config --quiet` passes (`exit 0`); `openbao-init` depends on `keycloak` healthy and writes wrapped files last, while runtime services `depends_on: openbao-init: service_completed_successfully` and unwrap as their first startup step; `docker compose up -d postgres mailpit keycloak openbao openbao-init apisix` converges healthy in `<= 120s`; `docker compose run --rm tester uv run pytest tests/integration/test_harness_smoke.py tests/integration/test_realm_conformance.py -v` passes (`exit 0`): proves `tester` loopback forwarders (`127.0.0.1:{8080,3000,8025}`) + PKCE + Mailpit smoke, live Postgres `has_database_privilege` isolation (including `postgres` maintenance DB denied to dynamic roles), all Spike 0A/0B assertions against the shipping `test`-profile realm & APISIX config (`spike_config.json` frozen as historical once green), and APISIX route matching (`POST /api/v1/tickets/:ticket_id/triage` -> `tickets:triage`, `POST /api/v1/tickets/:ticket_id/refund` -> `tickets:refund`, `GET /api/v1/tickets/mine` vs `GET /api/v1/tickets/:ticket_id`, `DELETE /api/v1/tickets/:ticket_id`, and `DELETE /api/v1/tickets/T-1/triage` -> `404`).
+- **Definition of Done:** Hardened base infrastructure stack, `tester` loopback forwarders, Postgres DB isolation checks, and shipping-realm conformance suite pass within budget.
 
 #### `T-03a` — Shared `jwt_auth.py` (JWKS, `ClockPort`, `roles ∩ scopes`) & `openbao_client.py`
 - **Estimate:** `4h`
@@ -170,7 +170,7 @@ flowchart TD
 - **Traces To:** `FR-3, FR-4, FR-10, NFR-5` / `DESIGN §1 (ADR-4, ADR-5), §3.2, §7.2`
 - **Scope:** `src/shared/jwt_auth.py`, `src/shared/openbao_client.py`, `tests/unit/test_jwt_and_openbao.py`
 - **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_jwt_and_openbao.py` fails (`exit != 0`).
-- **Post-Task Verification:** `uv run pytest tests/unit/test_jwt_and_openbao.py -v` passes (`exit 0`): confirms cached JWKS + single kid-miss refresh, `ClockPort` expiry + `jwt_leeway_seconds`, `aud` membership + forbidden cross-zone rejection, `email_verified: false -> 403`, `roles ∩ scopes`, `tmpfs` `secret_id` unwrap, AppRole token renewal, Transit sign/verify, and DB pool hot-swap callback.
+- **Post-Task Verification:** `uv run pytest tests/unit/test_jwt_and_openbao.py -v` passes (`exit 0`): confirms cached JWKS + single kid-miss refresh, `ClockPort` expiry + `jwt_leeway_seconds`, `aud` membership + forbidden cross-zone rejection, `email_verified: false -> 403`, `roles ∩ scopes`, `tmpfs` `secret_id` unwrap, periodic AppRole token renewal across `> 2x` period without re-login and fail-closed `503` on token revocation, Transit sign/verify, and DB pool hot-swap callback.
 - **Definition of Done:** Shared auth and dynamic-secrets adapters pass unit tests.
 
 #### `T-03b` — Shared `audit_client.py` (Fail-Closed `503`, HMAC) & Alembic Migrations (`tickets`, `gateway`, `audit`)
@@ -179,8 +179,8 @@ flowchart TD
 - **Traces To:** `FR-9, NFR-5, NFR-6` / `DESIGN §1 (ADR-5, ADR-9), §3.5, §5.1–5.2, §7.2`
 - **Scope:** `src/shared/audit_client.py`, `migrations/tickets/`, `migrations/gateway/`, `migrations/audit/`, `tests/unit/test_audit_client.py`
 - **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_audit_client.py` fails (`exit != 0`).
-- **Post-Task Verification:** `uv run pytest tests/unit/test_audit_client.py -v` passes (`exit 0`, verifying `token_summary`, HMAC-SHA256 arg digest, `lab_run_id`, and fail-closed `503` on DB error); Alembic upgrades all 3 DBs (`tickets` incl. `consumed_hitl_jtis`, `gateway`, `audit`) cleanly under `*_owner` roles (`exit 0`).
-- **Definition of Done:** Audit writer/reader and all Alembic schemas verified against PostgreSQL.
+- **Post-Task Verification:** `uv run pytest tests/unit/test_audit_client.py -v` passes (`exit 0`, verifying `token_summary`, HMAC-SHA256 arg digest, `lab_run_id`, and fail-closed `503` on DB error); Alembic `env.py` executes `SET ROLE <db>_owner` and upgrades all 3 DBs (`tickets` incl. `consumed_hitl_jtis`, `gateway`, `audit` keeping `audit_events` strictly `INSERT`-only for `audit_writer` while granting `SELECT` on `lab_epochs` only if required) cleanly (`exit 0`); integration check verifies `pg_tables.tableowner == '<db>_owner'` and `information_schema.role_table_grants` / `has_table_privilege` for `audit_writer` (no `SELECT`/`UPDATE`/`DELETE`/`TRUNCATE` on `audit_events`) and `audit_reader` (`SELECT` only).
+- **Definition of Done:** Audit writer/reader, Alembic table ownership, and live PostgreSQL privileges verified.
 
 #### `T-04` — `tickets-api` Layered Service, Dynamic DB Pool, Seed (`T-001`–`T-005`) & Lab Reset
 - **Estimate:** `4h`
@@ -331,7 +331,7 @@ flowchart TD
 - **Traces To:** `FR-9, FR-10` / `DESIGN §3.5, §4.6, §6.2, §8.3`
 - **Scope:** `tests/integration/test_at6_audit_ratelimit.py`, `tests/integration/test_at7_dynamic_secrets.py`
 - **Pre-Task Check (Fails Before):** `docker compose run --rm tester uv run pytest tests/integration/test_at6_audit_ratelimit.py tests/integration/test_at7_dynamic_secrets.py` fails (`exit != 0`).
-- **Post-Task Verification:** `docker compose run --rm tester uv run pytest tests/integration/test_at6_audit_ratelimit.py tests/integration/test_at7_dynamic_secrets.py -v` passes (`exit 0`): verifies `AT-6a` correlation trace + `token_summary`, `AT-6b` `mcp-gateway` `429` isolation, `AT-6b-apigw` ephemeral-`sub` throttling, `AT-7.1` leases `<= 300s`, `AT-7.2` `pg_terminate_backend` DB + AppRole token revocation & hot-swap recovery, and `AT-7.3` `secret_scan.py = 0` hits.
+- **Post-Task Verification:** `docker compose run --rm tester uv run pytest tests/integration/test_at6_audit_ratelimit.py tests/integration/test_at7_dynamic_secrets.py -v` passes (`exit 0`): verifies `AT-6a` correlation trace + `token_summary`, `AT-6b` `mcp-gateway` `429` isolation, `AT-6b-apigw` ephemeral-`sub` throttling, `AT-7.1` leases `<= 300s`, `AT-7.2` `pg_terminate_backend` DB lease revocation & hot-swap recovery + periodic AppRole soak (`> 2x` period with DB queries succeeding throughout) + AppRole token revocation cascading child DB termination and failing closed (`503`), and `AT-7.3` `secret_scan.py = 0` hits.
 - **Definition of Done:** All `AT-6` and `AT-7` tests pass on live Compose.
 
 #### `T-15` — UI Walkthrough, NFR Benchmarks, Negative Security Suite (`T-UI-1`, `T-NFR-3`–`6`) & Final `README.md`

@@ -6,22 +6,30 @@ import re
 from pathlib import Path
 from typing import Any
 
+import httpx
+import pytest
+
 from scripts.openbao_init import (
+    SERVICE_ACCESS_SPECS,
+    HttpOpenBaoAdminClient,
     OpenBaoAdminPort,
     provision_openbao_core,
 )
-from src.shared.config import ROOT_DIR, load_config
+from src.shared.config import ROOT_DIR, ConfidentialOidcClientConfig, load_config
 
 
 class FakeOpenBaoAdminClient:
     """In-memory OpenBaoAdminPort double for testing provisioning logic."""
 
-    def __init__(self) -> None:
+    def __init__(self, timeline: list[tuple[str, str]] | None = None) -> None:
         self.mounts: dict[str, dict[str, Any]] = {}
         self.auth_methods: dict[str, dict[str, Any]] = {}
         self.store: dict[str, dict[str, Any]] = {}
         self.mount_calls: list[str] = []
         self.auth_calls: list[str] = []
+        self.secret_id_requests: list[tuple[str, int | None]] = []
+        self.timeline = timeline if timeline is not None else []
+        self._counter = 0
 
     def list_mounts(self) -> dict[str, Any]:
         return dict(self.mounts)
@@ -42,10 +50,49 @@ class FakeOpenBaoAdminClient:
         self.auth_methods[key] = {"type": auth_type}
 
     def write(self, path: str, payload: dict[str, Any]) -> None:
-        self.store[path.lstrip("/")] = payload
+        clean = path.lstrip("/")
+        self.store[clean] = payload
+        self.timeline.append(("openbao.write", clean))
 
     def read(self, path: str) -> dict[str, Any] | None:
         return self.store.get(path.lstrip("/"))
+
+    def read_role_id(self, approle_mount: str, role_name: str) -> str:
+        role_path = f"auth/{approle_mount.strip('/')}/role/{role_name}"
+        if role_path not in self.store:
+            raise KeyError(f"Unknown AppRole {role_name!r}")
+        self.timeline.append(("openbao.read_role_id", role_name))
+        return f"role-id-{role_name}"
+
+    def create_secret_id(
+        self,
+        approle_mount: str,
+        role_name: str,
+        wrap_ttl_seconds: int | None = None,
+    ) -> str:
+        role_path = f"auth/{approle_mount.strip('/')}/role/{role_name}"
+        if role_path not in self.store:
+            raise KeyError(f"Unknown AppRole {role_name!r}")
+        self._counter += 1
+        self.secret_id_requests.append((role_name, wrap_ttl_seconds))
+        self.timeline.append(("openbao.create_secret_id", role_name))
+        if wrap_ttl_seconds is not None:
+            return f"wrapped-{role_name}-{self._counter}"
+        return f"secret-id-{role_name}-{self._counter}"
+
+
+def _parse_table_grants(sql: str) -> dict[str, set[str]]:
+    """Parse `GRANT <privs> ON TABLES TO <roles>;` statements into per-role privilege sets."""
+    grants: dict[str, set[str]] = {}
+    pattern = re.compile(
+        r"GRANT\s+([A-Z,\s]+?)\s+ON\s+TABLES\s+TO\s+([a-zA-Z0-9_,\s]+?)\s*;",
+        re.IGNORECASE | re.DOTALL,
+    )
+    for priv_blob, role_blob in pattern.findall(sql):
+        privs = {p.strip().upper() for p in priv_blob.split(",") if p.strip()}
+        for role in (r.strip() for r in role_blob.split(",") if r.strip()):
+            grants.setdefault(role, set()).update(privs)
+    return grants
 
 
 def test_fake_client_satisfies_openbao_admin_port() -> None:
@@ -56,6 +103,7 @@ def test_postgres_init_sql_enforces_isolation_and_append_only_audit() -> None:
     sql_path: Path = ROOT_DIR / "infra" / "postgres" / "init-dbs.sql"
     sql = sql_path.read_text(encoding="utf-8")
 
+    assert "REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;" in sql
     for db in ("keycloak", "tickets", "gateway", "audit"):
         assert f"CREATE DATABASE {db};" in sql
         assert f"REVOKE ALL ON DATABASE {db} FROM PUBLIC;" in sql
@@ -71,10 +119,21 @@ def test_postgres_init_sql_enforces_isolation_and_append_only_audit() -> None:
     ):
         assert f"CREATE ROLE {role} NOLOGIN;" in sql
 
-    assert "GRANT SELECT, INSERT ON TABLES TO audit_writer;" in sql
-    assert "GRANT SELECT ON TABLES TO audit_reader;" in sql
-    assert not re.search(r"TO\s+audit_writer.*(UPDATE|DELETE)", sql)
-    assert not re.search(r"TO\s+audit_reader.*(INSERT|UPDATE|DELETE)", sql)
+    for owner in ("tickets_owner", "gateway_owner", "audit_owner"):
+        assert f"GRANT {owner} TO postgres;" not in sql
+
+    table_grants = _parse_table_grants(sql)
+    assert table_grants["tickets_app"] == {"SELECT", "INSERT", "UPDATE", "DELETE"}
+    assert table_grants["gateway_app"] == {"SELECT", "INSERT", "UPDATE", "DELETE"}
+    assert table_grants["audit_writer"] == {"INSERT"}
+    assert table_grants["audit_reader"] == {"SELECT"}
+    assert "GRANT USAGE ON SEQUENCES TO audit_writer;" in sql
+    assert "GRANT USAGE, SELECT ON SEQUENCES TO audit_writer;" not in sql
+
+    # Non-vacuity probe (I-5): verify the parser catches forbidden UPDATE/DELETE grants before TO
+    bad_grants = _parse_table_grants("GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO audit_writer;")
+    assert {"UPDATE", "DELETE"} <= bad_grants["audit_writer"]
+
     non_comment_sql = "\n".join(
         line for line in sql.splitlines() if not line.lstrip().startswith("--")
     )
@@ -140,7 +199,7 @@ def test_openbao_core_provisioning_default_and_idempotency() -> None:
         assert f"REVOKE {pg_group}" in rev_sql
         assert 'DROP ROLE IF EXISTS "{{name}}"' in rev_sql
 
-    # Exactly 5 AppRoles in default profile (no tester-role)
+    # Exactly 5 periodic-token AppRoles in default profile (no tester-role, no token_max_ttl)
     approles = {k for k in fake.store if k.startswith("auth/approle/role/")}
     assert approles == {
         "auth/approle/role/web-bff-role",
@@ -153,8 +212,10 @@ def test_openbao_core_provisioning_default_and_idempotency() -> None:
         role_cfg = fake.store[key]
         assert role_cfg["bind_secret_id"] is True
         assert role_cfg["secret_id_num_uses"] == 1
-        assert role_cfg["token_ttl"] == "180s"
-        assert role_cfg["token_max_ttl"] == "300s"
+        assert role_cfg["secret_id_ttl"] == "120s"
+        assert role_cfg["token_period"] == "180s"
+        assert "token_max_ttl" not in role_cfg
+        assert "token_explicit_max_ttl" not in role_cfg
 
     # Least-privilege policy checks (allowed + forbidden)
     web_pol = fake.store["sys/policies/acl/web-bff-policy"]["policy"]
@@ -188,6 +249,22 @@ def test_openbao_core_provisioning_default_and_idempotency() -> None:
     assert "secret/data/keycloak/clients/mcp-gateway" in mgw_pol
     assert "secret/data/audit/hmac-key" in mgw_pol
 
+    # Every active runtime confidential client has exactly one non-tester policy reading its KV path
+    active_conf = [
+        cid
+        for cid, ccfg in cfg.active_clients().items()
+        if isinstance(ccfg, ConfidentialOidcClientConfig)
+    ]
+    runtime_policies = [
+        fake.store[f"sys/policies/acl/{spec.policy_name}"]["policy"]
+        for spec in SERVICE_ACCESS_SPECS
+        if not spec.lab_only
+    ]
+    for cid in active_conf:
+        kv_path = f"secret/data/keycloak/clients/{cid}"
+        readers = [pol for pol in runtime_policies if kv_path in pol]
+        assert len(readers) == 1, f"Expected exactly 1 runtime policy reading {kv_path}, got {len(readers)}"
+
 
 def test_openbao_core_provisioning_test_profile_adds_tester_role() -> None:
     cfg = load_config(profile="test")
@@ -195,9 +272,31 @@ def test_openbao_core_provisioning_test_profile_adds_tester_role() -> None:
     fake = FakeOpenBaoAdminClient()
     provision_openbao_core(fake, cfg, postgres_password="test-pg-pass-not-real")
 
-    assert "auth/approle/role/tester-role" in fake.store
+    tester_role = fake.store["auth/approle/role/tester-role"]
+    assert tester_role["token_period"] == "180s"
+    assert tester_role["secret_id_num_uses"] == 0
+    assert tester_role["secret_id_ttl"] == "0s"
+    assert "token_max_ttl" not in tester_role
+
     tester_pol = fake.store["sys/policies/acl/tester-policy"]["policy"]
     assert "secret/data/keycloak/clients/*" in tester_pol
+    assert "database/creds/tickets-api-role" in tester_pol
+    assert "sys/leases/lookup/*" in tester_pol
     assert "sys/leases/revoke" in tester_pol
     assert "auth/token/revoke-accessor" in tester_pol
     assert "transit/sign" not in tester_pol
+
+
+def test_transit_key_type_mismatch_raises_value_error() -> None:
+    cfg = load_config(profile="default")
+    fake = FakeOpenBaoAdminClient()
+    fake.write("transit/keys/hitl-assertion", {"data": {"type": "ed25519"}})
+
+    with pytest.raises(ValueError, match="mismatched|type"):
+        provision_openbao_core(fake, cfg, postgres_password="test-pg-pass-not-real")
+
+
+def test_http_openbao_unwrap_data_raises_when_data_missing() -> None:
+    resp = httpx.Response(200, json={"errors": []}, request=httpx.Request("GET", "http://openbao:8200/v1/sys/mounts"))
+    with pytest.raises(ValueError, match="missing required 'data'"):
+        HttpOpenBaoAdminClient._unwrap_data(resp)

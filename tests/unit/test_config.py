@@ -39,6 +39,9 @@ def test_default_config_loads_with_security_invariants() -> None:
     assert cfg.hitl.approval_ttl_seconds == 300
     assert cfg.hitl.transit_key_type == "ecdsa-p256"
     assert cfg.openbao.db_pool_max_lifetime_seconds < cfg.openbao.db_default_ttl_seconds
+    assert cfg.openbao.approle_token_period_seconds == 180
+    assert cfg.openbao.secret_id_wrap_ttl_seconds >= cfg.timeouts.startup_seconds
+    assert cfg.openbao.secrets_dir == "/run/openbao-secrets"
 
     assert "lab-admin" not in cfg.active_clients()
     assert "test-short-ttl" not in cfg.active_clients()
@@ -183,6 +186,14 @@ def test_lab_only_reference_consistency_and_apisix_uri_invariants(tmp_path: Path
     with pytest.raises(ValidationError):
         load_config(config_path=p6)
 
+    # Probe 7 (I-2): secret_id_wrap_ttl_seconds < startup_seconds fails fast
+    r7 = _raw_default_config()
+    r7["openbao"]["secret_id_wrap_ttl_seconds"] = 30
+    p7 = tmp_path / "short_wrap_ttl.json"
+    p7.write_text(json.dumps(r7), encoding="utf-8")
+    with pytest.raises(ValidationError, match="secret_id_wrap_ttl_seconds"):
+        load_config(config_path=p7)
+
 
 def test_unknown_profile_raises_value_error() -> None:
     with pytest.raises(ValueError, match="Unknown configuration profile"):
@@ -301,6 +312,10 @@ def test_secret_scan_detects_violations_and_passes_on_repo(tmp_path: Path) -> No
         '{"ok": 1, "secret": "inline-secret-value", "api_key": "inline-key"}\n',
         encoding="utf-8",
     )
+    (tmp_path / "inline_value.json").write_text(
+        '{"value": "leaked-cred", malformed_trailing\n',
+        encoding="utf-8",
+    )
     (tmp_path / "extra_keys.yaml").write_text(
         "secret_id: leaked-secret-id\ntoken: leaked-token\nprivate_key: leaked-pk\n",
         encoding="utf-8",
@@ -319,6 +334,7 @@ def test_secret_scan_detects_violations_and_passes_on_repo(tmp_path: Path) -> No
     flagged_files = {f.relpath for f in findings}
     assert "leaked_realm.json" in flagged_files
     assert "inline_secret.json" in flagged_files
+    assert "inline_value.json" in flagged_files
     assert "extra_keys.yaml" in flagged_files
     assert "safe_apisix.yaml" not in flagged_files
 

@@ -171,6 +171,7 @@ class SessionConfig(_StrictModel):
 
 class OpenBaoConfig(_StrictModel):
     url: NonEmptyStr
+    secrets_dir: NonEmptyStr
     kv_mount: NonEmptyStr
     transit_mount: NonEmptyStr
     database_mount: NonEmptyStr
@@ -178,8 +179,7 @@ class OpenBaoConfig(_StrictModel):
     audit_hmac_kv_path: NonEmptyStr
     keycloak_clients_kv_prefix: NonEmptyStr
     secret_id_wrap_ttl_seconds: int = Field(ge=10, le=300)
-    approle_token_ttl_seconds: int = Field(ge=10, le=300)
-    approle_token_max_ttl_seconds: int = Field(ge=10, le=300)
+    approle_token_period_seconds: int = Field(ge=10, le=300)
     db_default_ttl_seconds: int = Field(ge=10, le=300)
     db_max_ttl_seconds: int = Field(ge=10, le=300)
     db_pool_max_lifetime_seconds: int = Field(ge=10, le=300)
@@ -298,13 +298,13 @@ class AppConfig(_StrictModel):
                 "openbao DB TTL invariant violated: pool_max_lifetime < db_default_ttl <= db_max_ttl <= 300"
             )
 
-        if not (
-            self.openbao.approle_token_ttl_seconds
-            <= self.openbao.approle_token_max_ttl_seconds
-            <= 300
-        ):
+        if not (10 <= self.openbao.approle_token_period_seconds <= 300):
             raise ValueError(
-                "openbao AppRole TTL invariant violated: approle_token_ttl <= approle_token_max_ttl <= 300"
+                "openbao AppRole periodic token invariant violated: 10 <= approle_token_period_seconds <= 300"
+            )
+        if self.openbao.secret_id_wrap_ttl_seconds < self.timeouts.startup_seconds:
+            raise ValueError(
+                "openbao.secret_id_wrap_ttl_seconds must be >= timeouts.startup_seconds"
             )
 
         lab_roles_set = set(self.oidc.lab_roles)
