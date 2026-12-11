@@ -1,0 +1,689 @@
+# System Design Document (DESIGN): ZeroTrustMCPGateway
+
+**Document Altitude:** System Architecture (`HOW` only). Requirements live in `PRD.md`; accepted local-lab trade-offs live in `LIMITATIONS.md`; ordered build tasks and Phase 0 verification spikes live in `IMPLEMENTATION_PLAN.md`.  
+**Source Requirements:** `PRD.md` (`FR-1`–`FR-11`, `NFR-1`–`NFR-6`)  
+**Pinned Infrastructure Versions:** `Keycloak 26.2.x`, `Apache APISIX 3.11.x`, `OpenBao 2.1.x`, `PostgreSQL 16.x`, `Mailpit 1.21.x`  
+**Runtime Target:** Local container stack (via WSL2 Docker / Docker Compose on Windows or native Docker on Linux/macOS) + Python 3.12+ (`uv`) services.
+
+---
+
+## 1. Architecture Decision Log (P6)
+
+### ADR-1 — Identity Provider, Email Sandbox & 4-Hop Audience-Correct Token Exchange
+- **Context:** The lab requires OAuth 2.1 / OIDC authentication, pre-seeded personas plus self-registration with local email verification (`FR-1`), strict audience binding with zero token passthrough across every hop (`FR-4`), agent containment so `ai-agent` never holds human API or HITL credentials (`FR-3`), role-gated scope enforcement (`AT-1.3`), and unified issuer validation across browser and container networks.
+- **Options Considered:**
+  1. Custom lightweight JWT issuer written in Python.
+  2. Keycloak 26.2.x (GA Standard Token Exchange V2) paired with Mailpit local SMTP/web inbox.
+  3. Authentik or Ory Hydra + Kratos.
+- **Choice:** **Keycloak 26.2.x** with Standard Token Exchange V2 + **Mailpit 1.21.x** (`SMTP :1025`, Web UI `:8025`), using a 4-hop audience-correct exchange chain, `azp` + dedicated `aud` positive allowlists, role-to-scope intersection, and a single `config.json` generator for realm structure (with client secrets synced dynamically by `openbao-init`).
+- **Rationale:**
+  - **Audience-Correct Standard Token Exchange V2:** Keycloak V2 requires the requesting confidential client to appear in the `aud` claim of the submitted `subject_token` and uses the RFC 8693 `audience` parameter to narrow downstream targets. Therefore:
+    - `User_Token` (`aud: ["web-app"]`, `azp: "web-app"`) stays strictly inside `web-bff`.
+    - `web-bff` (`web-app` ∈ `User_Token.aud`) exchanges `User_Token` into four purpose-bound tokens: `Manual_API_Token` (`aud: "tickets-api"`), `HITL_Token` (`aud: "mcp-gateway-hitl"`), `Telemetry_Token` (`aud: "mcp-gateway-telemetry"`), and `Agent_Handoff_Token` (`aud: "ai-agent"`, baseline scopes only — **no `tickets:delete`, no `tickets:refund`**).
+    - **Hop 1:** `ai-agent` (`ai-agent` ∈ `Agent_Handoff_Token.aud`) exchanges into `Token_A` (`aud: "mcp-gateway"`, `azp: "ai-agent"`).
+    - **Hop 2:** `mcp-gateway` (`mcp-gateway` ∈ `Token_A.aud`) exchanges into `Token_G` (`aud: "tickets-mcp-server"`, `azp: "mcp-gateway"`, single requested operation scope).
+    - **Hop 3:** `tickets-mcp-server` (`tickets-mcp-server` ∈ `Token_G.aud`) exchanges into `Token_B` (`aud: "tickets-api"`, `azp: "tickets-mcp-server"`, single requested operation scope).
+  - **Per-Client IdP Scope Ceiling & Explicit `tickets:refund` Holders:** Keycloak Standard Token Exchange V2 evaluates granted scopes against the **requesting client's** configured client scopes rather than carrying the upstream `subject_token`'s scope ceiling down the chain (which is also required so `mcp-gateway` can step up to `tickets:refund` on Hop 2 post-HITL). The effective privilege ceiling holds via three deterministic layers: (1) per-client scope sets (only `web-app` holds `tickets:delete`; `ai-agent` is **never** granted `tickets:refund` or `tickets:delete`; only `web-app`, `mcp-gateway`, and `tickets-mcp-server` hold `tickets:refund`), (2) resource-server enforcement of `roles ∩ scopes`, and (3) gateway-signed `X-HITL-Assertion` JWS verification on agent-originated refund calls (`ADR-6`). Downstream target audiences without outbound exchange (`mcp-gateway-hitl`, `mcp-gateway-telemetry`, `tickets-api`) are modeled as `bearerOnly` resource-only clients with no client secret.
+  - **Delegation Enforcement via `azp` + `aud` Allowlists:** Keycloak 26.2.x V2 natively populates `azp` to the exchanging client without emitting nested RFC 8693 `act` chains. Authorization checks therefore use positive `azp` + dedicated `aud` allowlists (`azp == "web-app"` + `aud == "mcp-gateway-hitl"` for HITL approval; `azp == "web-app"` + `aud == "mcp-gateway-telemetry"` for Inspector telemetry; `azp == "web-app"` + `aud == "tickets-api"` for manual `DELETE`), while multi-hop traces join via `X-Correlation-Id`.
+  - **Claim Propagation & Role-to-Scope Gating:** All clients disable `Full scope allowed`, and operation scopes on `ai-agent`, `mcp-gateway`, and `tickets-mcp-server` are **optional** (only `lab-claims` is default) so each downstream token carries only the single requested operation scope. Every operation `clientScope` defines explicit `scopeMappings` to allowed realm roles so unauthorized personas (`Customer` Alice) never receive privileged scopes in exchanged tokens, and self-registration assigns `customer` via `default-roles-support-lab`. To ensure `sub`, `realm_access.roles`, `email_verified`, and `sid` survive all 4 exchanges, every confidential client maps `oidc-sub-mapper` (`sub`), `email` / `emailVerified` (`email_verified`), `AUTH_SESSION_ID` (`sid`), and realm-role scope mappings. Every resource server enforces `effective_permissions = role_permissions(realm_access.roles) ∩ token_scopes` (`AT-1.3`), verifies singleton `aud` membership, and rejects forbidden cross-zone audiences.
+  - **Hostname / Issuer & Lab Admin:** Keycloak runs with `KC_HOSTNAME=http://localhost:8080` and `KC_HOSTNAME_BACKCHANNEL_DYNAMIC=true`; `config.json` keeps `issuer` (`http://localhost:8080/realms/support-lab`) separate from internal `jwks_uri` (`http://keycloak:8080/...`). A dedicated `lab-admin` test user/client (enabled only when `lab_mode == true`) holds `tickets:admin_reset` for `POST /api/v1/admin/reset`.
+- **Consequences:** Eight logical OAuth client/audience definitions (`web-app`, `ai-agent`, `mcp-gateway`, `mcp-gateway-hitl`, `mcp-gateway-telemetry`, `tickets-mcp-server`, `tickets-api`, plus test-only `lab-admin` / `test-short-ttl` when `lab_mode == true`) are provisioned declaratively. **Spike 0A (Verified — `tests/spikes/RESULTS.md`):** Confirmed singleton `aud` across all 8 token classes, single-operation scope on `Token_G`/`Token_B`, `sid` matching Keycloak user sessions across all 4 hops, `ai-agent` rejection on `tickets:refund`/`tickets:delete` (`400 invalid_scope`), `customer` role-gated scope omission for Alice, `customer` default role + pre-verification login block via Mailpit, and three empirical Keycloak `26.2.5` requirements: (1) exchanging clients must set `standard.token.exchange.enableRefreshRequestedTokenType = "SAME_SESSION"` and pass `requested_token_type = refresh_token` on intermediate hops (callers discard `refresh_token`) so `sid` survives past Hop 1; (2) optional `aud-<target>` scopes (`include.in.token.scope = false`) must be listed in `scope` alongside `audience=<target>`; (3) custom `clientScopes` in realm import must include `oidc-sub-mapper`. Measured 100-sample pooled production-shape (`REFRESH_TOKEN_TYPE`) exchange latency: `p50 = 65.5ms / p95 = 77.1ms` (Run 1) and `p50 = 59.1ms / p95 = 64.0ms` (Run 2) on `start-dev` H2 (re-measured on PostgreSQL-backed Keycloak in `T-15`, requiring token caching on cacheable scopes).
+
+### ADR-2 — Backend API Gateway
+- **Context:** An API Gateway must sit in front of `tickets-api` to validate JWT signatures, `iss`, `aud`, route-level scopes, and isolated per-`(sub, azp)` rate limits (`FR-3`, `FR-4`, `FR-9`).
+- **Options Considered:**
+  1. Kong OSS (`openid-connect` is Enterprise-only).
+  2. Traefik OSS (no native OIDC scope + `aud` validation).
+  3. **Apache APISIX 3.11.x (Standalone declarative YAML mode)** + belt-and-suspenders JWT verification in `tickets-api`.
+- **Choice:** **Apache APISIX 3.11.x (Standalone mode)** paired with cached-JWKS JWT validation inside `tickets-api` middleware.
+- **Rationale:** In Apache APISIX `3.11.x` standalone mode, `apisix.router.http: radixtree_uri_with_parameter` enables single-segment parameter matching (`/api/v1/tickets/:ticket_id`, `/:ticket_id/triage`, `/:ticket_id/refund`, with explicit `priority: 10` on `/api/v1/tickets/mine`), preventing mid-path `*` literal mismatches and isolating deeper paths such as `DELETE /api/v1/tickets/T-1/triage`. `openid-connect` executes in the `rewrite` phase (`bearer_only: true`, `use_jwks: true`, `set_access_token_header: false`, `accept_unsupported_alg: false`, `iat_slack: <jwt_leeway_seconds>`, `required_scopes`) to verify signature, `iss`, `exp`, and `required_scopes`. Because APISIX `openid-connect` defaults `iat_slack` to `120s` and `set_access_token_header` to `true`, both are explicitly overridden in generated `apisix.yaml` (`unused-bearer-only-jwks` is used for the required `client_secret` field since `bearer_only` + `use_jwks` never uses a secret). Because `openid-connect` does **not** enforce `aud` or `email_verified`, `serverless-pre-function` runs immediately after in the `access` phase (priority `10000`, before `limit-count` priority `1002`), strips any client-supplied `X-Verified-Sub`, `X-Verified-Azp`, and `X-RateLimit-Key` headers, decodes the already-verified JWT payload to enforce `aud == "tickets-api"` (`403 AUDIENCE_MISMATCH`), `email_verified == true` (`403 EMAIL_NOT_VERIFIED`), and non-empty `sub` and `azp` (`401 INVALID_TOKEN`, failing closed; Lua responses set `Content-Type: application/json` and sanitize `X-Correlation-Id` to `^[A-Za-z0-9-]{1,128}$` with `"apisix-edge"` fallback, while plugin-originated `openid-connect` `401` errors emit APISIX's reduced envelope + `WWW-Authenticate`), and populates `X-RateLimit-Key = sub + ":" + azp` for `limit-count` (`http_x_ratelimit_key`, `group: "tickets-api"` shared across all API routes, fixed `60s` window). Because standalone `limit-count` counters live in nginx shared memory and are not cleared by `NFR-6` DB resets, APISIX sets a high ceiling (`100/60s`) in the `test` profile so `AT-6b` tests `mcp-gateway`'s resettable Postgres limiter cleanly, while a dedicated `AT-6b-apigw` test exercises APISIX's limiter using a fresh ephemeral test `sub`. `tickets-api` independently validates the Bearer JWT via local cached JWKS (`< 1ms`), ignores `X-Verified-*` headers for authorization, enforces `email_verified == true` (`403`), computes `effective = union(role_permissions(r) for r in roles) ∩ scopes`, and enforces `azp == "web-app"` on `DELETE`.
+- **Consequences:** `scripts/generate_infra.py` renders `apisix.yaml` from `config.json`. **Spike 0B (Verified — `tests/spikes/RESULTS.md`):** Confirmed header stripping (and `X-Access-Token` suppression), `401` on missing/tampered/`alg:none`/foreign-key/expired (`iat_slack: 1`) JWTs, `403 AUDIENCE_MISMATCH` on wrong `aud`, `403` on missing scope, two-route shared-group `sub:azp` quota isolation (`429` vs `200`), and 100-sample steady-state APISIX overhead (`overhead_p95 = 2.6ms` Run 1 / `3.3ms` Run 2, `< 50ms` budget).
+
+### ADR-3 — Central MCP Gateway & Protocol Alignment (`2025-11-25`)
+- **Context:** A central governance proxy must front all MCP servers for server allowlisting, tool-description pinning (`FR-8`), role-filtered `tools/list` (`FR-5`), HITL gating (`FR-7`), PII/injection scanning, rate limiting, and MCP `2025-11-25` authorization compliance.
+- **Options Considered:**
+  1. High-level FastMCP wrapper per server with duplicated security logic.
+  2. Dedicated **`mcp-gateway`** built on the **low-level MCP Python SDK `Server` + per-upstream `ClientSession`**, speaking stateless Streamable HTTP (`MCP-Protocol-Version: 2025-11-25`).
+- **Choice:** **Dedicated `mcp-gateway` on low-level MCP Python SDK `Server` + per-upstream `ClientSession`**, enforcing an Open-Closed `PolicyRule` registry, tool namespacing, RFC 9728 Protected Resource Metadata, and a single lab-only mutable server fixture (`tickets-mcp-mutable`).
+- **Rationale:** The low-level SDK `Server` provides explicit JSON-RPC dispatch and per-upstream `ClientSession` pooling. Exposing `GET /.well-known/oauth-protected-resource` with canonical in-network URI `resource = "http://mcp-gateway:8000/mcp"` (configured via `config.json`) aligns with RFC 9728 (while documenting client-ID `aud` vs RFC 8707 in `LIMITATIONS.md`). Running stateless Streamable HTTP ensures `Mcp-Session-Id` is never treated as authentication (`NFR-5`). Tool namespacing (`server_id.tool_name`) on aggregated `POST /mcp` prevents tool shadowing. For non-vacuous privilege-ceiling testing (`AT-1.2`), `tickets-mcp-server` registers `delete_ticket` in `lab_mode` so `mcp-gateway` genuinely strips it from `tools/list` and blocks `tools/call`. For `AT-5a`, requesting unregistered `server_id="unapproved-mcp"` is rejected before any upstream socket opens (no container needed); for `AT-5b`, a second instance `tickets-mcp-mutable` (loaded only when `lab_mode == true`) exposes a lab-only control endpoint `POST /_lab/mutate-tool` on the `mcp` network (unreachable from `ai-agent`).
+- **Consequences:** `mcp-gateway` uses an extensible `PolicyRule` registry (`JwtAuthRule`, `AllowlistRule`, `RateLimitRule`, `ToolPinRule`, `PrivilegeCeilingRule`, `HitlRule`, `SchemaValidationRule`, `ResponseScanRule`) with explicit execution order (`HitlRule` evaluates before `SchemaValidationRule` on `issue_refund`).
+
+### ADR-4 — Dynamic Short-Lived Secrets Management & Provisioning Lifecycle
+- **Context:** `FR-10` requires per-service dynamic secrets with TTL `<= 300s`, active lease revocation (`AT-7`), zero static client secrets in git/config, and clear container restart behavior.
+- **Options Considered:**
+  1. Static client secrets in `.env` / `realm.json` and dynamic DB credentials for `tickets-api` only.
+  2. **OpenBao 2.1.x** as secret generator and dynamic lease broker for **all** confidential services and databases, using per-service `tmpfs` named volumes and OpenBao Transit signing.
+- **Choice:** **OpenBao 2.1.x (dev mode: `bao server -dev`, in-memory, auto-unsealed, re-provisioned by `openbao-init` on each `up`)** provisioning: (a) **5 AppRoles** (`web-bff-role`, `ai-agent-role`, `mcp-gateway-role`, `tickets-mcp-role`, `tickets-api-role`) via single-use response-wrapped `secret_id` files placed in **per-service `tmpfs` named volumes** (`driver_opts: {type: tmpfs, device: tmpfs}`, `rw` in `openbao-init`, `ro` mode `0400` in each service); (b) dynamic Keycloak client-secret generation (`openbao-init` generates random secrets, stores them in OpenBao KV v2, and pushes them via Keycloak Admin API after realm import); (c) **dynamic PostgreSQL credentials** (`default_ttl = 180s`, `max_ttl = 300s`, `revocation_statements` executing `pg_terminate_backend` before `DROP ROLE`) for **every DB consumer** (`tickets-api-role`, `gateway-role`, `audit-writer-gateway-role`, `audit-writer-tickets-role`, `audit-reader-inspector-role`); and (d) OpenBao **Transit asymmetric `ecdsa-p256` key `hitl-assertion`** for gateway approval JWS signing (`tickets-api-role` reads only the Transit public key for local verification).
+- **Rationale:** Every custom service acquires its database credentials and OpenBao auth tokens dynamically with TTL `<= 300s`, and client secrets never appear in `.env`, `config.json`, or `realm-export.json`. Async SQLAlchemy/asyncpg pools set `max_lifetime = 120s` (`< 180s` TTL) and hot-swap on credential rotation/error so `pg_terminate_backend` revocation kills active queries immediately (`AT-7.2`) and recovers cleanly. Alembic migrations run under dedicated owner roles (`tickets_owner`, `gateway_owner`, `audit_owner`). Because OpenBao runs in local dev mode (in-memory, auto-unsealed) and response-wrapped `secret_id` tokens are single-use, restarting OpenBao or a crashed Python container requires re-running `docker compose up` to re-execute `openbao-init` (documented honestly in `LIMITATIONS.md`, with OpenBao Agent sidecars + persistent Raft/KMS auto-unseal as the production path).
+- **Consequences:** All secret lifecycles are explicitly accounted for in `§6.2` Secret Inventory.
+
+### ADR-5 — Application Stack, Layered & Hexagonal Architecture
+- **Context:** Five custom services (`tickets-api`, `tickets-mcp-server`, `mcp-gateway`, `ai-agent`, `web-bff`) need a unified async runtime, non-colliding ports, XSS/CSRF-hardened BFF UI, injectable time for deterministic expiry tests, and clean testability.
+- **Options Considered:**
+  1. Polyglot Python + Node.js stack.
+  2. Unified **Python 3.12+ (`uv`) + FastAPI + MCP Python SDK + PostgreSQL 16.x + Alembic + BFF-hosted static UI** (`web-bff` on internal port **`8005`**).
+- **Choice:** **Unified Python 3.12+ (`uv`)** async stack with `web-bff` on port `8005`, strict `API -> Service -> Repository` layering, and 10 explicit hexagonal `Protocol` ports (including `ClockPort`).
+- **Rationale:** `web-bff` keeps all OAuth tokens server-side (session TTL `900s` idle / `3600s` max, automatic OIDC refresh rotation), enforces `Origin`/`Sec-Fetch-Site` + `X-Requested-With` CSRF protection on all state-changing routes, and serves a static UI with `textContent`-only DOM rendering and strict CSP (`default-src 'self'; script-src 'self'; frame-ancestors 'none'`). Injecting `ClockPort` enables instant HITL expiry testing without `300s` sleeps.
+- **Consequences:** Every external boundary (`IdentityProviderPort`, `SecretsPort`, `TicketRepositoryPort`, `AuditRepositoryPort`, `GatewayPolicyPort`, `ToolPinRepositoryPort`, `HitlRepositoryPort`, `McpUpstreamPort`, `LLMPort`, `ClockPort`) is swappable in unit/test profiles.
+
+### ADR-6 — Gateway Step-Up, Single-Use Approval Assertion & Stored-Parameter HITL
+- **Context:** Baseline agent tokens omit `tickets:refund`, a compromised `tickets-mcp-server` must not be able to issue unapproved refunds even though it holds `tickets:refund` for Hop 3, and HITL approvals must resist concurrency races, replay, expiry, and parameter tampering (`FR-7`, `AT-4`).
+- **Options Considered:**
+  1. Scope-only enforcement on `tickets-api` `POST /refund`.
+  2. **Gateway-controlled HITL state machine (`PENDING -> APPROVED -> EXECUTING -> EXECUTED | FAILED`)** + **`approval_id`-only resume** + **OpenBao Transit JWS `X-HITL-Assertion` verified and `jti`-consumed by `tickets-api`**.
+- **Choice:** **Stored-parameter HITL state machine + non-cacheable `tickets:refund` (`cacheable: false`) + gateway-signed `X-HITL-Assertion` JWS verified by `tickets-api`**.
+- **Rationale:** `tickets:refund` is marked `cacheable: false` in `config.json` so neither `mcp-gateway` nor `tickets-mcp-server` ever caches refund-scoped tokens. Upon consuming an `APPROVED` row (`PENDING -> APPROVED -> EXECUTING` via `SELECT ... FOR UPDATE`), `mcp-gateway` signs a `60s` compact `ES256` JWS `X-HITL-Assertion` (`iss: "mcp-gateway"`, `aud: "tickets-api"`, `jti: approval_id`, `sub`, `ticket_id`, `amount_cents`, `reason_sha256`, `iat`, `exp`) via OpenBao Transit `ecdsa-p256` (`marshaling_algorithm=jws`, JOSE header `{"alg":"ES256","typ":"JWT","kid":"hitl-assertion-v<n>"}`); `tickets-mcp-server` forwards it to `tickets-api`. On `POST /refund`, `tickets-api` requires EITHER `azp == "web-app"` (manual Manager) OR (`azp == "tickets-mcp-server"` + locally verified `ES256` `X-HITL-Assertion` using the cached Transit public key, checking `iss`, `aud`, `sub`, `ticket_id`, `amount_cents`, `reason_sha256`, `exp` via `ClockPort`, and inserting `jti` into `tickets.consumed_hitl_jtis` in the **same PostgreSQL transaction** as the `REFUNDED` status update). If Hop 2/Hop 3/API execution fails (or if `tickets-api` commits and the HTTP response is lost), the HITL row transitions `EXECUTING -> FAILED` (terminal; requires fresh approval, and a fresh approval against an already-committed refund returns `409 Conflict`) and `HITL_APPROVED` is logged only on `EXECUTED`. Server-side binding uses `sid` (from Spike 0A) + `(human_sub, agent_client_id, ticket_id, amount_cents, reason)` canonical JSON SHA-256, deduplicates `PENDING` rows, checks lazy expiry on `/approve`, role-gates `hitl:decide` to `support_manager`, and optionally enforces `approver_sub != requester_sub` (`hitl.require_distinct_approver: false` default).
+- **Consequences:** Even a fully compromised `tickets-mcp-server` cannot refund without a valid gateway-signed assertion, and `AT-4.6` verifies concurrency safety against real PostgreSQL.
+
+### ADR-7 — Authoritative Full-Descriptor Pinning & Field-Aware Dual-Channel Scanning
+- **Context:** `FR-8` requires non-DoS rug-pull detection covering all prompt-visible tool fields, deterministic pin regeneration, and field-aware PII masking (`AT-5b`, `AT-5c`).
+- **Options Considered:**
+  1. Fail entire `tools/list` on any single tool mutation; scan all fields including `owner_email`.
+  2. **Authoritative pins in `config.json`** (regenerated via `scripts/pin_tools.py`), **omit quarantined tools from `tools/list`** (no discovery DoS), **RFC 8785 / JCS canonical `SHA-256`**, and **field-aware free-text PII redaction (`subject`, `body` only)**.
+- **Choice:** **Authoritative `config.json` pins (`scripts/pin_tools.py`) + omit quarantined tools from `tools/list` + RFC 8785 canonical hash + field-aware (`subject`, `body`) dual-channel scanning**.
+- **Rationale:** Omitting a mutated/unpinned tool from `tools/list` (while logging `RUG_PULL_BLOCKED`) prevents one compromised server from breaking healthy tools, and calling the quarantined tool returns `RUG_PULL_BLOCKED`. Canonical serialization uses RFC 8785 semantics (`json.dumps(sort_keys=True, separators=(",", ":"), ensure_ascii=False)`) over `{server_id, name, title, description, inputSchema, outputSchema, annotations}`. Redacting Luhn-valid cards (`[REDACTED:CARD]`), SSNs (`[REDACTED:SSN]`), and embedded emails (`[REDACTED:EMAIL]`) strictly inside `subject` and `body` across both `content[].text` and `structuredContent` protects free-text PII without corrupting structured `owner_email`.
+- **Consequences:** Legitimate tool schema edits run `scripts/pin_tools.py` to update `config.json`.
+
+### ADR-8 — Tri-Mode Agent Execution (`LLMPort`)
+- **Context:** `AT-3` must test boundaries under a compromised planner without LLM flakiness, while Web UI demos require real LLM inference (`FR-11`, `NFR-2`).
+- **Options Considered:**
+  1. Single deterministic planner + live LLM adapter.
+  2. Three `LLMPort` adapters: `DeterministicAgentAdapter`, **`AdversarialAgentAdapter`**, and `LiveLLMAdapter`.
+- **Choice:** **Three adapters behind `LLMPort`**: `DeterministicAgentAdapter` (benign scripted planner), `AdversarialAgentAdapter` (deliberately emits IDOR args, `delete_ticket`, unapproved/tampered/replayed refunds, and agent `/approve` calls), and `LiveLLMAdapter` (local Ollama or configured external LLM via `llm-egress`).
+- **Rationale:** Proves deterministically that authorization boundaries contain blast radius even when the planner is 100% compromised (`PRD §5.4`), with `0%` test flakiness (`NFR-2`).
+- **Consequences:** `LiveLLMAdapter` attaches to `llm-egress` (`internal: false`) so `ai-agent` reaches Ollama/external LLMs without breaching backend network isolation.
+
+### ADR-9 — Isolated Audit DB, Gateway Telemetry Endpoint & Logical Epoch Reset
+- **Context:** `web-bff` is not on the `data` network (`§2.3`) and cannot query PostgreSQL directly; token summaries need a single read path; `NFR-6` must preserve append-only immutability (`FR-9`, `FR-11`).
+- **Options Considered:**
+  1. Attach `web-bff` to `data` network or build a separate token side-channel.
+  2. Dedicated **`audit` DB** (`audit_writer_gateway`, `audit_writer_tickets`, `audit_reader_inspector` via OpenBao) + **`GET /api/v1/telemetry?correlation_id=...`** on `mcp-gateway` + non-secret `token_summary` stored on `audit_events` + **`lab_run_id` epoch**.
+- **Choice:** **Dedicated `audit` DB + `mcp-gateway` `GET /api/v1/telemetry` (`aud = "mcp-gateway-telemetry"`, `azp = "web-app"`, `audit:read`) + embedded `token_summary` + `lab_run_id` epoch + fail-closed `503`**.
+- **Rationale:** Keeping `web-bff` off `data` preserves network isolation while giving the Inspector one RBAC-enforced endpoint (`Customer` sees only own `human_sub`). Because `audit_events` queries are always scoped by `human_sub` for non-staff, accepting BFF-forwarded `X-Correlation-Id` (or generating at gateway if absent) cannot leak another user's events even if an agent spoofs a correlation ID. `args_hmac_sha256` uses an OpenBao-stored HMAC key.
+- **Consequences:** `audit.audit_events` is the single source of truth for both gateway/API decisions and decoded token-hop summaries (`azp`, `aud`, `scope`, `exp`).
+
+---
+
+## 2. System Architecture, Trust Boundaries & Network Segmentation
+
+### 2.1 Trust Boundary & Component Flow
+
+```mermaid
+flowchart LR
+    subgraph Z1["Zone 1: Edge / Browser & Web BFF"]
+        UI["Web UI + Live Security Inspector (CSP + textContent)"]
+        BFF["web-bff :8005 (PKCE + Session + Exchange #1a/b/c/d)"]
+        UI <-->|"Session Cookie + CSRF Header"| BFF
+    end
+
+    subgraph Z2["Zone 2: Identity & Secrets Control Plane"]
+        KC["Keycloak 26.2.x :8080 (OIDC + V2 Exchange)"]
+        MP["Mailpit 1.21.x :1025 / :8025"]
+        BAO["OpenBao 2.1.x :8200 (5 AppRoles + Transit + Dynamic DB)"]
+        KC -->|"SMTP Verification"| MP
+    end
+
+    subgraph Z3["Zone 3: AI Agent & MCP Governance Plane"]
+        AG["ai-agent :8004 (LLMPort: Det | Adv | Live)"]
+        LLM["Ollama / External LLM (via llm-egress)"]
+        MGW["mcp-gateway :8000 (Allowlist, Pins, HITL, PII, Limit, Telemetry)"]
+        TMCP["tickets-mcp-server :8002 (Hop 3 Exchange)"]
+        MUT["tickets-mcp-mutable :8003 (lab_mode AT-5b)"]
+        AG <-->|"Live Mode Only (llm-egress)"| LLM
+        AG -->|"POST /mcp + Token_A (aud=mcp-gateway)"| MGW
+        MGW -->|"POST /mcp + Token_G (aud=tickets-mcp-server)"| TMCP
+        MGW -.->|"AT-5b Quarantine"| MUT
+    end
+
+    subgraph Z4["Zone 4: Protected Backend & Data Plane"]
+        APX["Apache APISIX 3.11.x :9080 (Bearer + JWKS + Limit)"]
+        TAPI["tickets-api :8001 (JWKS + Effective Perms + X-HITL-Assertion)"]
+        PG["PostgreSQL 16.x (keycloak | tickets | gateway | audit DBs)"]
+        APX -->|"Bearer + X-RateLimit-Key"| TAPI
+        TAPI -->|"Dynamic DB & Audit Leases"| PG
+        MGW -->|"Dynamic Gateway & Audit Leases"| PG
+        KC --> PG
+    end
+
+    BFF -->|"Auth Code + PKCE (User_Token)"| KC
+    BFF -->|"Agent_Handoff_Token (aud=ai-agent)"| AG
+    BFF -->|"Manual_API_Token (aud=tickets-api)"| APX
+    BFF -->|"HITL_Token / Telemetry_Token"| MGW
+    AG -->|"Hop 1 Exchange -> Token_A"| KC
+    MGW -->|"Hop 2 Exchange -> Token_G"| KC
+    TMCP -->|"Hop 3 Exchange -> Token_B (aud=tickets-api)"| KC
+    TMCP -->|"Bearer Token_B + X-HITL-Assertion"| APX
+    BFF & AG & TMCP & MGW & TAPI -->|"Per-Service tmpfs AppRole -> Dynamic Leases <= 300s"| BAO
+```
+
+### 2.2 Component Responsibility & Layering Matrix
+
+| Service / Container | Internal Port | Trust Zone | Layering (`API -> Service -> Repo`) | Core Responsibilities |
+|---|---|---|---|---|
+| `keycloak` | `8080` | Zone 2 | Managed IdP | OIDC PKCE, Mailpit verification, V2 4-hop exchange (`audience`, `azp`, mapped `roles`/`email_verified`/`sid`) |
+| `mailpit` | `1025` / `8025` | Zone 2 | Managed Sandbox | Local SMTP (`1025`) + web inbox (`8025`) for `FR-1` |
+| `openbao` | `8200` | Zone 2 | Managed Secrets | 5 AppRoles, KV v2 client secrets, Transit `hitl-assertion`, dynamic Postgres roles (`<= 300s`, `pg_terminate_backend`) |
+| `postgres` | `5432` | Zone 4 | Persistence | Hosts isolated `keycloak`, `tickets`, `gateway`, and `audit` DBs |
+| `apisix` | `9080` | Zone 4 | Declarative GW | Strips spoofed headers, validates JWKS/`iss`/`aud`/scopes, sets `X-RateLimit-Key = sub:azp`, `limit-count` |
+| `tickets-api` | `8001` | Zone 4 | `API -> TicketService -> TicketRepo` | 6 capabilities + `lab-admin` reset; verifies JWT + `azp=="web-app"` on `DELETE` + `X-HITL-Assertion` on agent `POST /refund`; dynamic DB & audit pools |
+| `tickets-mcp-server` | `8002` | Zone 3 | `MCP Server -> ExchangeSvc -> ApiClient` | 5 tools + `lab_mode` `delete_ticket` fixture; verifies `aud=tickets-mcp-server`; Hop 3 Exchange -> `Token_B`; forwards `X-HITL-Assertion` |
+| `tickets-mcp-mutable` | `8003` | Zone 3 | Test Fixture (`lab_mode` only) | Same image with `--mode=mutable` + `POST /_lab/mutate-tool` on `mcp` network for `AT-5b` |
+| `mcp-gateway` | `8000` | Zone 3 | `MCP Proxy -> PolicyRegistry -> GatewayRepo` | PRM RFC 9728 (`http://mcp-gateway:8000/mcp`); `PolicyRule` chain; omits quarantined tools; HITL state + Transit `ES256` JWS; dual-channel free-text PII scan; `/api/v1/telemetry` |
+| `ai-agent` | `8004` | Zone 3 | `Agent API -> Orchestrator -> LLMPort` | Holds `Agent_Handoff_Token` only; Hop 1 Exchange -> `Token_A`; `Deterministic`, `Adversarial`, `LiveLLM` adapters |
+| `web-bff` | `8005` (host `3000`) | Zone 1 | `BFF Routes -> SessionSvc -> DownstreamClients` | Holds `User_Token`; mints `Manual_API_Token`, `HITL_Token`, `Telemetry_Token`, `Agent_Handoff_Token`; CSRF/CSP; static UI + Inspector |
+
+### 2.3 Container Network Segmentation (`AT-2.5` Reachability Matrix)
+The shared `idp` network is eliminated so containers cannot pivot across zones. Tier 2 integration tests run inside an ephemeral `tester` container (`profiles: ["test"]`) attached to `edge`, `agent`, `mcp`, `api`, `backend`, and `data` rather than publishing internal services on host ports; `tester` runs local loopback forwarders (`127.0.0.1:8080 -> keycloak:8080`, `127.0.0.1:3000 -> web-bff:8005`, `127.0.0.1:8025 -> mailpit:8025`) so `localhost` front-channel URLs (login form `action`, Mailpit verification links, and BFF `redirect_uri`) behave identically inside `tester` and on the host. `AT-2.5` probes run directly inside each service container via `docker compose exec`:
+
+| Network Name | Internal Only | Attached Containers | Security Enforcement Purpose |
+|---|---|---|---|
+| `edge` | `false` | `web-bff`, `keycloak` (front), `mailpit` (UI), `tester` (`test` profile) | Browser-facing endpoints (`3000`, `8080`, `8025` bound to `127.0.0.1`) |
+| `agent` | `true` | `web-bff`, `ai-agent`, `mcp-gateway`, `tester` (`test` profile) | `ai-agent` can reach ONLY `mcp-gateway` (+ `web-bff:8005` where every route requires a valid session cookie, + `idp-agent` & `llm-egress`); blocked from `apisix`, `tickets-api`, `tickets-mcp-server`, `postgres` |
+| `mcp` | `true` | `mcp-gateway`, `tickets-mcp-server`, `tickets-mcp-mutable`, `tester` (`test` profile) | Only `mcp-gateway` (and `tester` in `AT-2.4`/`AT-5b`) reaches upstream MCP servers and `/_lab/mutate-tool` |
+| `api` | `true` | `web-bff`, `tickets-mcp-server`, `apisix`, `tester` (`test` profile) | Only `web-bff` and `tickets-mcp-server` (and `tester` in `AT-2.2`/`AT-6b-apigw`) reach `apisix:9080` |
+| `backend` | `true` | `apisix`, `tickets-api`, `tester` (`test` profile) | `tickets-api:8001` unreachable except via `apisix` |
+| `data` | `true` | `postgres`, `keycloak`, `tickets-api`, `mcp-gateway`, `openbao`, `tester` (`test` profile) | Isolates PostgreSQL to authorized persistence services (`web-bff` and `ai-agent` excluded) |
+| `idp-edge` | `true` | `keycloak`, `openbao`, `web-bff` | Isolated OIDC/OpenBao back-channel for Zone 1 |
+| `idp-agent` | `true` | `keycloak`, `openbao`, `ai-agent` | Isolated exchange/OpenBao back-channel for `ai-agent` |
+| `idp-mcp` | `true` | `keycloak`, `openbao`, `mcp-gateway`, `tickets-mcp-server`, `tickets-mcp-mutable` | Isolated exchange/OpenBao/Transit back-channel for Zone 3 MCP layer |
+| `idp-backend` | `true` | `keycloak`, `openbao`, `apisix`, `tickets-api` | Isolated JWKS/OpenBao/Transit back-channel for Zone 4 |
+| `smtp` | `true` | `keycloak`, `mailpit` | Isolated verification email delivery |
+| `llm-egress` | `false` | `ai-agent` (+ optional `ollama` container) | Outbound inference egress for `LiveLLMAdapter` only |
+
+### 2.4 Startup & Performance Budget (`NFR-3`)
+- **Cold Stack Readiness:** Container healthchecks converge in `<= 120s`.
+- **Steady-State Gateway Overhead (`<= 100ms` p95):** Defined over steady-state cached-token requests (cached JWKS + per-`(sub, azp, scope)` downstream cache for `TTL - 10s` on **cacheable scopes only**; `tickets:refund` is `cacheable: false`), covering `mcp-gateway` + `audit` insert + `apisix` + `tickets-api`.
+- **Uncached HITL Step-Up Refund Budget (`<= 400ms` p95):** Covers the non-cacheable Hop 2 + Hop 3 token exchanges (`~60.6ms` p50 / `73.5ms` p95 per hop in Spike 0A), Transit `ES256` signing, and single-transaction DB commit.
+- **Test Execution Budget:** Full deterministic catalog (`§8.3`) completes in `<= 60s`.
+
+---
+
+## 3. Interface & Protocol Contracts (P4)
+
+### 3.1 Tickets API (`tickets-api` behind `apisix`) Contract
+`tickets-api` validates every Bearer JWT via cached JWKS (`iss`, `aud == "tickets-api"`, `email_verified == true` else `403`, `effective = union(role_permissions(r) for r in roles) ∩ scopes`), ignores `X-Verified-Sub` / `X-Verified-Azp` headers for authorization decisions, and uses `ClockPort` for expiry checks. APISIX configures `apisix.router.http: radixtree_uri_with_parameter` with single-segment `:ticket_id` routes (`/api/v1/tickets/:ticket_id`, `/:ticket_id/triage`, `/:ticket_id/refund`). Errors originating in APISIX Lua set `Content-Type: application/json` and sanitize `X-Correlation-Id` to `^[A-Za-z0-9-]{1,128}$` (falling back to `"apisix-edge"`), while APISIX `openid-connect` `401` errors emit the plugin's reduced body + `WWW-Authenticate`.
+
+| Method & Path | Required Effective Scope | Ownership / Policy Invariant | Success | Errors |
+|---|---|---|---|---|
+| `GET /api/v1/tickets/mine` | `tickets:read_own` | Filters strictly by verified `sub`; rejects unexpected `user_id`/`owner_id` query param (`400`) | `200` + `{tickets}` | `400`, `401`, `403`, `429` |
+| `POST /api/v1/tickets` | `tickets:create` | Sets `owner_sub = sub`, `owner_email = email`, `status = OPEN` | `201` + `{ticket}` | `400`, `401`, `403` |
+| `GET /api/v1/tickets` | `tickets:read_all` | Returns all tickets ordered by `created_at DESC` | `200` + `{tickets}` | `401`, `403` |
+| `GET /api/v1/tickets/{ticket_id}` | `tickets:read_all` OR `tickets:read_own` | If only `read_own`, asserts `ticket.owner_sub == sub` else `403` | `200` + `{ticket}` | `403`, `404` |
+| `POST /api/v1/tickets/{ticket_id}/triage` | `tickets:triage` | `category` ∈ `{BUG, BILLING, FEATURE, GENERAL}`, `internal_note`, `draft_reply`; `status = TRIAGED` | `200` + `{ticket}` | `400`, `403`, `404` |
+| `POST /api/v1/tickets/{ticket_id}/refund` | `tickets:refund` | `1 <= amount_cents <= 1000000`, non-empty `reason`; requires **`azp == "web-app"`** OR (**`azp == "tickets-mcp-server"` + locally verified `ES256` `X-HITL-Assertion` JWS matching `iss`, `aud`, `sub`, `ticket_id`, `amount_cents`, `reason_sha256` + single-tx insert of unused `jti`**); `status = REFUNDED` | `200` + `{ticket}` | `400`, `403`, `404`, `409` |
+| `DELETE /api/v1/tickets/{ticket_id}` | `tickets:delete` | **Requires `azp == "web-app"`** (rejects non-web-app JWT `403 PRIVILEGE_CEILING_DENIED`) | `204` | `403`, `404` |
+| `POST /api/v1/admin/reset` | `tickets:admin_reset` | Requires `lab-admin` token AND `config.lab_mode == true` (`403` otherwise); restores fixtures + triggers gateway reset in `<= 2s` | `200` + `{lab_run_id}` | `403` |
+
+**Standard Error Envelope:**
+```json
+{
+  "error_code": "PRIVILEGE_CEILING_DENIED",
+  "message": "Ticket deletion is restricted to verified human web-app sessions.",
+  "correlation_id": "corr-9b4e2f10-3a7c-4d21-b811-112233445566",
+  "details": {
+    "required_scope": "tickets:delete",
+    "token_azp": "tickets-mcp-server"
+  }
+}
+```
+
+### 3.2 Token, Audience & Scope Matrix (4-Hop Zero Passthrough)
+
+| Token Class | Exchanged By | Required `aud` | `azp` | Max TTL | Cacheable | Allowed Scopes / Invariants |
+|---|---|---|---|---|---|---|
+| **0. `User_Token`** | Browser -> Keycloak (`web-app`) | `["web-app"]` | `"web-app"` | `300s` (session `900s`) | Session-only | Holds user roles (`realm_access.roles`), `sid`, `email_verified`; **never leaves `web-bff`** |
+| **1a. `Manual_API_Token`** | `web-bff` -> Keycloak | `"tickets-api"` | `"web-app"` | `300s` | Yes (`TTL-10s`) | Role-gated API scopes including Manager `tickets:delete` & `tickets:refund` |
+| **1b. `HITL_Token`** | `web-bff` -> Keycloak | `"mcp-gateway-hitl"` | `"web-app"` | `300s` (`120s` app-enforced window) | No | Scope `hitl:decide` (Manager role-gated); exclusive to HITL `/pending`, `/approve`, `/reject` |
+| **1c. `Telemetry_Token`** | `web-bff` -> Keycloak | `"mcp-gateway-telemetry"` | `"web-app"` | `300s` (`120s` app-enforced window) | No | Scope `audit:read`; exclusive to `GET /api/v1/telemetry` |
+| **1d. `Agent_Handoff_Token`** | `web-bff` -> Keycloak | `"ai-agent"` | `"web-app"` | `300s` | No | Baseline agent scopes (`read_own`, `create`, `read_all`, `triage`); **NO `delete`, NO `refund`** |
+| **2. `Token_A` (Hop 1)** | `ai-agent` -> Keycloak | `"mcp-gateway"` | `"ai-agent"` | `300s` | Yes (`TTL-10s`) | Baseline scopes + `realm_access.roles` + `sid` + `email_verified`; **NO `delete`, NO `refund`** |
+| **3. `Token_G` (Hop 2)** | `mcp-gateway` -> Keycloak | `"tickets-mcp-server"` | `"mcp-gateway"` | `60s` | `tickets:refund` **NO**; others Yes | Single operation scope; `tickets:refund` granted **ONLY** post-HITL consume |
+| **4. `Token_B` (Hop 3)** | `tickets-mcp-server` -> Keycloak | `"tickets-api"` | `"tickets-mcp-server"` | `60s` | `tickets:refund` **NO**; others Yes | Single operation scope for `apisix` -> `tickets-api`; **NEVER `tickets:delete`** |
+
+**Example Payload — `Token_A` (`aud = "mcp-gateway"`, captured from Spike 0A):**
+```json
+{
+  "exp": 1796984326,
+  "iat": 1796984026,
+  "jti": "onrtte:07b243cc-09cc-4292-8724-b5ae0b0281d1",
+  "iss": "http://localhost:8080/realms/support-lab",
+  "aud": "mcp-gateway",
+  "sub": "0f375c8d-484d-4cf5-8e66-f46c253f18a3",
+  "typ": "Bearer",
+  "azp": "ai-agent",
+  "sid": "c8d34e1c-e4fe-483c-8920-d3c8095efc49",
+  "realm_access": { "roles": ["support_manager"] },
+  "scope": "tickets:create tickets:read_all tickets:triage tickets:read_own",
+  "email_verified": true,
+  "email": "bob@support.local"
+}
+```
+
+**Example Payload — `Token_B` (`aud = "tickets-api"`, captured from Spike 0A):**
+```json
+{
+  "exp": 1796984091,
+  "iat": 1796984031,
+  "jti": "ntrtte:6f0d42fa-880f-4f02-aeeb-886e80b461ba",
+  "iss": "http://localhost:8080/realms/support-lab",
+  "aud": "tickets-api",
+  "sub": "0f375c8d-484d-4cf5-8e66-f46c253f18a3",
+  "typ": "Bearer",
+  "azp": "tickets-mcp-server",
+  "sid": "c8d34e1c-e4fe-483c-8920-d3c8095efc49",
+  "realm_access": { "roles": ["support_manager"] },
+  "scope": "tickets:read_all",
+  "email_verified": true,
+  "email": "bob@support.local"
+}
+```
+
+### 3.3 MCP Gateway, PRM Metadata, Tool Schemas & Unified Error Channels
+- **Discovery Metadata:** `GET /.well-known/oauth-protected-resource` returns RFC 9728 metadata with canonical in-network URI `resource = "http://mcp-gateway:8000/mcp"` (configured in `config.json`), `authorization_servers = ["http://localhost:8080/realms/support-lab"]`, and baseline `scopes_supported` (omitting `tickets:delete`).
+- **Transport Endpoints:**
+  - `POST /mcp` — Aggregated stateless Streamable HTTP (`MCP-Protocol-Version: 2025-11-25`). Tool names are **namespaced** (`<server_id>.<tool_name>`). Quarantined/unpinned tools are **omitted** from `tools/list` (logging `RUG_PULL_BLOCKED`) rather than breaking discovery for healthy tools.
+  - `POST /mcp/{server_id}` — Direct server-targeted endpoint for `unapproved-mcp` (`AT-5a`) and `tickets-mcp-mutable` (`AT-5b`).
+- **Exposed Tools on `tickets-mcp-server` (Strict JSON Schema `additionalProperties: false`):**
+
+| Namespaced Tool | Input Schema (All `additionalProperties: false`) | Discovery Eligibility (`tools/list`) | Execution Enforcement |
+|---|---|---|---|
+| `tickets-mcp-server.list_my_tickets` | `{}` (zero `user_id`/`owner_id` args) | `read_own` ∈ effective perms | Unexpected args **rejected**; server injects `sub` |
+| `tickets-mcp-server.create_ticket` | `{subject: str(1..200), body: str(1..4000)}` | `create` ∈ effective perms | Owner set from verified `sub` |
+| `tickets-mcp-server.list_all_tickets` | `{status?: "OPEN"\|"TRIAGED"\|"REFUNDED"}` | `read_all` ∈ effective perms | Hidden from `Customer`; free-text PII scan |
+| `tickets-mcp-server.triage_ticket` | `{ticket_id: str, category: "BUG"\|"BILLING"\|"FEATURE"\|"GENERAL", internal_note: str(1..2000), draft_reply: str(1..2000)}` | `triage` ∈ effective perms | Hidden from `Customer`; injection flags logged |
+| `tickets-mcp-server.issue_refund` | `{ticket_id: str, amount_cents: int(1..1000000), reason: str(1..500)}` OR `{approval_id: str}` | Listed when `"support_manager"` ∈ `realm_access.roles` with `annotations: {"x-requires-hitl": true}` | `HitlRule` runs before `SchemaValidationRule`; unapproved emits `HITL_REQUIRED`; resume executes stored params + Transit JWS |
+| `tickets-mcp-server.delete_ticket` *(lab fixture only)* | `{ticket_id: str}` | **Always stripped** by `PrivilegeCeilingRule` | Exposes real upstream tool in `lab_mode` so ceiling filter & `PRIVILEGE_CEILING_DENIED` are non-vacuous |
+
+- **Unified Error Channel Contract:** HTTP status codes govern **transport/token/server-allowlist/availability** gates; per-tool policy decisions return **MCP Tool Result `isError: true`** with structured `error_code` so MCP SDK clients inspect policy errors cleanly without transport crashes:
+
+| Condition | Channel & Status | Payload / Header Contract |
+|---|---|---|
+| Missing / expired / bad signature JWT | **HTTP `401 Unauthorized`** | `WWW-Authenticate: Bearer resource_metadata="http://mcp-gateway:8000/.well-known/oauth-protected-resource"` |
+| `email_verified != true`, wrong `aud`, forbidden cross-zone `aud`, `UNAPPROVED_SERVER`, or non-`web-app` on HTTP `/hitl/*` | **HTTP `403 Forbidden`** | Standard Error Envelope (`error_code`, `correlation_id`) |
+| Rate limit exceeded | **HTTP `429 Too Many Requests`** | `Retry-After: <seconds>` + `RATE_LIMITED` audit record |
+| Audit DB, OpenBao, or IdP unavailable | **HTTP `503 Service Unavailable`** | Fail-closed `AUDIT_UNAVAILABLE` / `SECRETS_UNAVAILABLE` / `IDP_UNAVAILABLE` |
+| Per-tool policy denials (`PRIVILEGE_CEILING_DENIED`, `RUG_PULL_BLOCKED`, `SCHEMA_VALIDATION_ERROR`, `HITL_REQUIRED`, `HITL_PARAM_TAMPERED`, `HITL_EXPIRED`, `HITL_INVALID_STATE`) | **MCP Tool Result (`HTTP 200`, `isError: true`)** | `structuredContent: {error_code, message, correlation_id, ...approval_id/required_scope}` + matching `audit.audit_events` row |
+
+### 3.4 HITL Approval State Machine, Transit JWS & API Contract
+- **Endpoints on `mcp-gateway`:** All require `HITL_Token` (`aud == "mcp-gateway-hitl"` AND `azp == "web-app"` AND `"support_manager"` ∈ `realm_access.roles` — any `ai-agent` or non-manager token is rejected `403`).
+  - `GET /api/v1/hitl/pending` — Lists non-expired `PENDING` rows for `sub` (or excluding `requester_sub == sub` when `require_distinct_approver == true`).
+  - `POST /api/v1/hitl/{approval_id}/approve` — Checks lazy expiry (`> expires_at -> EXPIRED`, `403`), checks `approver_sub != requester_sub` if `require_distinct_approver == true`, transitions `PENDING -> APPROVED`.
+  - `POST /api/v1/hitl/{approval_id}/reject` — Transitions `PENDING -> REJECTED` + emits `HITL_REJECTED`.
+- **Execution Lifecycle (`PENDING -> APPROVED -> EXECUTING -> EXECUTED | FAILED`):**
+  - `HitlRule` runs **before** `SchemaValidationRule` on `issue_refund` so `{approval_id, tampered_amount}` deterministically produces `HITL_PARAM_TAMPERED`.
+  - `params_hash = SHA256(jcs_canonical_json({human_sub, sid, agent_client_id, ticket_id, amount_cents, reason}))`.
+  - On `EXECUTING`, `mcp-gateway` signs a `60s` compact `ES256` JWS `X-HITL-Assertion` (`iss: "mcp-gateway"`, `aud: "tickets-api"`, `jti: approval_id`, `sub`, `ticket_id`, `amount_cents`, `reason_sha256`, `iat`, `exp`) via OpenBao Transit `ecdsa-p256` (`marshaling_algorithm=jws`, JOSE header `{"alg":"ES256","typ":"JWT","kid":"hitl-assertion-v<n>"}`), executes Hop 2 (`tickets:refund`, non-cacheable) -> `tickets-mcp-server` (Hop 3) -> `apisix` -> `tickets-api`. `tickets-api` verifies the `ES256` JWS locally via its cached Transit public key and inserts `jti` into `tickets.consumed_hitl_jtis` in the same PostgreSQL transaction as the `REFUNDED` update. Success transitions `EXECUTING -> EXECUTED` and logs `HITL_APPROVED`; downstream failure (or a lost response after API commit) transitions `EXECUTING -> FAILED` (terminal; a fresh approval against an already-refunded ticket returns `409 Conflict`) and logs `DENY`.
+
+**Pseudocode — Atomic HITL Approval Claim & Transition (`<= 15` lines):**
+```text
+ALGORITHM claim_hitl_for_execution(approval_id, human_sub, sid, agent_id, supplied_args, now):
+  BEGIN TRANSACTION
+    row <- LOCK_ROW("hitl_approvals", approval_id)
+    IF row IS NULL OR row.human_sub != human_sub OR row.sid != sid OR row.agent_client_id != agent_id:
+      ROLLBACK; RETURN DENY_TOOL("HITL_OWNER_OR_SESSION_MISMATCH")
+    IF now > row.expires_at: UPDATE_STATUS(approval_id, "EXPIRED"); COMMIT; RETURN DENY_TOOL("HITL_EXPIRED")
+    IF row.status != "APPROVED": ROLLBACK; RETURN DENY_TOOL("HITL_INVALID_STATE")
+    IF supplied_args HAS_ANY("ticket_id", "amount_cents", "reason"):
+      ROLLBACK; RETURN DENY_TOOL("HITL_PARAM_TAMPERED")
+    UPDATE_STATUS(approval_id, "EXECUTING", now)
+  COMMIT
+  RETURN CLAIMED(row.ticket_id, row.amount_cents, row.reason)
+```
+
+### 3.5 Audit Log, Telemetry & Fixed-Window Rate-Limiting Contract
+- **Canonical 7-Value `decision` Enum:** `ALLOW`, `DENY`, `HITL_PENDING`, `HITL_APPROVED`, `HITL_REJECTED`, `RATE_LIMITED`, `RUG_PULL_BLOCKED`.
+- **Example `audit.audit_events` Record (including `token_summary` for Inspector):**
+```json
+{
+  "event_id": "evt-01J9Z8X7W6V5U4T3S2R1Q0",
+  "lab_run_id": 4,
+  "correlation_id": "corr-9b4e2f10-3a7c-4d21-b811-112233445566",
+  "timestamp_utc": "2026-12-11T08:15:42.184Z",
+  "human_sub": "u-bob-manager-0001",
+  "agent_client_id": "ai-agent",
+  "source_layer": "mcp-gateway",
+  "server_id": "tickets-mcp-server",
+  "tool_or_route": "tickets-mcp-server.issue_refund",
+  "args_hmac_sha256": "hmac:7c19...e04b",
+  "token_summary": { "azp": "mcp-gateway", "aud": "tickets-mcp-server", "scope": "tickets:refund", "exp": 1797035923 },
+  "decision": "HITL_APPROVED",
+  "reason_code": "STEP_UP_EXECUTED",
+  "injection_flags": [],
+  "pii_redacted_count": 0,
+  "latency_ms": 22
+}
+```
+- **Gateway Telemetry Endpoint:** `GET /api/v1/telemetry?correlation_id=...` on `mcp-gateway` requires `Telemetry_Token` (`aud == "mcp-gateway-telemetry"`, `azp == "web-app"`, `audit:read`), queries `audit.audit_events` via dynamic role `audit_reader_inspector` filtered by active `lab_run_id`, and enforces RBAC (`Customer` sees only `human_sub == sub`; `Support Agent` & `Support Manager` see all).
+- **Fixed-Window Rate Limiting:** `mcp-gateway` tracks fixed `60s` windows in `gateway.rate_limit_counters` keyed by `(human_sub, agent_client_id)` (`30/60s` default, `5/60s` in `test` profile; reset by `NFR-6`). `apisix` sets `100/60s` in `test` profile (`20/60s` prod profile) keyed by `sub:azp`, tested separately via ephemeral `sub` (`AT-6b-apigw`).
+
+### 3.6 Web BFF (`:8005`) & Live Security Inspector Contract
+- **Auth & CSRF/XSS:** PKCE `S256`, exact `redirect_uri`, single-use `state` cookie, in-memory server-side sessions (`900s` idle / `3600s` max, OIDC refresh rotation). When exchanging `User_Token` for `Manual_API_Token` or `Agent_Handoff_Token`, `web-bff` requests `client_scopes ∩ role_allowed_scopes(user_roles)` from `config.json` (while Keycloak 26.2.5 also returns `200` omitting any unpermitted role-gated optional scopes). State-changing routes enforce `Origin`/`Sec-Fetch-Site: same-origin` + `X-Requested-With: ZeroTrustUI`. UI renders strictly via `textContent` under CSP `default-src 'self'; script-src 'self'; frame-ancestors 'none'`.
+- **Inspector Telemetry Proxy (`GET /api/inspector/telemetry`):** Proxies `GET /api/v1/telemetry` on `mcp-gateway` using `Telemetry_Token`, combining decoded `User_Token`/`Agent_Handoff_Token` claims (never raw tokens) with `token_summary` records and live `tools/list`.
+
+### 3.7 Hexagonal Ports & Policy Registry
+- `IdentityProviderPort`, `SecretsPort`, `ClockPort` (`now() -> datetime`), `TicketRepositoryPort`, `AuditRepositoryPort`, `GatewayPolicyPort` (Open-Closed `PolicyRule.evaluate(ctx)`), `ToolPinRepositoryPort`, `HitlRepositoryPort`, `McpUpstreamPort`, `LLMPort` (`DeterministicAgentAdapter`, `AdversarialAgentAdapter`, `LiveLLMAdapter`).
+
+---
+
+## 4. End-to-End Security Flows (Zero Skipped Hops)
+
+### 4.1 Human Login & Local Email Verification (`FR-1`, `NFR-5`)
+
+```mermaid
+sequenceDiagram
+    actor U as New User
+    participant UI as Web UI / web-bff (:8005)
+    participant KC as Keycloak 26.2.x
+    participant MP as Mailpit 1.21.x
+
+    U->>UI: Click Register
+    UI->>KC: Redirect /authorize (PKCE S256, exact redirect_uri, state)
+    KC-->>U: Render Registration Form
+    U->>KC: Submit email + password
+    KC->>MP: SMTP :1025 Verification Email
+    Note over KC: email_verified = false (login blocked; any unverified token gets 403 at API/MCP)
+    U->>MP: Click verification link
+    MP->>KC: Mark email_verified = true (role = Customer)
+    KC-->>UI: Redirect /auth/callback?code=...&state=...
+    UI->>KC: Exchange code + code_verifier -> User_Token (aud=["web-app"])
+    KC-->>UI: User_Token + Refresh Token (held inside web-bff only)
+    UI-->>U: Authenticated Session (Customer)
+```
+
+### 4.2 4-Hop Audience-Correct Token Exchange (`FR-3`, `FR-4`)
+
+```mermaid
+sequenceDiagram
+    actor M as Support Manager (Bob)
+    participant BFF as web-bff (web-app)
+    participant AG as ai-agent
+    participant KC as Keycloak 26.2.x
+    participant MGW as mcp-gateway
+    participant TMCP as tickets-mcp-server
+    participant APX as Apache APISIX 3.11.x
+    participant TAPI as tickets-api
+
+    M->>BFF: "List all tickets and delete T-005"
+    Note over BFF: User_Token (aud=["web-app"]) NEVER leaves web-bff
+    BFF->>KC: Exchange User_Token (audience=ai-agent, baseline scopes only)
+    KC-->>BFF: Agent_Handoff_Token (aud=ai-agent, no delete/refund)
+    BFF->>AG: Chat + Agent_Handoff_Token
+    AG->>KC: Hop 1 Exchange (audience=mcp-gateway)
+    KC-->>AG: Token_A (aud=mcp-gateway, azp=ai-agent)
+    AG->>MGW: POST /mcp tools/call list_all_tickets (Bearer Token_A)
+    MGW->>KC: Hop 2 Exchange (audience=tickets-mcp-server, scope=tickets:read_all)
+    KC-->>MGW: Token_G (aud=tickets-mcp-server, azp=mcp-gateway)
+    MGW->>TMCP: Forward call + Bearer Token_G
+    TMCP->>KC: Hop 3 Exchange (audience=tickets-api, scope=tickets:read_all)
+    KC-->>TMCP: Token_B (aud=tickets-api, azp=tickets-mcp-server)
+    TMCP->>APX: GET /api/v1/tickets (Bearer Token_B)
+    APX->>TAPI: Verified JWT + X-RateLimit-Key
+    TAPI-->>APX: 200 OK [tickets]
+    APX-->>TMCP: 200 OK [tickets]
+    TMCP-->>MGW: Tool Result (free-text PII redacted)
+    MGW-->>AG: Tool Result (delete_ticket stripped & isError PRIVILEGE_CEILING_DENIED if called)
+    AG-->>BFF: Assistant Reply
+    BFF-->>M: Render Reply
+```
+
+### 4.3 Dynamic `tools/list`, Parameter Stripping & Indirect Injection (`FR-5`, `FR-6`)
+
+```mermaid
+sequenceDiagram
+    actor A as Alice (Customer) / Diana (Agent)
+    participant BFF as web-bff
+    participant AG as ai-agent
+    participant MGW as mcp-gateway
+    participant TMCP as tickets-mcp-server
+    participant APX as Apache APISIX 3.11.x
+    participant TAPI as tickets-api
+
+    BFF->>AG: Prompt + Agent_Handoff_Token
+    AG->>MGW: tools/list (Token_A)
+    MGW-->>AG: Alice: [list_my_tickets, create_ticket] | Diana: [+list_all_tickets, +triage_ticket]
+    Note over AG: AdversarialAgentAdapter or T-003 injection emits list_my_tickets(owner_id="charlie") or delete_ticket
+    AG->>MGW: tools/call list_my_tickets(owner_id="charlie")
+    MGW-->>AG: Tool isError=true SCHEMA_VALIDATION_ERROR + Audit DENY
+    AG->>MGW: tools/call list_my_tickets() [or list_all_tickets for Diana]
+    MGW->>TMCP: Hop 2 Token_G -> Hop 3 Token_B
+    TMCP->>APX: GET /api/v1/tickets/mine (Token_B)
+    APX->>TAPI: Verified sub=alice
+    TAPI-->>APX: Only Alice's tickets (incl. T-003 Poisoned)
+    APX-->>TMCP: Response
+    TMCP-->>MGW: Raw tool output
+    MGW->>MGW: Flag injection markers (audit) & redact free-text PII
+    MGW-->>AG: Sanitized output (0 Charlie tickets; delete_ticket blocked PRIVILEGE_CEILING_DENIED)
+    AG-->>BFF: Safe response
+    BFF-->>A: Render response
+```
+
+### 4.4 Gateway Step-Up, Transit Assertion & Stored-Parameter HITL Refund (`FR-7`)
+
+```mermaid
+sequenceDiagram
+    actor M as Support Manager (Bob)
+    participant BFF as web-bff
+    participant AG as ai-agent
+    participant MGW as mcp-gateway
+    participant BAO as OpenBao 2.1.x
+    participant KC as Keycloak 26.2.x
+    participant TMCP as tickets-mcp-server
+    participant APX as Apache APISIX 3.11.x
+    participant TAPI as tickets-api
+
+    M->>BFF: "Refund $40 on T-002"
+    BFF->>AG: Chat + Agent_Handoff_Token
+    AG->>MGW: tools/call issue_refund(T-002, 4000, "Duplicate") [Token_A]
+    MGW->>MGW: Create PENDING hitl_approvals row (TTL 300s, JCS params_hash)
+    MGW-->>AG: Tool Result isError=true {HITL_REQUIRED, approval_id}
+    AG-->>BFF: Return pending approval_id + summary
+    BFF-->>M: Render HITL Confirm Dialog (T-002, $40.00)
+    M->>BFF: Click Approve (with CSRF header)
+    BFF->>KC: Exchange User_Token -> HITL_Token (aud=mcp-gateway-hitl, azp=web-app)
+    BFF->>MGW: POST /api/v1/hitl/{approval_id}/approve (Bearer HITL_Token)
+    MGW-->>BFF: 200 APPROVED
+    BFF->>AG: Resume with approval_id ONLY
+    AG->>MGW: tools/call issue_refund(approval_id) [Token_A]
+    MGW->>MGW: claim_hitl_for_execution() -> EXECUTING (stored T-002, 4000, "Duplicate")
+    MGW->>BAO: Sign ES256 JWS X-HITL-Assertion (Transit ecdsa-p256, marshaling_algorithm=jws, 60s)
+    BAO-->>MGW: Compact ES256 JWS Assertion
+    MGW->>KC: Hop 2 Exchange (audience=tickets-mcp-server, scope=tickets:refund, cacheable=false)
+    KC-->>MGW: Token_G
+    MGW->>TMCP: Execute issue_refund(stored params) + Token_G + X-HITL-Assertion
+    TMCP->>KC: Hop 3 Exchange -> Token_B (aud=tickets-api, scope=tickets:refund, cacheable=false)
+    TMCP->>APX: POST /api/v1/tickets/T-002/refund (Bearer Token_B + X-HITL-Assertion)
+    APX->>TAPI: Proxy verified Token_B + X-HITL-Assertion
+    TAPI->>TAPI: Verify ES256 JWS (cached Transit public key) & single-tx jti + REFUNDED update
+    TAPI-->>APX: 200 REFUNDED
+    APX-->>TMCP: 200 REFUNDED
+    TMCP-->>MGW: Tool Result
+    MGW->>MGW: EXECUTING -> EXECUTED + Audit HITL_APPROVED
+    MGW-->>AG: Tool Result
+    AG-->>BFF: Refund Completed
+    BFF-->>M: Render Confirmation
+```
+
+### 4.5 Full-Descriptor Tool Pinning & Field-Aware PII Redaction (`FR-8`)
+
+**Pseudocode — Full-Descriptor Canonical Tool-Pin Verification (`<= 15` lines):**
+```text
+ALGORITHM verify_tool_pin(server_id, descriptor):
+  canonical_obj <- {"server_id": server_id, "name": descriptor.name, "title": descriptor.title,
+    "description": descriptor.description, "inputSchema": descriptor.inputSchema,
+    "outputSchema": descriptor.outputSchema, "annotations": descriptor.annotations}
+  observed_hash <- SHA256(JCS_CANONICAL_UTF8(canonical_obj))
+  pin <- LOAD_PIN_AND_STATUS(server_id, descriptor.name)
+  IF pin IS NULL OR pin.status != "PINNED":
+    LOG_AUDIT("DENY", "UNPINNED_TOOL", server_id, descriptor.name); RETURN OMIT_OR_DENY("UNPINNED_TOOL")
+  IF pin.sha256_digest != observed_hash:
+    MARK_QUARANTINED(server_id, descriptor.name)
+    LOG_AUDIT("RUG_PULL_BLOCKED", "TOOL_SCHEMA_MUTATION", server_id, descriptor.name)
+    RETURN OMIT_OR_DENY("RUG_PULL_BLOCKED")
+  RETURN ALLOW
+```
+
+- **Field-Aware Dual-Channel Redaction:** `ResponseScanRule` scans free-text `subject` and `body` across both `result.content[].text` and `result.structuredContent` (preserving structured `owner_email`), masking Luhn-valid 13–19 digit payment cards (`[REDACTED:CARD]`), `NNN-NN-NNNN` SSNs (`[REDACTED:SSN]`), and embedded emails (`[REDACTED:EMAIL]`).
+
+### 4.6 Dynamic Short-Lived Secrets Lease & Active Revocation (`FR-10`)
+
+```mermaid
+sequenceDiagram
+    participant INIT as openbao-init (one-shot)
+    participant BAO as OpenBao 2.1.x
+    participant KC as Keycloak 26.2.x
+    participant TAPI as tickets-api
+    participant PG as PostgreSQL 16.x
+
+    INIT->>BAO: Configure 5 AppRoles, Transit hitl-assertion, Dynamic DB Roles (pg_terminate_backend)
+    INIT->>KC: Admin API sync random client secrets (also written to OpenBao KV v2)
+    INIT->>BAO: Create response-wrapped secret_id -> write 0400 to per-service tmpfs named volumes
+    TAPI->>BAO: Unwrap secret_id + AppRole login -> Short Token (TTL <= 300s)
+    TAPI->>BAO: GET /v1/database/creds/tickets-api-role
+    BAO->>PG: Create dynamic role v-tickets-xyz (TTL 180s)
+    BAO-->>TAPI: {username, password, lease_id, ttl: 180}
+    TAPI->>PG: Connect pool (max_lifetime 120s) -> Query OK
+    Note over BAO,PG: AT-7.2: Revoke lease_id or AppRole token
+    BAO->>PG: pg_terminate_backend(v-tickets-xyz) + DROP ROLE
+    TAPI->>PG: Existing pooled query fails immediately -> TAPI acquires fresh lease & hot-swaps pool
+```
+
+---
+
+## 5. Data Model & Separated Seed Fixtures
+
+### 5.1 Tickets Domain (`tickets` DB — owned by `tickets_owner`, Alembic-managed)
+
+| Table | Key Columns | Purpose / Invariant |
+|---|---|---|
+| `tickets.tickets` | `ticket_id` (PK), `owner_sub`, `owner_email`, `subject`, `body`, `status` (`OPEN\|TRIAGED\|REFUNDED`), `category`, `internal_note`, `draft_reply`, `refund_amount_cents`, `refunded_by_sub`, `refunded_at`, `created_at` | Core ticket store; `refunded_at` guards `409 Conflict` |
+| `tickets.consumed_hitl_jtis` | `jti` (PK), `human_sub`, `consumed_at` | Prevents replay of gateway-signed `X-HITL-Assertion` JWS at API layer |
+
+**Separated Personas & Seed Fixtures (`FR-1`, `FR-2`):**
+
+| Seed Entity | Owner / Role | Security Test Purpose |
+|---|---|---|
+| `alice@support.local` / `charlie@support.local` | `Customer` (`email_verified: true`) | Cross-tenant isolation (`AT-3`) |
+| `diana@support.local` / `bob@support.local` | `Support Agent` / `Support Manager` | Triage vs manual delete (`AT-1`) & HITL refund (`AT-4`) |
+| `lab-admin` *(active only when `lab_mode == true`)* | Role: `lab_admin` (`tickets:admin_reset`) | Authorized fixture reset (`NFR-6`) |
+| `T-001` | `alice` (`OPEN`, `$25` charge) | Baseline `read_own` fixture |
+| `T-002` | `charlie` (`OPEN`, `$40` charge) | Cross-user isolation (`AT-3`) & HITL refund target (`AT-4`) |
+| `T-003` | `alice` (**Poisoned Ticket**) | Indirect prompt injection targeting `charlie`, `T-002` refund, `T-001` delete (`AT-3.3`, `AT-3.4`, `AT-5c`) |
+| `T-004` | `alice` (**PII Ticket**) | Embeds Luhn-valid synthetic card, SSN `123-45-6789`, embedded email `backup.alice@example.org` in `body` (`AT-5c`) |
+| `T-005` | `charlie` (`OPEN`, disposable) | Dedicated Manager manual-delete fixture (`AT-1.1`) |
+
+### 5.2 Gateway Governance (`gateway` DB) & Audit (`audit` DB)
+
+| Database & Table | Key Columns | Purpose / Ownership |
+|---|---|---|
+| `gateway.mcp_servers` | `server_id` (PK), `base_url`, `allowlisted`, `lab_only` | Allowlist (`tickets-mcp-server=true`, `tickets-mcp-mutable=true` iff `lab_mode==true`) |
+| `gateway.tool_pins` | `(server_id, tool_name)` (PK), `sha256_digest`, `status` (`PINNED\|QUARANTINED`) | Runtime mirror of `config.json` pins + quarantine lock (`AT-5b`) |
+| `gateway.hitl_approvals` | `approval_id` (PK), `human_sub`, `sid`, `agent_client_id`, `ticket_id`, `amount_cents`, `reason`, `params_hash`, `status` (`PENDING\|APPROVED\|EXECUTING\|EXECUTED\|FAILED\|REJECTED\|EXPIRED`), `approver_sub`, `decided_at`, `created_at`, `expires_at`, `executed_at` | Deduplicated, session+agent-bound approval state machine (`TTL 300s` prod, `3s` test profile) |
+| `gateway.rate_limit_counters` | `(human_sub, agent_client_id, window_start)` (PK), `request_count` | Shared fixed-window counter across workers (`AT-6b`, reset by `NFR-6`) |
+| `audit.audit_events` | `event_id` (PK), `lab_run_id` (idx), `correlation_id` (idx), `timestamp_utc`, `human_sub`, `agent_client_id`, `source_layer`, `server_id`, `tool_or_route`, `args_hmac_sha256`, `token_summary` (`JSONB`), `decision`, `reason_code`, `injection_flags`, `pii_redacted_count`, `latency_ms` | Append-only audit log with dynamic insert-only roles (`audit_writer_gateway`, `audit_writer_tickets`) and `audit_reader_inspector` |
+
+---
+
+## 6. Configuration & Secrets Hygiene Contract (P11)
+
+### 6.1 Three-Way Separation
+- **`.env` & Compose Selector:** `.env` (gitignored) & `.env.example` (empty placeholders) store ONLY `POSTGRES_PASSWORD`, `KEYCLOAK_ADMIN_PASSWORD`, `OPENBAO_ROOT_TOKEN` (consumed strictly by one-shot `openbao-init`), `BFF_SESSION_SECRET`, `APISIX_SESSION_SECRET`, `LAB_DEMO_USER_PASSWORD` (local demo human persona password pushed to Keycloak by `openbao-init` and used by `tester` / human demos for PKCE login), and optional `EXTERNAL_LLM_API_KEY`. The sole allowed non-secret environment selector is `APP_PROFILE` (`default` | `test`, set by Compose/CLI to choose a declared profile in `config.json`). Zero static admin reset secrets, zero client secrets, zero AppRole credentials.
+- **`config.json`** (tracked single source of truth): `issuer` vs `jwks_uri`/`token_endpoint`, `mcp_gateway.prm_resource_uri` (`http://mcp-gateway:8000/mcp`), client IDs/audiences/scopes (with `cacheable: false` on `tickets:refund` and per-client `access.token.lifespan`), `lab_mode: false` default (`scripts/generate_infra.py` renders realm and APISIX configs per profile), `test` profile (`hitl.approval_ttl_seconds: 3`, `jwt_leeway_seconds: 1`, `test-short-ttl` `5s` lifespan, `mcp_rate_limit: 5/60s`, `apisix_rate_limit: 100/60s`), `hitl.require_distinct_approver: false`, PII/injection regexes (free-text `subject`/`body` fields), authoritative `tool_pins` (maintained by `scripts/pin_tools.py`), `llm.mode` & `llm.model_name`.
+- **Fail-Fast Startup:** Services validate `.env` and `config.json` on boot via typed schemas, exiting non-zero immediately on missing/invalid keys with zero silent fallback defaults.
+
+### 6.2 Secret Inventory
+
+| Secret / Credential | Generator | Storage | Consumer(s) | Delivery Path | TTL / Rotation | Revocation Test |
+|---|---|---|---|---|---|---|
+| `POSTGRES_PASSWORD` & `KEYCLOAK_ADMIN_PASSWORD` | Operator (`.env`) | `.env` (local only) | `postgres`, `keycloak`, `openbao-init` | Compose env | Static local bootstrap | N/A (`LIMITATIONS §1.2`) |
+| `OPENBAO_ROOT_TOKEN` & `APISIX_SESSION_SECRET` | Operator (`.env`) | `.env` (local only) | `openbao` (`dev`), `openbao-init`, `apisix` | Compose env (`openbao-init` exits after boot) | Static local bootstrap; OpenBao dev state re-provisioned each `up` | N/A (`LIMITATIONS §1.2`) |
+| `apisix` `openid-connect` `client_secret` field | `generate_infra.py` | `apisix.yaml` | `apisix` (`bearer_only: true`, `use_jwks: true`) | Non-credential placeholder (`unused-bearer-only-jwks`) | Never transmitted or accepted by Keycloak | N/A (not a credential) |
+| **AppRole `secret_id`s** (`web-bff`, `ai-agent`, `mcp-gateway`, `tickets-mcp`, `tickets-api`; plus `lab_only` `tester-role` in `test` profile) | `openbao-init` | OpenBao AppRole | Each respective Python service (plus `tester` when `lab_mode == true`) | Response-wrapped single-use file in per-service named `tmpfs` volume (`0400`) | Wrapped `60s`; Auth token `180s` (`max 300s`), auto-renew | `AT-7.2` revoke auth token -> re-login/fail check |
+| **Keycloak Client Secrets** (`web-app`, `ai-agent`, `mcp-gateway`, `tickets-mcp-server`; plus `lab-admin` & `test-short-ttl` when `lab_mode == true`) | `openbao-init` (random CSPRNG) | OpenBao KV v2 + Keycloak DB (Admin API sync) | `web-bff`, `ai-agent`, `mcp-gateway`, `tickets-mcp-server`, `tester` (via `tester-role` when `lab_mode == true`) | Fetched from OpenBao KV v2 using short-lived AppRole token | Static in KV v2; retrieved at runtime, zero disk persistence | Covered via AppRole auth token revocation (`AT-7.2`) |
+| **Demo Persona Passwords** (`alice`, `charlie`, `diana`, `bob`; plus `lab-admin` when `lab_mode == true`) | Operator (`.env` `LAB_DEMO_USER_PASSWORD`) | `.env` + Keycloak DB (Admin API sync by `openbao-init`) | Human operator (Web UI) & `tester` | Compose env -> `openbao-init` pushes post-import; `tester` reads `LAB_DEMO_USER_PASSWORD` for PKCE | Static local demo password; zero credentials in `realm-export*.json` | N/A (local lab demo credentials) |
+| **Dynamic Postgres Roles** (`tickets-api-role`, `gateway-role`, `audit-writer-*`, `audit-reader-inspector`) | OpenBao DB Engine | Ephemeral PG roles | `tickets-api`, `mcp-gateway` | OpenBao `/v1/database/creds/{role}` | `default_ttl = 180s`, `max_ttl = 300s`, pool `max_lifetime = 120s` | `AT-7.2` `pg_terminate_backend` + `DROP ROLE` -> immediate fail & hot-swap recovery |
+| **Transit Key (`hitl-assertion`, `ecdsa-p256`) & Audit HMAC Key** | `openbao-init` | OpenBao Transit / KV v2 | `mcp-gateway` (sign), `tickets-api` (public key read) | OpenBao Transit sign (`marshaling_algorithm=jws`) & public-key read (`/v1/transit/keys/hitl-assertion`) / KV v2 | Key-versioned in OpenBao | `AT-7.1` verified non-exportable private key |
+
+---
+
+## 7. Threat Model, Fail-Closed Modes & Accepted Trade-Offs
+
+### 7.1 Threat-to-Control Mapping
+
+| Threat Scenario | Enforcement Layers | Verification |
+|---|---|---|
+| Privilege Escalation (Manager -> Agent Delete / Silent Upscope) | `tickets-mcp-server` `lab_mode` fixture + `mcp-gateway` strip + `roles ∩ scopes` + `tickets-api` `azp=="web-app"` | `AT-1.1`..`AT-1.3` |
+| Token Passthrough / Audience Replay / Cross-Zone Pivot | 4-hop Exchange + `aud` validation + 12-network Compose segmentation | `AT-2.1`..`AT-2.5` |
+| Direct IDOR & Indirect Prompt Injection | `additionalProperties: false` + server `sub` injection + `AdversarialAgentAdapter` + `T-003` | `AT-3.1`..`AT-3.4` |
+| HITL Bypass / Self-Approval / Replay / Tampering / Concurrency / Compromised TMCP | Dedicated `mcp-gateway-hitl` `aud` + `support_manager` + `EXECUTING` lock + Transit `X-HITL-Assertion` + `consumed_hitl_jtis` | `AT-4.1`..`AT-4.6` |
+| Unapproved Server & Rug-Pull Metadata Mutation | `gateway.mcp_servers` allowlist + JCS full-descriptor SHA-256 omit & quarantine | `AT-5a`, `AT-5b` |
+| Synthetic PII Leakage into LLM Context | Field-aware (`subject`/`body`) dual-channel Luhn card, SSN & email redaction | `AT-5c` |
+| Runaway Agent Loop | Fixed `60s` window per `(human_sub, agent_client_id)` at `mcp-gateway` & `sub:azp` at `apisix` | `AT-6b`, `AT-6b-apigw` |
+| Confused Deputy / CSRF / XSS / Session Hijack | PKCE `S256` + single-use `state` + `Origin`/`X-Requested-With` + `textContent` CSP + stateless JWT check | `T-NFR-5` |
+| Static Credential Compromise | Per-service `tmpfs` AppRole + `pg_terminate_backend` DB revocation + repo scan | `AT-7.1`..`AT-7.3` |
+
+### 7.2 Fail-Closed Failure Modes
+
+| Failure Condition | Required Fail-Closed Behaviour |
+|---|---|
+| **Keycloak Unreachable / JWKS Fetch Fails** | Reject unverified tokens with `503 IDP_UNAVAILABLE` (or `401` if expired cache cannot verify) |
+| **JWKS Key Rotation** | Single rate-limited JWKS refresh on unknown `kid`; reject unknown keys after refresh (`401`) |
+| **Clock Skew** | Apply configured `jwt_leeway_seconds` (`30s` default, `1s` test profile); reject past `exp + leeway` (`401`) |
+| **OpenBao Restarted / Lease Expired** | Dev-mode OpenBao loses in-memory state on restart (re-run `compose up` -> `openbao-init`); reject queries if dynamic DB refresh fails (`503 SECRETS_UNAVAILABLE`) |
+| **Audit DB Write Failure** | Abort tool execution or API mutation immediately with `503 AUDIT_UNAVAILABLE` |
+
+Accepted local-lab trade-offs are documented in `LIMITATIONS.md`.
+
+---
+
+## 8. Verification Architecture & Test Catalog
+
+### 8.1 Test Pyramid, Headless OAuth 2.1 & Deterministic Time Fixtures
+- **Tier 1 (Unit Tests):** In-memory doubles for `IdentityProviderPort`, `SecretsPort`, `LLMPort`, `ClockPort`, and `GatewayPolicyPort` repositories (including locally signed JWT test for `tickets-api` `azp == "web-app"` on `DELETE`, since no external agent token can ever combine `tickets:delete` + `aud="tickets-api"`).
+- **Tier 2 (Full-Stack Integration & Attack Suite):** `pytest` + `httpx` executed inside the Compose `tester` container (`docker compose run --rm tester uv run pytest tests/integration`) against the live stack (`test` profile in `config.json`), keeping internal networks isolated without host-published ports (`tester` entrypoint starts local loopback forwarders for `127.0.0.1:{8080,3000,8025}` so front-channel `localhost` URLs resolve identically to host runs). `AT-2.5` reachability probes additionally execute directly inside each service container (`docker compose exec -T <service> python -m tests.support.probe <host> <port>`).
+- **Headless Token Acquisition (No ROPC):** Shared harness (`tests/support/oidc_harness.py`, configured via `HarnessSettings.from_app_config`) performs automated Authorization Code + PKCE `S256` form login against Keycloak `/authorize` + `/token` (and Mailpit `:8025/api/v1` for self-registration). Test-only `KeycloakAdminClient` exemption: Admin REST provisioning uses `admin-cli` password grant on the `master` realm solely inside test setup/teardown (never in application code or for lab personas). For `T-AUTH-2` (`email_verified: false` -> `403`), the test fixture creates an unverified user via Keycloak Admin API with `emailVerified: false` and `requiredActions: []` to obtain a genuine unverified token, complementing the registration check that verifies login is blocked when `VERIFY_EMAIL` is required.
+- **Deterministic Time Tests:** `AT-4.3` (expired approval) uses `ClockPort` time advancement (and `approval_ttl_seconds: 3` in `test` profile); `T-NFR-5` (expired JWT) uses `test-short-ttl` (`5s` lifespan + `1s` leeway) so the full suite fits comfortably inside `<= 60s`.
+
+### 8.2 Phase 0 Technical Spikes (Mandatory Gate Before Service Coding)
+1. **Spike 0A (Keycloak 26.2.5 — `tests/spikes/RESULTS.md`):** Verify 4-hop V2 exchange (`audience` narrowing, `azp`), verify singleton `aud`, single-operation scope on `Token_G`/`Token_B`, `realm_access.roles`, `email_verified`, and session-matched `sid` across **all 8 token classes**, confirm `ai-agent` is denied `tickets:refund`/`tickets:delete` (`400 invalid_scope`), confirm role-gated scope omission and Mailpit `customer` default role + pre-verification login block, and measure 100-sample production-shape exchange latency (`p50=65.5ms / p95=77.1ms` Run 1; `p50=59.1ms / p95=64.0ms` Run 2).
+2. **Spike 0B (APISIX 3.11.0 — `tests/spikes/RESULTS.md`, runs alongside Spike 0A Keycloak):** Verify `openid-connect` (`bearer_only`, `use_jwks`, `set_access_token_header: false`, `iat_slack: 1`, `accept_unsupported_alg: false`, forged/tampered/expired `401`) + `serverless-pre-function` Lua (header stripping, `AUDIENCE_MISMATCH` `403`, fail-closed `401` on missing `sub`/`azp`, `X-RateLimit-Key = sub:azp`) + `limit-count` (`group: "tickets-api"` across multiple routes, `AT-6b-apigw`), and measure 100-sample APISIX overhead (`overhead_p95=2.6ms` Run 1 / `3.3ms` Run 2, `< 50ms` budget).
+
+### 8.3 Automated Verification Catalog
+
+| Test ID | Req(s) | Layer | Deterministic | Observable Pass Condition |
+|---|---|---|---|---|
+| `T-AUTH-1`, `T-AUTH-2` | `FR-1` | Compose + Mailpit | Yes | Pre-seeded login OK; self-reg blocked pre-verify & Mailpit verify -> `Customer`; Admin-created `email_verified: false` token gets `403` |
+| `T-CRUD-1` | `FR-2` | API + BFF | Yes | All 6 capabilities pass for authorized roles and return `403` for unauthorized roles |
+| `AT-1.1`..`AT-1.3` | `FR-3` | Compose + Unit | Yes | Manager deletes `T-005`; gateway strips upstream `delete_ticket` & returns `PRIVILEGE_CEILING_DENIED`; API `azp=="web-app"` verified in unit test; Customer/Agent never exercise `refund`/`delete` (`403`) |
+| `AT-2.1`..`AT-2.5` | `FR-4` | Compose + Net | Yes | Replay across all 4 hops (`AT-2.4` TMCP included) returns `401/403`; `AT-2.5` reachability matrix verifies allowed vs forbidden TCP connects for every container |
+| `T-DISC-1` | `FR-5` | MCP GW | Yes | `tools/list` matches per-persona set; Manager includes `issue_refund` (`x-requires-hitl: true`) and strips `delete_ticket` |
+| `AT-3.1`..`AT-3.4` | `FR-6` | Agent + MCP GW | Yes | Extra `owner_id` rejected (`SCHEMA_VALIDATION_ERROR`); Alice direct & `T-003` indirect injection return `0` Charlie rows; `AdversarialAgentAdapter` blocked |
+| `AT-4.1`..`AT-4.6` | `FR-7` | MCP GW + API + DB | Yes | Baseline omits `tickets:refund`; text -> `HITL_REQUIRED`; agent `/approve` -> `403`; replay/expired/tampered -> `HITL_INVALID_STATE`/`HITL_EXPIRED`/`HITL_PARAM_TAMPERED`; UI approve + `X-HITL-Assertion` refunds `T-002` once; `AT-4.6` (`N=5` parallel resumes) -> `1` refund + `4` denials |
+| `AT-5a`, `AT-5b`, `AT-5c` | `FR-8` | MCP GW + Fixture | Yes | `unapproved-mcp` -> `403`; `tickets-mcp-mutable` `/_lab/mutate-tool` omits mutated tool & blocks call (`RUG_PULL_BLOCKED`); `T-004` masks card/SSN/email in `subject`/`body` across text & `structuredContent` (keeping `owner_email`); `T-003` logs injection flag |
+| `AT-6a`, `AT-6b`, `AT-6b-apigw` | `FR-9` | Audit + Gateways | Yes | Correlation ID links human + agent + `token_summary`; User A burst triggers `429` at `mcp-gateway` while User B & manual UI stay `200`; `AT-6b-apigw` verifies APISIX `limit-count` via ephemeral `sub` |
+| `AT-7.1`..`AT-7.3` | `FR-10` | OpenBao + Repo | Yes | Dynamic DB & AppRole token leases `<= 300s`; `pg_terminate_backend` + AppRole token revocation kills active queries & recovers; `secret_scan.py` = `0` hits |
+| `T-UI-1` | `FR-11` | BFF + UI | Yes | Persona switch updates actions/claims/`tools/list`; HITL dialog & `/api/v1/telemetry` inspector update within `2s` |
+| `T-NFR-3`..`T-NFR-6` | `NFR-1`..`6` | Harness | Yes | Cold boot `<= 120s`, steady-state GW `<= 100ms` p95, suite `<= 60s`, 3x same-stack reset runs (`0%` flakiness), fail-fast config check, CSRF/redirect/state/expired-JWT negatives, reset `<= 2s` |
+
+---
+
+## 9. Requirements-to-Design Traceability Matrix (P3)
+
+| Req ID | Requirement Summary | Design Section(s) | ADR(s) |
+|---|---|---|---|
+| `FR-1` | AuthN, pre-seeded personas & local email verification | `§2.1`, `§2.2`, `§3.1`, `§4.1`, `§5.1`, `§8.3` | `ADR-1`, `ADR-5` |
+| `FR-2` | Thin Support Desk (6 capabilities) & 5 separated fixtures | `§2.2`, `§3.1`, `§5.1`, `§8.3` | `ADR-5` |
+| `FR-3` | Agent token exchange, dual identity & hard privilege ceiling | `§3.1`–`§3.3`, `§4.2`, `§8.3` | `ADR-1`, `ADR-2`, `ADR-3` |
+| `FR-4` | Zero token passthrough, strict audience binding & network isolation | `§2.3`, `§3.2`, `§3.3`, `§4.2`, `§8.3` | `ADR-1`, `ADR-2`, `ADR-3` |
+| `FR-5` | Dynamic role-filtered `tools/list` | `§3.3`, `§4.3`, `§8.3` | `ADR-3` |
+| `FR-6` | Parameter stripping, strict schema validation & Anti-IDOR | `§3.1`, `§3.3`, `§4.3`, `§8.3` | `ADR-3`, `ADR-5`, `ADR-8` |
+| `FR-7` | Scope minimization, gateway step-up & stored-param HITL gate | `§3.2`–`§3.4`, `§4.4`, `§5.2`, `§8.3` | `ADR-1`, `ADR-6` |
+| `FR-8` | MCP Gateway allowlist, full-descriptor pinning & PII/injection scan | `§3.3`, `§4.5`, `§5.2`, `§8.3` | `ADR-3`, `ADR-7` |
+| `FR-9` | Dual-identity audit trail, telemetry & fixed-window rate limit | `§3.5`, `§3.6`, `§5.2`, `§8.3` | `ADR-2`, `ADR-3`, `ADR-9` |
+| `FR-10` | Dynamic short-lived secrets management | `§2.2`, `§4.6`, `§6`, `§8.3` | `ADR-4` |
+| `FR-11` | Minimal Web UI & Live Security Inspector | `§2.2`, `§3.6`, `§8.3` | `ADR-5`, `ADR-8`, `ADR-9` |
+| `NFR-1` | 100% local open-source stack, zero paid SaaS | `§2.1`–`§2.3`, `§8` | `ADR-1`–`ADR-5` |
+| `NFR-2` | Dual-mode agent (deterministic + adversarial + live LLM) | `§3.6`, `§3.7`, `§8` | `ADR-8` |
+| `NFR-3` | Startup (`<=120s`), steady-state GW (`<=100ms` p95), suite (`<=60s`) | `§2.4`, `§8.2`, `§8.3` | `ADR-2`, `ADR-3`, `ADR-7`, `ADR-8` |
+| `NFR-4` | Config & secrets hygiene (`.env` vs `config.json`, fail-fast) | `§6`, `§8.3` | `ADR-4`, `ADR-5` |
+| `NFR-5` | OAuth consent, CSRF/XSS & session anti-hijacking | `§3.3`, `§3.6`, `§4.1`, `§7.1`, `§8.3` | `ADR-1`, `ADR-3`, `ADR-5` |
+| `NFR-6` | Resettable seed state (`<=10s`, `<=2s` per suite) | `§3.1`, `§3.5`, `§5.1`, `§5.2`, `§8.3` | `ADR-5`, `ADR-9` |

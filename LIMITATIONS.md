@@ -1,0 +1,54 @@
+# Limitations & Accepted Trade-Offs: ZeroTrustMCPGateway
+
+**Document Altitude:** What we explicitly accept and defer in v1 (`P1`, `P10`). This document records honest ceilings and local-lab trade-offs without aspirational claims.
+
+---
+
+## 1. Security & Infrastructure Ceilings Accepted for Local Lab Scope
+
+1. **Plaintext HTTP on Localhost:**
+   - Browser-to-`web-bff`, `web-bff`-to-Keycloak, and internal container hops run over HTTP on `localhost` / internal Docker networks rather than mTLS or public TLS PKI, and the imported Keycloak realm sets `sslRequired: "none"`.
+   - Consequence: Session cookies use `HttpOnly` and `SameSite=Lax` on `localhost` HTTP; production deployment requires HTTPS termination and Keycloak `sslRequired: "external"` (or `"all"`) so `Secure` and `__Host-` cookie prefixes can be enabled (`NFR-5`).
+
+2. **Bootstrap "Secret Zero" & Restart Semantics (`openbao-init`):**
+   - Runtime services (`web-bff`, `ai-agent`, `mcp-gateway`, `tickets-mcp-server`, `tickets-api`) receive single-use response-wrapped AppRole `secret_id` files via per-service `tmpfs` named volumes and short-lived leases (`<= 300s`).
+   - However, OpenBao runs locally in **dev mode** (`bao server -dev`, in-memory storage, auto-unsealed), and the one-shot `openbao-init` container requires `OPENBAO_ROOT_TOKEN` from `.env` to provision OpenBao and sync Keycloak client secrets on every `docker compose up`. Because dev-mode state is strictly in-memory and response-wrapped `secret_id` tokens are single-use, restarting OpenBao loses all runtime secrets and restarting a crashed Python service container requires re-running `docker compose up` to re-execute `openbao-init` (production requires OpenBao Agent sidecars + Raft/file storage + cloud KMS auto-unseal / platform workload identity).
+
+3. **Single-Node Persistence, BFF Session Store & Rate-Limit Counters:**
+   - All four databases (`keycloak`, `tickets`, `gateway`, `audit`) run inside one local PostgreSQL 16.x container under separate databases and least-privilege roles, and OpenBao runs as a single local node.
+   - `web-bff` stores user sessions in process memory (single replica), and Apache APISIX `limit-count` counters are node-local in nginx shared memory. Horizontal scaling requires Redis-backed sessions and centralized APISIX cluster counters.
+
+4. **Deterministic Field-Aware Scanning & Detection-Only Injection Flagging:**
+   - `mcp-gateway` redacts structured synthetic PII (Luhn-valid payment cards, `NNN-NN-NNNN` SSNs, and embedded email addresses) strictly within free-text fields (`subject`, `body`), leaving structured `owner_email` intact.
+   - Paraphrased social engineering or unstructured secrets outside configured patterns are **not** guaranteed to be caught, and prompt-injection flagging is **detection-only** (flagged ticket content still reaches the LLM so `AT-3` proves deterministic authorization boundaries contain blast radius).
+
+5. **Pre-Registered Confidential OAuth Clients & Client-ID Audiences:**
+   - OAuth clients (`web-app`, `ai-agent`, `mcp-gateway`, `mcp-gateway-hitl`, `mcp-gateway-telemetry`, `tickets-mcp-server`, `tickets-api`, `lab-admin`) are pre-registered at startup from `config.json` + `openbao-init`.
+   - Protected Resource Metadata (`/.well-known/oauth-protected-resource`) advertises the canonical in-network resource URI (`http://mcp-gateway:8000/mcp`), while token `aud` claims remain client-ID identifiers (`mcp-gateway`). Interactive per-client OAuth consent is omitted for the first-party `web-app` BFF client (`NFR-5` enforces exact `redirect_uri`, PKCE `S256`, and single-use `state`). Dynamic Client Registration (DCR), Client ID Metadata Documents (CIMD), and RFC 8707 `resource` indicator binding are deferred; `ai-agent` is pre-configured rather than dynamically discovered.
+
+6. **No Downstream RFC 8693 `act` Delegation Claim & Per-Client IdP Scope Ceiling:**
+   - Because Keycloak 26.2.x Standard Token Exchange V2 populates `azp` rather than nested RFC 8693 `act` chains, downstream `tickets-api` sees `azp = tickets-mcp-server` (not `ai-agent`). End-to-end human + agent attribution at the API layer relies on `X-Correlation-Id` joins in `audit.audit_events` (`DESIGN §3.5`).
+   - Additionally, Keycloak V2 evaluates granted scopes against the **requesting client's** configured client scopes rather than intersecting against the submitted `subject_token`'s `scope` claim (which is also required so `mcp-gateway` can step up to `tickets:refund` on Hop 2 post-HITL). The effective privilege ceiling holds because each client holds only its allowed scope set, every resource server enforces `roles ∩ scopes`, and agent refunds require `X-HITL-Assertion`.
+
+7. **Stateless JWT Revocation Latency:**
+   - Gateways and APIs validate JWT signatures locally via cached JWKS rather than calling Keycloak token introspection on every request (`NFR-3`). After user logout or account disablement, existing `Agent_Handoff_Token`, `Token_A`, and `Manual_API_Token` instances remain valid until expiry (up to `300s`).
+
+8. **Shared Identity & Secrets Control-Plane Hubs:**
+   - Network segmentation isolates Zones 1, 3, and 4 using per-group back-channel networks (`idp-edge`, `idp-agent`, `idp-mcp`, `idp-backend`), making `keycloak` and `openbao` the only shared hubs across zones.
+
+9. **Live-Mode LLM Outbound Egress & Headless Test Coupling:**
+   - In live LLM mode, `ai-agent` attaches to `llm-egress` (`internal: false`) solely to reach local Ollama or a configured external LLM provider.
+   - Headless OIDC PKCE integration test scraping (`DESIGN §8.1`) is coupled to Keycloak 26.2.x's standard login HTML theme markup.
+
+10. **HITL Confirmation Default & Logical Audit Epoch Reset:**
+    - By default (`hitl.require_distinct_approver: false`), the requesting `Support Manager` confirms the HITL prompt via `web-app` (proving human-vs-agent channel separation, not four-eyes segregation).
+    - `NFR-6` resets audit visibility via a logical `lab_run_id` epoch so insert-only `audit.audit_events` rows remain immutable on disk until container volumes are pruned.
+
+---
+
+## 2. Deferred Functional & Operational Scope (Out of Scope for v1)
+
+- **Full Helpdesk Features:** SLA timers, file attachments, rich email threads, CSAT surveys, analytics dashboards, and multi-agent CSV batch ETL pipelines.
+- **External Identity & Email Delivery:** Social login ("Sign in with Google") and production SMTP DNS configuration (`SPF`/`DKIM`/`DMARC`).
+- **Cloud Production Readiness:** Kubernetes manifests, multi-region replication, external SIEM log shipping, and automated secret/certificate rotation pipelines.
+- **Lab-Only Fixtures:** `POST /api/v1/admin/reset`, `lab-admin`, `tickets-mcp-mutable` (`/_lab/mutate-tool`), and upstream `delete_ticket` exposure are active ONLY when `config.lab_mode == true` and must remain disabled (`false`) outside local lab/CI runs.

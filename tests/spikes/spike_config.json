@@ -1,0 +1,68 @@
+{
+  "realm": "support-lab",
+  "keycloak_front_url": "http://localhost:8080",
+  "keycloak_internal_url": "http://keycloak:8080",
+  "expected_issuer": "http://localhost:8080/realms/support-lab",
+  "mailpit_api_url": "http://127.0.0.1:8025/api/v1",
+  "apisix_url": "http://127.0.0.1:9080",
+  "whoami_direct_url": "http://127.0.0.1:18080",
+  "web_app_redirect_uri": "http://localhost:3000/auth/callback",
+  "clients": {
+    "web_app": "web-app",
+    "ai_agent": "ai-agent",
+    "mcp_gateway": "mcp-gateway",
+    "mcp_gateway_hitl": "mcp-gateway-hitl",
+    "mcp_gateway_telemetry": "mcp-gateway-telemetry",
+    "tickets_mcp_server": "tickets-mcp-server",
+    "tickets_api": "tickets-api"
+  },
+  "roles": ["customer", "support_agent", "support_manager"],
+  "scopes": [
+    "tickets:read_own",
+    "tickets:create",
+    "tickets:read_all",
+    "tickets:triage",
+    "tickets:refund",
+    "tickets:delete",
+    "hitl:decide",
+    "audit:read"
+  ],
+  "scope_roles": {
+    "tickets:read_own": ["customer", "support_agent", "support_manager"],
+    "tickets:create": ["customer", "support_agent", "support_manager"],
+    "tickets:read_all": ["support_agent", "support_manager"],
+    "tickets:triage": ["support_agent", "support_manager"],
+    "tickets:refund": ["support_manager"],
+    "tickets:delete": ["support_manager"],
+    "hitl:decide": ["support_manager"],
+    "audit:read": ["customer", "support_agent", "support_manager"]
+  },
+  "client_access_token_lifespans_seconds": {
+    "web_app": 300,
+    "ai_agent": 300,
+    "mcp_gateway": 60,
+    "tickets_mcp_server": 60
+  },
+  "users": {
+    "alice": { "email": "alice@support.local", "role": "customer" },
+    "diana": { "email": "diana@support.local", "role": "support_agent" },
+    "bob": { "email": "bob@support.local", "role": "support_manager" }
+  },
+  "apisix_rate_limit": {
+    "count": 3,
+    "time_window": 60
+  },
+  "latency_samples": 100,
+  "latency_budget_ms": {
+    "apisix_p95_max": 50,
+    "keycloak_exchange_p95_max": 150
+  },
+  "timeouts": {
+    "http_seconds": 15,
+    "startup_seconds": 120,
+    "mailpit_http_seconds": 5,
+    "mailpit_poll_attempts": 15,
+    "mailpit_poll_interval_seconds": 0.5,
+    "readiness_connect_grace_seconds": 5
+  }
+}

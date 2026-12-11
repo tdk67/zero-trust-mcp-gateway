@@ -1,0 +1,368 @@
+# Implementation Plan: ZeroTrustMCPGateway
+
+**Document Altitude:** `IN WHAT ORDER, VERIFIED HOW` only (P1, P3, P5). Product requirements live in `PRD.md`; architecture, contracts, and ADRs live in `DESIGN.md`; accepted local-lab trade-offs live in `LIMITATIONS.md`.  
+**Total Effort:** `26` focused half-day tasks (`<= 4h` each, `96.5h` nominal / ~`100–120h` realistic human-engineer baselines — task estimates intentionally predict human engineering time rather than AI-assisted run durations), organized into **Phase 0 Spikes** plus **Milestones A, B, and C** so each milestone ends in a runnable, showable lab.  
+**Execution Environment Note:** Python unit tests and Phase 0 spikes run from repository root via `uv run pytest` (`-m spike` for spikes). Tier 2 full-stack integration tests run inside the Compose `tester` container (`docker compose run --rm tester uv run pytest tests/integration`). Container commands run via `docker compose` natively on Linux/macOS or inside your WSL2 Docker distro (e.g., `wsl -d <WSL_DISTRO> -- ...`) on Windows without machine-specific paths.
+
+---
+
+## 1. Planned Repository Layout (Paths Only)
+
+```text
+.
+├── .env.example
+├── .gitignore
+├── config.json
+├── docker-compose.yml
+├── pyproject.toml
+├── README.md
+├── scripts/
+│   ├── generate_infra.py
+│   ├── openbao_init.py
+│   ├── pin_tools.py
+│   ├── reset_lab.py
+│   └── secret_scan.py
+├── infra/
+│   ├── docker/Dockerfile.python
+│   ├── postgres/init-dbs.sql
+│   ├── keycloak/ (realm-export.json, realm-export.test.json)
+│   └── apisix/ (config.yaml, apisix.yaml, apisix.test.yaml)
+├── migrations/
+│   ├── tickets/
+│   ├── gateway/
+│   └── audit/
+├── src/
+│   ├── shared/ (config.py, schemas.py, ports.py, jwt_auth.py, openbao_client.py, audit_client.py)
+│   ├── tickets_api/ (main.py, routes.py, service.py, repository.py, seed.py)
+│   ├── tickets_mcp_server/ (main.py, tools.py, exchange.py, api_client.py)
+│   ├── mcp_gateway/ (main.py, proxy.py, policy_registry.py, hitl_routes.py, telemetry_routes.py, repository.py, rules/)
+│   ├── ai_agent/ (main.py, orchestrator.py, mcp_client.py, adapters/)
+│   └── web_bff/ (main.py, auth_routes.py, api_routes.py, session_store.py, static/)
+└── tests/
+    ├── support/ (oidc_harness.py, clocks.py, probe.py, tester_entrypoint.py)
+    ├── spikes/ (compose.spike.yml, apisix-config.yaml, render_spike_configs.py, spike_config.json, conftest.py, test_spike_0a_keycloak.py, test_spike_0b_apisix.py)
+    ├── unit/ (test_config.py, test_infra_generator.py, test_jwt_and_scopes.py, test_tickets_service.py, test_mcp_server.py, test_policy_rules.py, test_pii_and_pins.py, test_hitl_state.py, test_agent_adapters.py, test_web_bff.py)
+    └── integration/ (conftest.py, test_harness_smoke.py, test_realm_conformance.py, test_walking_skeleton.py, test_auth_and_crud.py, test_at1_*.py, test_at2_*.py, test_at3_*.py, test_at4_*.py, test_at5_*.py, test_at6_*.py, test_at7_*.py, test_ui_inspector.py, test_nfr_suite.py)
+```
+
+---
+
+## 2. Milestone & Dependency Graph
+
+```mermaid
+flowchart TD
+    subgraph P0["Phase 0: Parallel Spikes"]
+        T00a["T-00a: Keycloak 26.2.x V2"]
+        T00b["T-00b: APISIX 3.11.x (reuses KC)"]
+        T00a -.->|"KC healthy"| T00b
+    end
+
+    subgraph MA["Milestone A: Walking Skeleton + AT-1..AT-3"]
+        T01["T-01: Config & Ports"] --> T02a["T-02a: Infra Gen"]
+        T02a --> T02b1["T-02b-1: PG Init & OpenBao Roles"]
+        T02b1 --> T02b2["T-02b-2: KC Secret Sync & tmpfs"]
+        T02b2 --> T02c["T-02c: 12-Net Compose + tester"]
+        T02c --> T03a["T-03a: JWT & OpenBao Client"]
+        T02c --> T03b["T-03b: Audit & Alembic"]
+        T03a & T03b --> T04["T-04: tickets-api"]
+        T04 --> T05a["T-05a: tickets-mcp-server"]
+        T05a --> T05b1["T-05b-1: GW & Agent Skeletons"]
+        T05b1 --> T05b2["T-05b-2: BFF & Walking Skeleton"]
+        T05b2 --> T06a["T-06a: GW Core Policy Rules"]
+        T05b2 --> T07a["T-07a: Adapters & Probe"]
+        T06a & T07a --> T08a["T-08a: Milestone A Tests & README"]
+    end
+
+    subgraph MB["Milestone B: HITL Step-Up & MCP Governance"]
+        T09a["T-09a: HITL State & Routes"] --> T09b["T-09b: Transit JWS & HitlRule"]
+        T08a --> T09a & T10a["T-10a: PRM, Namespacing & Pinning"]
+        T10a --> T10b["T-10b: Free-Text Dual PII Scan"]
+        T09b & T10b --> T11["T-11: AT-4 & AT-5 Suite"]
+    end
+
+    subgraph MC["Milestone C: Telemetry, Rate Limit, UI & NFRs"]
+        T11 --> T12["T-12: Telemetry, Limit & LiveLLM"]
+        T12 --> T13a["T-13a: web-bff Full Auth & CSRF"]
+        T13a --> T13b["T-13b: Static UI & Inspector"]
+        T13b --> T14["T-14: AT-6 & AT-7 Suite"]
+        T14 --> T15["T-15: T-UI-1, NFRs & Final README"]
+    end
+
+    T00a & T00b --> T01
+```
+
+---
+
+## 3. Ordered Task Breakdown (`T-00a` – `T-15`)
+
+### Phase 0 — Technical Spikes (Parallelizable Once Keycloak Boots)
+
+#### `T-00a` — Spike 0A: Keycloak `26.2.x` 4-Hop V2 Token Exchange, Claim Survival & Mailpit
+- **Estimate:** `3.5h` *(Complete)*
+- **Dependencies:** None
+- **Traces To:** `FR-1, FR-3, FR-4, FR-7, NFR-3` / `DESIGN §1 (ADR-1), §3.2, §8.2`
+- **Scope:** `tests/spikes/compose.spike.yml`, `tests/spikes/spike_config.json`, `tests/spikes/render_spike_configs.py`, `tests/spikes/conftest.py`, `tests/support/oidc_harness.py`, `tests/spikes/test_spike_0a_keycloak.py`
+- **Pre-Task Check (Fails Before):** Spike 0A Compose/test fails (`tests/spikes/test_spike_0a_keycloak.py` missing).
+- **Post-Task Verification:** `uv run pytest tests/spikes/test_spike_0a_keycloak.py -m spike -v` passes (`exit 0`): confirms 4-hop `audience` narrowing (singleton `aud`) and single-operation scope on `Token_G`/`Token_B` across all 8 token classes, `azp` per hop, `realm_access.roles`, `email_verified`, and session-matched `sid` survival with `Full scope allowed = OFF`, `ai-agent` denied `tickets:refund`/`tickets:delete` (`400 invalid_scope`), `customer` and `support_agent` role-gated scope omission (upstream and downstream), Mailpit `customer` default role + pre-verification login block, and asserts 100-sample `REFRESH_TOKEN_TYPE` exchange latency (`p95=77.1ms` Run 1 / `64.0ms` Run 2 `< 150ms`, recorded in `tests/spikes/RESULTS.md`).
+- **Definition of Done:** Spike 0A passes cleanly (`T-00a` + `T-00b` verified twice consecutively with `exit 0`).
+
+#### `T-00b` — Spike 0B: Apache APISIX `3.11.x` Standalone OIDC, Lua `sub:azp` & Ephemeral-`sub` Rate Limit
+- **Estimate:** `3h` *(Complete)*
+- **Dependencies:** `T-00a` (reuses `T-00a` Keycloak container; runs alongside once Keycloak is healthy)
+- **Traces To:** `FR-3, FR-4, FR-9, NFR-3` / `DESIGN §1 (ADR-2), §2.4, §8.2`
+- **Scope:** `tests/spikes/compose.spike.yml`, `tests/spikes/apisix-config.yaml`, `tests/spikes/render_spike_configs.py`, `tests/spikes/test_spike_0b_apisix.py`
+- **Pre-Task Check (Fails Before):** `uv run pytest tests/spikes/test_spike_0b_apisix.py -m spike` fails (`exit != 0`).
+- **Post-Task Verification:** `uv run pytest tests/spikes/test_spike_0b_apisix.py -m spike -v` passes (`exit 0`): confirms `serverless-pre-function` Lua strips spoofed `X-Verified-*` / `X-RateLimit-Key` headers and fails closed (`401`) on missing `sub`/`azp`, `openid-connect` enforces `bearer_only` + `use_jwks` + `set_access_token_header: false` + `iat_slack: 1` + `accept_unsupported_alg: false` + `required_scopes` (rejecting tampered/`alg:none`/foreign-key/expired JWTs with `401`), enforces `403 AUDIENCE_MISMATCH`, `limit-count` shares `group: "tickets-api"` across routes and isolates quotas by `sub:azp` (`AT-6b-apigw`), with 100-sample APISIX overhead `p95=2.6ms` Run 1 / `3.3ms` Run 2 (`< 50ms` budget, recorded in `tests/spikes/RESULTS.md`).
+- **Definition of Done:** Spike 0B passes and confirms plugin priority, negative JWT rejections, and latency budget.
+
+---
+
+### Milestone A — Walking Skeleton + Privilege Ceiling, Zero Passthrough & IDOR
+
+#### `T-01` — Repo Scaffolding, `.gitignore`, `.env.example`, `config.json` & Fail-Fast Loader
+- **Estimate:** `3.5h`
+- **Dependencies:** `T-00a, T-00b`
+- **Traces To:** `NFR-1, NFR-4` / `DESIGN §6, §3.7`
+- **Scope:** `pyproject.toml`, `.gitignore`, `.env.example`, `config.json`, `src/shared/config.py`, `src/shared/schemas.py`, `src/shared/ports.py`, `scripts/secret_scan.py`, `tests/unit/test_config.py`
+- **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_config.py` fails (module missing).
+- **Post-Task Verification:** `uv run pytest tests/unit/test_config.py -v; uv run python scripts/secret_scan.py` passes (`exit 0`): missing `config.json` key or `.env` secret triggers `ValidationError` (`exit != 0`), `tickets:refund` is marked `cacheable: false`, `test` profile & `ClockPort` declared, and `secret_scan.py` finds `0` secrets/absolute paths.
+- **Definition of Done:** Fail-fast config loader, all 10 `Protocol` ports (`DESIGN §3.7`), `.env.example`, and `secret_scan.py` pass.
+
+#### `T-02a` — Single-Source Infra Generator (`realm-export*.json` & `apisix*.yaml`)
+- **Estimate:** `4h`
+- **Dependencies:** `T-01`
+- **Traces To:** `FR-1, FR-3, FR-4, NFR-1, NFR-4` / `DESIGN §1 (ADR-1, ADR-2), §6`
+- **Scope:** `scripts/generate_infra.py`, `infra/keycloak/realm-export.json`, `infra/keycloak/realm-export.test.json`, `infra/apisix/config.yaml`, `infra/apisix/apisix.yaml`, `infra/apisix/apisix.test.yaml`, `tests/unit/test_infra_generator.py`
+- **Pre-Task Check (Fails Before):** `uv run python scripts/generate_infra.py --check` fails (`exit != 0`).
+- **Post-Task Verification:** `uv run pytest tests/unit/test_infra_generator.py -v; uv run python scripts/generate_infra.py --check` passes (`exit 0`): ports the proven spike builders onto `AppConfig`, generates per-profile realm/APISIX outputs (`lab_mode` gating `lab-admin`, `test-short-ttl`, `tickets:admin_reset`, and `/api/v1/admin/reset`), zero plaintext client secrets or user passwords (`openbao-init` pushes both post-import), `bearerOnly` resource-only audience clients (`tickets-api`, `mcp-gateway-hitl`, `mcp-gateway-telemetry`), `Full scope allowed = false`, optional operation scopes with narrowed client & `clientScope` role-scope mappings, `customer` default role composite, per-client `access.token.lifespan` (`300s`/`60s`), `apisix/config.yaml` with `radixtree_uri_with_parameter` and `:ticket_id` routes sourced from `config.json`, `apisix*.yaml` with `unused-bearer-only-jwks`, `$ENV://APISIX_SESSION_SECRET`, `set_access_token_header: false`, `iat_slack: <jwt_leeway_seconds>`, `accept_unsupported_alg: false`, fail-closed Lua (`Content-Type: application/json`, sanitized `X-Correlation-Id`), and `group: "tickets-api"` matching `config.json`, plus structural parity diff against the spike realm.
+- **Definition of Done:** Single-source infra generator passes drift, per-profile, lifespan, secret-exclusion, and spike-parity checks.
+
+#### `T-02b-1` — Postgres Multi-DB Init & OpenBao Roles (`5` AppRoles, Transit `ecdsa-p256`, Dynamic PG Roles)
+- **Estimate:** `3.5h`
+- **Dependencies:** `T-02a`
+- **Traces To:** `FR-7, FR-10, NFR-1` / `DESIGN §1 (ADR-4, ADR-6, ADR-9), §4.6, §6.2`
+- **Scope:** `infra/postgres/init-dbs.sql`, `scripts/openbao_init.py` (DB + Transit + AppRole setup), `tests/unit/test_openbao_roles.py`
+- **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_openbao_roles.py` fails (`exit != 0`).
+- **Post-Task Verification:** `uv run pytest tests/unit/test_openbao_roles.py -v` passes (`exit 0`): configures Postgres isolated DBs/owner roles (`tickets`, `gateway`, `audit`), 5 runtime AppRoles (`web-bff-role`, `ai-agent-role`, `mcp-gateway-role`, `tickets-mcp-role`, `tickets-api-role`) plus `lab_mode`-gated `tester-role`, Transit `ecdsa-p256` key `hitl-assertion` (sign for `mcp-gateway`, public-key read only for `tickets-api`), audit HMAC key, and dynamic PG roles (`tickets-api-role`, `gateway-role`, `audit-writer-*`, `audit-reader-inspector`) with `pg_terminate_backend` revocation.
+- **Definition of Done:** Postgres multi-DB SQL and OpenBao role/Transit/DB-engine provisioning pass unit verification.
+
+#### `T-02b-2` — OpenBao Keycloak Client-Secret Sync, KV v2 & Wrapped `tmpfs` `secret_id` Delivery
+- **Estimate:** `3.5h`
+- **Dependencies:** `T-02b-1`
+- **Traces To:** `FR-1, FR-10, NFR-1` / `DESIGN §1 (ADR-4), §4.6, §6.2`
+- **Scope:** `scripts/openbao_init.py` (Keycloak Admin API secret sync + KV v2 + wrapped `secret_id` writer), `tests/unit/test_openbao_init.py`
+- **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_openbao_init.py` fails (`exit != 0`).
+- **Post-Task Verification:** `uv run pytest tests/unit/test_openbao_init.py -v` passes (`exit 0`): generates CSPRNG client secrets for all active confidential clients (`web-app`, `ai-agent`, `mcp-gateway`, `tickets-mcp-server`, plus `lab-admin` and `test-short-ttl` when `lab_mode`), stores them in OpenBao KV v2, pushes client secrets + local demo user passwords (`alice`, `charlie`, `diana`, `bob`, plus `lab-admin` when `lab_mode`, sourced from `LAB_DEMO_USER_PASSWORD`) via Keycloak Admin API, and writes response-wrapped `secret_id` files (`0400`) to per-service `tmpfs` targets (plus `tester` when `lab_mode`).
+- **Definition of Done:** Complete Secret Inventory (`DESIGN §6.2`) provisioning script verified against live `postgres`, `openbao` (dev mode), and `keycloak`.
+
+#### `T-02c` — Shared Python Dockerfile, Hardened 12-Network `docker-compose.yml` & `tester` Conformance Gate
+- **Estimate:** `4h`
+- **Dependencies:** `T-02b-2`
+- **Traces To:** `FR-4, NFR-1, NFR-3` / `DESIGN §2.1–2.4, §8.1`
+- **Scope:** `infra/docker/Dockerfile.python`, `docker-compose.yml`, `tests/support/tester_entrypoint.py`, `tests/integration/test_harness_smoke.py`, `tests/integration/test_realm_conformance.py`
+- **Pre-Task Check (Fails Before):** `docker compose config --quiet` fails (missing `docker-compose.yml`).
+- **Post-Task Verification:** `docker compose config --quiet` passes (`exit 0`); `docker compose up -d postgres mailpit keycloak openbao openbao-init apisix` converges healthy in `<= 120s`; `docker compose run --rm tester uv run pytest tests/integration/test_harness_smoke.py tests/integration/test_realm_conformance.py -v` passes (`exit 0`): proves `tester` loopback forwarders (`127.0.0.1:{8080,3000,8025}`) + PKCE + Mailpit smoke, re-proves all Spike 0A/0B assertions against the shipping `test`-profile realm & APISIX config (`spike_config.json` frozen as historical once green), and verifies APISIX route matching (`POST /api/v1/tickets/:ticket_id/triage` -> `tickets:triage`, `POST /api/v1/tickets/:ticket_id/refund` -> `tickets:refund`, `GET /api/v1/tickets/mine` vs `GET /api/v1/tickets/:ticket_id`, `DELETE /api/v1/tickets/:ticket_id`, and `DELETE /api/v1/tickets/T-1/triage` -> `404`).
+- **Definition of Done:** Hardened base infrastructure stack, `tester` loopback forwarders, and shipping-realm conformance suite pass within budget.
+
+#### `T-03a` — Shared `jwt_auth.py` (JWKS, `ClockPort`, `roles ∩ scopes`) & `openbao_client.py`
+- **Estimate:** `4h`
+- **Dependencies:** `T-02c`
+- **Traces To:** `FR-3, FR-4, FR-10, NFR-5` / `DESIGN §1 (ADR-4, ADR-5), §3.2, §7.2`
+- **Scope:** `src/shared/jwt_auth.py`, `src/shared/openbao_client.py`, `tests/unit/test_jwt_and_openbao.py`
+- **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_jwt_and_openbao.py` fails (`exit != 0`).
+- **Post-Task Verification:** `uv run pytest tests/unit/test_jwt_and_openbao.py -v` passes (`exit 0`): confirms cached JWKS + single kid-miss refresh, `ClockPort` expiry + `jwt_leeway_seconds`, `aud` membership + forbidden cross-zone rejection, `email_verified: false -> 403`, `roles ∩ scopes`, `tmpfs` `secret_id` unwrap, AppRole token renewal, Transit sign/verify, and DB pool hot-swap callback.
+- **Definition of Done:** Shared auth and dynamic-secrets adapters pass unit tests.
+
+#### `T-03b` — Shared `audit_client.py` (Fail-Closed `503`, HMAC) & Alembic Migrations (`tickets`, `gateway`, `audit`)
+- **Estimate:** `3.5h`
+- **Dependencies:** `T-02c`
+- **Traces To:** `FR-9, NFR-5, NFR-6` / `DESIGN §1 (ADR-5, ADR-9), §3.5, §5.1–5.2, §7.2`
+- **Scope:** `src/shared/audit_client.py`, `migrations/tickets/`, `migrations/gateway/`, `migrations/audit/`, `tests/unit/test_audit_client.py`
+- **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_audit_client.py` fails (`exit != 0`).
+- **Post-Task Verification:** `uv run pytest tests/unit/test_audit_client.py -v` passes (`exit 0`, verifying `token_summary`, HMAC-SHA256 arg digest, `lab_run_id`, and fail-closed `503` on DB error); Alembic upgrades all 3 DBs (`tickets` incl. `consumed_hitl_jtis`, `gateway`, `audit`) cleanly under `*_owner` roles (`exit 0`).
+- **Definition of Done:** Audit writer/reader and all Alembic schemas verified against PostgreSQL.
+
+#### `T-04` — `tickets-api` Layered Service, Dynamic DB Pool, Seed (`T-001`–`T-005`) & Lab Reset
+- **Estimate:** `4h`
+- **Dependencies:** `T-03a, T-03b`
+- **Traces To:** `FR-1, FR-2, FR-3, FR-6, FR-9, FR-10, NFR-6` / `DESIGN §2.2, §3.1, §4.6, §5.1`
+- **Scope:** `src/tickets_api/main.py`, `src/tickets_api/routes.py`, `src/tickets_api/service.py`, `src/tickets_api/repository.py`, `src/tickets_api/seed.py`, `scripts/reset_lab.py`, `tests/unit/test_tickets_service.py`
+- **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_tickets_service.py` fails (`exit != 0`).
+- **Post-Task Verification:** `uv run pytest tests/unit/test_tickets_service.py -v` passes (`exit 0`): verifies all 8 endpoints, locally signed JWT unit test enforcing `azp == "web-app"` on `DELETE` (`AT-1.2` API layer), `409` double-refund, `lab-admin` + `lab_mode == true` gate on `/admin/reset`, dynamic pool `max_lifetime = 120s` + hot-swap recovery, and separated `T-001`..`T-005` fixtures.
+- **Definition of Done:** `tickets-api` layered service and `reset_lab.py` pass unit tests.
+
+#### `T-05a` — `tickets-mcp-server` (Baseline + Lab `delete_ticket`, Hop 3 Exchange & `--mode=mutable`)
+- **Estimate:** `4h`
+- **Dependencies:** `T-04`
+- **Traces To:** `FR-3, FR-4, FR-5, FR-6, FR-8` / `DESIGN §1 (ADR-1, ADR-3), §3.2–3.3, §4.2`
+- **Scope:** `src/tickets_mcp_server/main.py`, `src/tickets_mcp_server/tools.py`, `src/tickets_mcp_server/exchange.py`, `src/tickets_mcp_server/api_client.py`, `tests/unit/test_mcp_server.py`
+- **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_mcp_server.py` fails (`exit != 0`).
+- **Post-Task Verification:** `uv run pytest tests/unit/test_mcp_server.py -v` passes (`exit 0`): confirms `aud == "tickets-mcp-server"` validation (`AT-2.4` unit), strict `additionalProperties: false` schemas (zero `user_id` on `list_my_tickets`), `lab_mode` `delete_ticket` registration, Hop 3 exchange (`tickets:refund` uncached, others cached `TTL - 10s`), `X-HITL-Assertion` forwarding, and `--mode=mutable` with `POST /_lab/mutate-tool`.
+- **Definition of Done:** `tickets-mcp-server` tools, Hop 3 exchange, and mutable fixture mode pass unit tests.
+
+#### `T-05b-1` — Minimal `mcp-gateway` & `ai-agent` Walking-Skeleton Services
+- **Estimate:** `3.5h`
+- **Dependencies:** `T-05a`
+- **Traces To:** `FR-4` / `DESIGN §2.1, §4.2`
+- **Scope:** `src/mcp_gateway/main.py`, `src/mcp_gateway/proxy.py`, `src/ai_agent/main.py`, `src/ai_agent/orchestrator.py`, `src/ai_agent/mcp_client.py`, `tests/unit/test_skeleton_gateway_agent.py`
+- **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_skeleton_gateway_agent.py` fails (`exit != 0`).
+- **Post-Task Verification:** `uv run pytest tests/unit/test_skeleton_gateway_agent.py -v` passes (`exit 0`): `ai-agent` performs Hop 1 exchange (`Token_A`) and calls `POST /mcp`, and `mcp-gateway` validates `Token_A` and performs Hop 2 exchange (`Token_G`) to `tickets-mcp-server`.
+- **Definition of Done:** Minimal `mcp-gateway` and `ai-agent` skeletons wired and unit-tested.
+
+#### `T-05b-2` — Minimal `web-bff` Skeleton & End-to-End 4-Hop Walking Skeleton (`tester`)
+- **Estimate:** `3h`
+- **Dependencies:** `T-05b-1`
+- **Traces To:** `FR-4` / `DESIGN §2.1, §4.2, §8.1`
+- **Scope:** `src/web_bff/main.py`, `src/web_bff/api_routes.py`, `tests/integration/test_walking_skeleton.py`
+- **Pre-Task Check (Fails Before):** `docker compose run --rm tester uv run pytest tests/integration/test_walking_skeleton.py` fails (`exit != 0`).
+- **Post-Task Verification:** Bring up full Compose stack (`docker compose up -d --build`) and run `docker compose run --rm tester uv run pytest tests/integration/test_walking_skeleton.py -v` -> passes (`exit 0`): Alice executes one `list_my_tickets` request through `web-bff -> ai-agent (Hop 1) -> mcp-gateway (Hop 2) -> tickets-mcp-server (Hop 3) -> apisix -> tickets-api`, returning `T-001`, `T-003`, `T-004` (`0` Charlie rows).
+- **Definition of Done:** Full 4-hop Compose pipeline runs end-to-end inside `tester` before adding complex policy rules.
+
+#### `T-06a` — `mcp-gateway` `PolicyRule` Registry (`JwtAuth`, `Allowlist`, `PrivilegeCeiling`, `SchemaValidation`)
+- **Estimate:** `4h`
+- **Dependencies:** `T-05b-2`
+- **Traces To:** `FR-3, FR-5, FR-6, NFR-5` / `DESIGN §1 (ADR-3), §3.3, §3.7, §4.3`
+- **Scope:** `src/mcp_gateway/policy_registry.py`, `src/mcp_gateway/rules/jwt_auth.py`, `src/mcp_gateway/rules/allowlist.py`, `src/mcp_gateway/rules/privilege_ceiling.py`, `src/mcp_gateway/rules/schema_validation.py`, `tests/unit/test_policy_rules.py`
+- **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_policy_rules.py` fails (`exit != 0`).
+- **Post-Task Verification:** `uv run pytest tests/unit/test_policy_rules.py -v` passes (`exit 0`): verifies HTTP `401`/`403` token & `unapproved-mcp` checks, `tools/list` role filtering (including Manager `issue_refund` `x-requires-hitl: true` and stripping upstream `delete_ticket`), and MCP `isError: true` + `PRIVILEGE_CEILING_DENIED` / `SCHEMA_VALIDATION_ERROR` on `delete_ticket` or extra `owner_id`.
+- **Definition of Done:** Gateway core `PolicyRule` registry and discovery filter pass unit tests.
+
+#### `T-07a` — `ai-agent` (`Deterministic` + `Adversarial` Adapters), Container Probe & Integration Fixtures
+- **Estimate:** `2.5h` *(reduced by reusing `tests/support/oidc_harness.py`)*
+- **Dependencies:** `T-05b-2`
+- **Traces To:** `FR-1, FR-4, FR-6, NFR-2` / `DESIGN §1 (ADR-8), §8.1`
+- **Scope:** `src/ai_agent/adapters/deterministic.py`, `src/ai_agent/adapters/adversarial.py`, `tests/support/probe.py`, `tests/unit/test_agent_adapters.py`, `tests/integration/conftest.py`
+- **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_agent_adapters.py` fails (`exit != 0`).
+- **Post-Task Verification:** `uv run pytest tests/unit/test_agent_adapters.py -v` passes (`exit 0`), and `tests/integration/conftest.py` (reusing `tests/support/oidc_harness.py`) obtains live PKCE, Mailpit, and Admin-API `emailVerified: false` tokens via `tester` while `python -m tests.support.probe` reports TCP reachability inside containers (`exit 0`).
+- **Definition of Done:** Benign & adversarial adapters, container network probe, and integration OAuth helpers verified.
+
+#### `T-08a` — Milestone A Suite (`T-AUTH`, `T-CRUD`, `T-DISC`, `AT-1`, `AT-2` Matrix, `AT-3`) & Milestone A `README.md`
+- **Estimate:** `3.5h`
+- **Dependencies:** `T-06a, T-07a`
+- **Traces To:** `FR-1, FR-2, FR-3, FR-4, FR-5, FR-6, NFR-6` / `DESIGN §2.3, §8.3`
+- **Scope:** `tests/integration/test_auth_and_crud.py`, `tests/integration/test_at1_privilege_ceiling.py`, `tests/integration/test_at2_zero_passthrough.py`, `tests/integration/test_at3_idor_injection.py`, `README.md`
+- **Pre-Task Check (Fails Before):** `docker compose run --rm tester uv run pytest tests/integration/test_at1_privilege_ceiling.py` fails (`exit != 0`).
+- **Post-Task Verification:** `docker compose run --rm tester uv run pytest tests/integration/test_auth_and_crud.py tests/integration/test_at1_privilege_ceiling.py tests/integration/test_at2_zero_passthrough.py tests/integration/test_at3_idor_injection.py -v` + `AT-2.5` `docker compose exec -T <service> python -m tests.support.probe <host> <port>` matrix checks pass (`exit 0`): proves `T-AUTH-1..2`, `T-CRUD-1`, `T-DISC-1`, `AT-1.1..1.3`, `AT-2.1..2.5` full container reachability matrix (including `ai-agent -> web-bff:8005` reachable + unauthenticated `401`), and `AT-3.1..3.4`.
+- **Definition of Done:** Milestone A passes end-to-end on live Compose via `tester` with an honest Milestone A `README.md`.
+
+---
+
+### Milestone B — Gateway HITL Step-Up & MCP Governance
+
+#### `T-09a` — `mcp-gateway` HITL State Machine (`EXECUTING/EXECUTED/FAILED`), `ClockPort` & `/api/v1/hitl/*`
+- **Estimate:** `4h`
+- **Dependencies:** `T-08a`
+- **Traces To:** `FR-7, NFR-5` / `DESIGN §1 (ADR-5, ADR-6), §3.4, §5.2`
+- **Scope:** `src/mcp_gateway/hitl_routes.py`, `src/mcp_gateway/repository.py`, `tests/unit/test_hitl_state.py`
+- **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_hitl_state.py` fails (`exit != 0`).
+- **Post-Task Verification:** `uv run pytest tests/unit/test_hitl_state.py -v` passes (`exit 0`): verifies `aud == "mcp-gateway-hitl"` + `azp == "web-app"` + `support_manager` enforcement, lazy expiry via `ClockPort` on `/approve`, `require_distinct_approver` check, `PENDING` dedup, `SELECT ... FOR UPDATE` transition `APPROVED -> EXECUTING -> EXECUTED | FAILED`, and `sid` + JCS `params_hash`.
+- **Definition of Done:** HITL repository and human-only routes pass unit tests.
+
+#### `T-09b` — Gateway OpenBao Transit JWS (`X-HITL-Assertion`), `tickets-api` Verifier & `HitlRule`
+- **Estimate:** `4h`
+- **Dependencies:** `T-09a`
+- **Traces To:** `FR-7` / `DESIGN §1 (ADR-6), §3.1, §3.3, §3.4, §4.4`
+- **Scope:** `src/mcp_gateway/rules/hitl.py`, `src/mcp_gateway/policy_registry.py`, `src/tickets_api/routes.py`, `src/tickets_api/service.py`, `src/tickets_api/repository.py`, `tests/unit/test_hitl_assertion.py`
+- **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_hitl_assertion.py` fails (`exit != 0`).
+- **Post-Task Verification:** `uv run pytest tests/unit/test_hitl_assertion.py -v` passes (`exit 0`): confirms `HitlRule` executes **before** `SchemaValidationRule` on `issue_refund` (`HITL_PARAM_TAMPERED` on tampered resume args), `approval_id`-only resume executes stored params, Transit `ecdsa-p256` (`marshaling_algorithm=jws`) signs compact `ES256` JWS `X-HITL-Assertion` (`iss`, `aud`, `jti`, `sub`, `ticket_id`, `amount_cents`, `reason_sha256`, `iat`, `exp`, `60s` TTL), `tickets:refund` skips cache, and `tickets-api` verifies `ES256` locally via cached Transit public key + inserts `jti` into `tickets.consumed_hitl_jtis` in the same PostgreSQL transaction as the `REFUNDED` update.
+- **Definition of Done:** End-to-end HITL step-up cryptographic proof verified at unit/contract level.
+
+#### `T-10a` — `mcp-gateway` RFC 9728 PRM, Namespacing, JCS Full-Descriptor Pinning & `scripts/pin_tools.py`
+- **Estimate:** `4h`
+- **Dependencies:** `T-08a`
+- **Traces To:** `FR-8, NFR-5` / `DESIGN §1 (ADR-3, ADR-7), §3.3, §4.5`
+- **Scope:** `src/mcp_gateway/rules/tool_pin.py`, `src/mcp_gateway/proxy.py`, `scripts/pin_tools.py`, `tests/unit/test_tool_pins.py`
+- **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_tool_pins.py` fails (`exit != 0`).
+- **Post-Task Verification:** `uv run pytest tests/unit/test_tool_pins.py -v` passes (`exit 0`): confirms `GET /.well-known/oauth-protected-resource` returns `http://mcp-gateway:8000/mcp` (from `config.json`), `server_id.tool_name` namespacing prevents collisions, JCS SHA-256 mismatch marks `QUARANTINED`, omits mutated tool from `tools/list` (keeping healthy tools listed), emits `RUG_PULL_BLOCKED` on call, and `pin_tools.py` refreshes `config.json` pins deterministically.
+- **Definition of Done:** PRM, namespacing, non-DoS rug-pull defense, and pin generator pass tests.
+
+#### `T-10b` — `mcp-gateway` `ResponseScanRule` (Field-Aware `subject`/`body` Dual-Channel PII & Injection Scan)
+- **Estimate:** `3.5h`
+- **Dependencies:** `T-10a`
+- **Traces To:** `FR-8` / `DESIGN §1 (ADR-7), §4.5`
+- **Scope:** `src/mcp_gateway/rules/response_scan.py`, `tests/unit/test_pii_scanner.py`
+- **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_pii_scanner.py` fails (`exit != 0`).
+- **Post-Task Verification:** `uv run pytest tests/unit/test_pii_scanner.py -v` passes (`exit 0`): confirms Luhn-valid cards (`[REDACTED:CARD]`), SSNs (`[REDACTED:SSN]`), and embedded emails (`[REDACTED:EMAIL]`) are masked strictly in `subject`/`body` across both `content[].text` and `structuredContent`, structured `owner_email` remains intact, and `T-003` markers emit `injection_flags`.
+- **Definition of Done:** Dual-channel field-aware PII & injection scanner verified.
+
+#### `T-11` — Milestone B Attack Suite (`AT-4.1`..`AT-4.6` Concurrency/Expiry & `AT-5a/b/c`)
+- **Estimate:** `4h`
+- **Dependencies:** `T-09b, T-10b`
+- **Traces To:** `FR-7, FR-8` / `DESIGN §3.3–3.4, §4.4–4.5, §8.3`
+- **Scope:** `tests/integration/test_at4_hitl.py`, `tests/integration/test_at5_gateway_governance.py`, `README.md`
+- **Pre-Task Check (Fails Before):** `docker compose run --rm tester uv run pytest tests/integration/test_at4_hitl.py tests/integration/test_at5_gateway_governance.py` fails (`exit != 0`).
+- **Post-Task Verification:** `docker compose run --rm tester uv run pytest tests/integration/test_at4_hitl.py tests/integration/test_at5_gateway_governance.py -v` passes (`exit 0`): verifies `AT-4.1`..`AT-4.6` (including real-Postgres `N=5` concurrent resume race -> `1` refund + `4` denials, and `ClockPort`/short-TTL expiry) and `AT-5a/b/c` (`unapproved-mcp`, `tickets-mcp-mutable` `/_lab/mutate-tool`, `T-004` & `T-003`).
+- **Definition of Done:** Milestone B attack suite passes on live Compose and `README.md` updates Milestone B status.
+
+---
+
+### Milestone C — Audit Telemetry, Rate Limiting, Dynamic Secrets, Web UI & NFRs
+
+#### `T-12` — `mcp-gateway` Rate Limiter, `GET /api/v1/telemetry` & `ai-agent` `LiveLLMAdapter`
+- **Estimate:** `4h`
+- **Dependencies:** `T-11`
+- **Traces To:** `FR-9, FR-11, NFR-2` / `DESIGN §1 (ADR-8, ADR-9), §3.5, §3.6, §5.2`
+- **Scope:** `src/mcp_gateway/rules/rate_limit.py`, `src/mcp_gateway/telemetry_routes.py`, `src/ai_agent/adapters/live_llm.py`, `tests/unit/test_telemetry_and_llm.py`
+- **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_telemetry_and_llm.py` fails (`exit != 0`).
+- **Post-Task Verification:** `uv run pytest tests/unit/test_telemetry_and_llm.py -v` passes (`exit 0`): confirms fixed `60s` Postgres rate limiter keyed on `(human_sub, agent_client_id)`, `GET /api/v1/telemetry` enforcing `aud == "mcp-gateway-telemetry"` + `human_sub` RBAC + `token_summary` payloads, and `LiveLLMAdapter` mocking Ollama/external endpoints.
+- **Definition of Done:** Gateway limiter, telemetry API, and `LiveLLMAdapter` verified.
+
+#### `T-13a` — `web-bff` (`:8005`) Full OIDC PKCE, Refresh Rotation, Multi-Exchange & CSRF/CSP
+- **Estimate:** `4h`
+- **Dependencies:** `T-12`
+- **Traces To:** `FR-1, FR-2, FR-7, FR-11, NFR-5` / `DESIGN §1 (ADR-5), §3.6, §4.1`
+- **Scope:** `src/web_bff/auth_routes.py`, `src/web_bff/session_store.py`, `src/web_bff/api_routes.py`, `src/web_bff/main.py`, `tests/unit/test_web_bff.py`
+- **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_web_bff.py` fails (`exit != 0`).
+- **Post-Task Verification:** `uv run pytest tests/unit/test_web_bff.py -v` passes (`exit 0`): confirms PKCE `S256` + single-use `state`, `900s`/`3600s` session TTL + refresh rotation, separate exchanges for `Manual_API_Token`, `HITL_Token`, `Telemetry_Token`, and `Agent_Handoff_Token`, `Origin`/`X-Requested-With` CSRF rejection (`403`), and CSP headers.
+- **Definition of Done:** Full hardened `web-bff` backend passes unit tests.
+
+#### `T-13b` — Static Web UI & Live Security Inspector (`textContent`-Only, Zero `innerHTML`)
+- **Estimate:** `4h`
+- **Dependencies:** `T-13a`
+- **Traces To:** `FR-1, FR-2, FR-7, FR-11, NFR-5` / `DESIGN §1 (ADR-5), §3.6`
+- **Scope:** `src/web_bff/static/index.html`, `src/web_bff/static/app.js`, `src/web_bff/static/styles.css`, `tests/unit/test_ui_static_hygiene.py`
+- **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_ui_static_hygiene.py` fails (`exit != 0`).
+- **Post-Task Verification:** `uv run pytest tests/unit/test_ui_static_hygiene.py -v` passes (`exit 0`): verifies persona login/registration controls, manual ticket actions, chat mode toggle (`deterministic`/`live_llm`), HITL approve/reject modal, Inspector polling `/api/inspector/telemetry`, decoded-claims-only display, and `0` unsafe DOM sinks (`innerHTML`, inline scripts) in `static/`.
+- **Definition of Done:** Static Web UI and XSS-hygiene checks pass.
+
+#### `T-14` — Milestone C Attack Suite (`AT-6a`, `AT-6b`, `AT-6b-apigw`, `AT-7.1`–`AT-7.3`)
+- **Estimate:** `4h`
+- **Dependencies:** `T-13b`
+- **Traces To:** `FR-9, FR-10` / `DESIGN §3.5, §4.6, §6.2, §8.3`
+- **Scope:** `tests/integration/test_at6_audit_ratelimit.py`, `tests/integration/test_at7_dynamic_secrets.py`
+- **Pre-Task Check (Fails Before):** `docker compose run --rm tester uv run pytest tests/integration/test_at6_audit_ratelimit.py tests/integration/test_at7_dynamic_secrets.py` fails (`exit != 0`).
+- **Post-Task Verification:** `docker compose run --rm tester uv run pytest tests/integration/test_at6_audit_ratelimit.py tests/integration/test_at7_dynamic_secrets.py -v` passes (`exit 0`): verifies `AT-6a` correlation trace + `token_summary`, `AT-6b` `mcp-gateway` `429` isolation, `AT-6b-apigw` ephemeral-`sub` throttling, `AT-7.1` leases `<= 300s`, `AT-7.2` `pg_terminate_backend` DB + AppRole token revocation & hot-swap recovery, and `AT-7.3` `secret_scan.py = 0` hits.
+- **Definition of Done:** All `AT-6` and `AT-7` tests pass on live Compose.
+
+#### `T-15` — UI Walkthrough, NFR Benchmarks, Negative Security Suite (`T-UI-1`, `T-NFR-3`–`6`) & Final `README.md`
+- **Estimate:** `4h`
+- **Dependencies:** `T-14`
+- **Traces To:** `FR-11, NFR-1, NFR-2, NFR-3, NFR-4, NFR-5, NFR-6` / `DESIGN §2.4, §3.6, §6, §7.2, §8.3`
+- **Scope:** `tests/integration/test_ui_inspector.py`, `tests/integration/test_nfr_suite.py`, `README.md`
+- **Pre-Task Check (Fails Before):** `docker compose run --rm tester uv run pytest tests/integration/test_ui_inspector.py tests/integration/test_nfr_suite.py` fails (`exit != 0`).
+- **Post-Task Verification:** Measure cold boot once (`<= 120s`), then run `docker compose run --rm tester uv run pytest tests/integration/ -v` **3 consecutive times offline on the same stack with `NFR-6` reset between runs** -> all 3 runs pass (`exit 0`, `0%` flakiness): verifies `T-UI-1` (`<= 2s` inspector refresh), `T-NFR-3` (steady-state GW `<= 100ms` p95, HITL step-up `<= 400ms` p95, suite `<= 60s`), `T-NFR-4` (fail-fast config + `secret_scan.py`), `T-NFR-5` (`redirect_uri`, `state`, CSRF, `test-short-ttl` expired JWT, fail-closed `503`), and `T-NFR-6` (`<= 2s` reset).
+- **Definition of Done:** Full catalog passes 3 consecutive same-stack runs cleanly and final `README.md` is complete.
+
+---
+
+## 4. End-to-End Traceability Matrix (P3)
+
+| Req ID | Design Section(s) | Plan Task(s) | Automated Verification Test(s) |
+|---|---|---|---|
+| `FR-1` | `DESIGN §1 (ADR-1, ADR-5), §2.1–2.2, §3.1, §4.1, §5.1, §8.3` | `T-00a, T-02a, T-02b-2, T-04, T-07a, T-08a, T-13a, T-13b` | `T-AUTH-1`, `T-AUTH-2` |
+| `FR-2` | `DESIGN §1 (ADR-5), §2.2, §3.1, §5.1, §8.3` | `T-04, T-08a, T-13a, T-13b` | `T-CRUD-1` |
+| `FR-3` | `DESIGN §1 (ADR-1..3), §3.1–3.3, §4.2, §8.3` | `T-00a, T-00b, T-02a, T-03a, T-04, T-05a, T-06a, T-08a` | `AT-1.1`..`AT-1.3` |
+| `FR-4` | `DESIGN §1 (ADR-1..3), §2.3, §3.2–3.3, §4.2, §8.3` | `T-00a, T-00b, T-02a, T-02c, T-03a, T-05a, T-05b-1, T-05b-2, T-08a` | `AT-2.1`..`AT-2.5` |
+| `FR-5` | `DESIGN §1 (ADR-3), §3.3, §4.3, §8.3` | `T-05a, T-06a, T-08a` | `T-DISC-1` |
+| `FR-6` | `DESIGN §1 (ADR-3, ADR-5, ADR-8), §3.1, §3.3, §4.3, §8.3` | `T-04, T-05a, T-06a, T-07a, T-08a` | `AT-3.1`..`AT-3.4` |
+| `FR-7` | `DESIGN §1 (ADR-1, ADR-6), §3.2–3.4, §4.4, §5.2, §8.3` | `T-00a, T-02b-1, T-09a, T-09b, T-11, T-13a, T-13b` | `AT-4.1`..`AT-4.6` |
+| `FR-8` | `DESIGN §1 (ADR-3, ADR-7), §3.3, §4.5, §5.2, §8.3` | `T-05a, T-10a, T-10b, T-11` | `AT-5a`, `AT-5b`, `AT-5c` |
+| `FR-9` | `DESIGN §1 (ADR-2, ADR-3, ADR-9), §3.5, §3.6, §5.2, §8.3` | `T-00b, T-03b, T-04, T-12, T-14` | `AT-6a`, `AT-6b`, `AT-6b-apigw` |
+| `FR-10` | `DESIGN §1 (ADR-4), §2.2, §4.6, §6.2, §8.3` | `T-02b-1, T-02b-2, T-03a, T-04, T-14` | `AT-7.1`..`AT-7.3` |
+| `FR-11` | `DESIGN §1 (ADR-5, ADR-8, ADR-9), §2.2, §3.6, §8.3` | `T-12, T-13a, T-13b, T-15` | `T-UI-1` |
+| `NFR-1` | `DESIGN §2.1–2.3, §8` | `T-01, T-02a, T-02b-1, T-02b-2, T-02c, T-15` | `tests/integration/` (offline `tester` run) |
+| `NFR-2` | `DESIGN §1 (ADR-8), §3.6–3.7, §8` | `T-07a, T-12, T-15` | `test_agent_adapters.py`, `3x` same-stack reset runs |
+| `NFR-3` | `DESIGN §2.4, §8.2, §8.3` | `T-00a, T-00b, T-02c, T-15` | `T-NFR-3` |
+| `NFR-4` | `DESIGN §6, §8.3` | `T-01, T-02a, T-15` | `test_config.py`, `secret_scan.py`, `T-NFR-4` |
+| `NFR-5` | `DESIGN §3.3, §3.6, §4.1, §7.1, §8.3` | `T-03a, T-03b, T-06a, T-09a, T-10a, T-13a, T-13b, T-15` | `T-NFR-5` |
+| `NFR-6` | `DESIGN §3.1, §3.5, §5.1–5.2, §8.3` | `T-03b, T-04, T-08a, T-15` | `T-NFR-6` |

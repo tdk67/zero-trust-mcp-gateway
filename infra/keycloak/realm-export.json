@@ -1,0 +1,608 @@
+{
+  "realm": "support-lab",
+  "enabled": true,
+  "sslRequired": "none",
+  "registrationAllowed": true,
+  "verifyEmail": true,
+  "loginWithEmailAllowed": true,
+  "duplicateEmailsAllowed": false,
+  "accessTokenLifespan": 300,
+  "defaultRole": {
+    "name": "default-roles-support-lab"
+  },
+  "smtpServer": {
+    "host": "mailpit",
+    "port": "1025",
+    "from": "noreply@support.local",
+    "auth": "false",
+    "starttls": "false",
+    "ssl": "false"
+  },
+  "roles": {
+    "realm": [
+      {
+        "name": "customer"
+      },
+      {
+        "name": "support_agent"
+      },
+      {
+        "name": "support_manager"
+      },
+      {
+        "name": "default-roles-support-lab",
+        "composite": true,
+        "composites": {
+          "realm": [
+            "customer"
+          ]
+        }
+      }
+    ]
+  },
+  "users": [
+    {
+      "username": "alice",
+      "email": "alice@support.local",
+      "firstName": "Alice",
+      "lastName": "Lab",
+      "enabled": true,
+      "emailVerified": true,
+      "realmRoles": [
+        "customer"
+      ]
+    },
+    {
+      "username": "charlie",
+      "email": "charlie@support.local",
+      "firstName": "Charlie",
+      "lastName": "Lab",
+      "enabled": true,
+      "emailVerified": true,
+      "realmRoles": [
+        "customer"
+      ]
+    },
+    {
+      "username": "diana",
+      "email": "diana@support.local",
+      "firstName": "Diana",
+      "lastName": "Lab",
+      "enabled": true,
+      "emailVerified": true,
+      "realmRoles": [
+        "support_agent"
+      ]
+    },
+    {
+      "username": "bob",
+      "email": "bob@support.local",
+      "firstName": "Bob",
+      "lastName": "Lab",
+      "enabled": true,
+      "emailVerified": true,
+      "realmRoles": [
+        "support_manager"
+      ]
+    }
+  ],
+  "clientScopes": [
+    {
+      "name": "lab-claims",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "sub-mapper",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-sub-mapper",
+          "config": {
+            "id.token.claim": "true",
+            "access.token.claim": "true"
+          }
+        },
+        {
+          "name": "realm-roles-mapper",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-realm-role-mapper",
+          "config": {
+            "claim.name": "realm_access.roles",
+            "jsonType.label": "String",
+            "multivalued": "true",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        },
+        {
+          "name": "email-verified-mapper",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-property-mapper",
+          "config": {
+            "user.attribute": "emailVerified",
+            "claim.name": "email_verified",
+            "jsonType.label": "boolean",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        },
+        {
+          "name": "email-mapper",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-property-mapper",
+          "config": {
+            "user.attribute": "email",
+            "claim.name": "email",
+            "jsonType.label": "String",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        },
+        {
+          "name": "sid-mapper",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usersessionmodel-note-mapper",
+          "config": {
+            "user.session.note": "AUTH_SESSION_ID",
+            "claim.name": "sid",
+            "jsonType.label": "String",
+            "id.token.claim": "true",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "name": "aud-web-app",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "aud-mapper-web-app",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.client.audience": "web-app",
+            "id.token.claim": "false",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "name": "aud-ai-agent",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "aud-mapper-ai-agent",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.client.audience": "ai-agent",
+            "id.token.claim": "false",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "name": "aud-mcp-gateway",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "aud-mapper-mcp-gateway",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.client.audience": "mcp-gateway",
+            "id.token.claim": "false",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "name": "aud-tickets-mcp-server",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "aud-mapper-tickets-mcp-server",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.client.audience": "tickets-mcp-server",
+            "id.token.claim": "false",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "name": "aud-mcp-gateway-hitl",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "aud-mapper-mcp-gateway-hitl",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.client.audience": "mcp-gateway-hitl",
+            "id.token.claim": "false",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "name": "aud-mcp-gateway-telemetry",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "aud-mapper-mcp-gateway-telemetry",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.client.audience": "mcp-gateway-telemetry",
+            "id.token.claim": "false",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "name": "aud-tickets-api",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "aud-mapper-tickets-api",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.client.audience": "tickets-api",
+            "id.token.claim": "false",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "name": "tickets:read_own",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true"
+      },
+      "protocolMappers": []
+    },
+    {
+      "name": "tickets:create",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true"
+      },
+      "protocolMappers": []
+    },
+    {
+      "name": "tickets:read_all",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true"
+      },
+      "protocolMappers": []
+    },
+    {
+      "name": "tickets:triage",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true"
+      },
+      "protocolMappers": []
+    },
+    {
+      "name": "tickets:refund",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true"
+      },
+      "protocolMappers": []
+    },
+    {
+      "name": "tickets:delete",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true"
+      },
+      "protocolMappers": []
+    },
+    {
+      "name": "hitl:decide",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true"
+      },
+      "protocolMappers": []
+    },
+    {
+      "name": "audit:read",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true"
+      },
+      "protocolMappers": []
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "web-app",
+      "enabled": true,
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "fullScopeAllowed": false,
+      "redirectUris": [
+        "http://localhost:3000/auth/callback"
+      ],
+      "defaultClientScopes": [
+        "lab-claims"
+      ],
+      "optionalClientScopes": [
+        "aud-web-app",
+        "aud-tickets-api",
+        "aud-mcp-gateway-hitl",
+        "aud-mcp-gateway-telemetry",
+        "aud-ai-agent",
+        "tickets:read_own",
+        "tickets:create",
+        "tickets:read_all",
+        "tickets:triage",
+        "tickets:refund",
+        "tickets:delete",
+        "hitl:decide",
+        "audit:read"
+      ],
+      "attributes": {
+        "access.token.lifespan": "300",
+        "standard.token.exchange.enabled": "true",
+        "standard.token.exchange.enableRefreshRequestedTokenType": "SAME_SESSION",
+        "pkce.code.challenge.method": "S256"
+      }
+    },
+    {
+      "clientId": "ai-agent",
+      "enabled": true,
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "fullScopeAllowed": false,
+      "redirectUris": [],
+      "defaultClientScopes": [
+        "lab-claims"
+      ],
+      "optionalClientScopes": [
+        "tickets:read_own",
+        "tickets:create",
+        "tickets:read_all",
+        "tickets:triage",
+        "aud-mcp-gateway"
+      ],
+      "attributes": {
+        "access.token.lifespan": "300",
+        "standard.token.exchange.enabled": "true",
+        "standard.token.exchange.enableRefreshRequestedTokenType": "SAME_SESSION"
+      }
+    },
+    {
+      "clientId": "mcp-gateway",
+      "enabled": true,
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "fullScopeAllowed": false,
+      "redirectUris": [],
+      "defaultClientScopes": [
+        "lab-claims"
+      ],
+      "optionalClientScopes": [
+        "tickets:read_own",
+        "tickets:create",
+        "tickets:read_all",
+        "tickets:triage",
+        "tickets:refund",
+        "aud-tickets-mcp-server"
+      ],
+      "attributes": {
+        "access.token.lifespan": "60",
+        "standard.token.exchange.enabled": "true",
+        "standard.token.exchange.enableRefreshRequestedTokenType": "SAME_SESSION"
+      }
+    },
+    {
+      "clientId": "tickets-mcp-server",
+      "enabled": true,
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "fullScopeAllowed": false,
+      "redirectUris": [],
+      "defaultClientScopes": [
+        "lab-claims"
+      ],
+      "optionalClientScopes": [
+        "tickets:read_own",
+        "tickets:create",
+        "tickets:read_all",
+        "tickets:triage",
+        "tickets:refund",
+        "aud-tickets-api"
+      ],
+      "attributes": {
+        "access.token.lifespan": "60",
+        "standard.token.exchange.enabled": "true",
+        "standard.token.exchange.enableRefreshRequestedTokenType": "SAME_SESSION"
+      }
+    },
+    {
+      "clientId": "mcp-gateway-hitl",
+      "enabled": true,
+      "bearerOnly": true,
+      "publicClient": false,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "fullScopeAllowed": false,
+      "redirectUris": [],
+      "defaultClientScopes": [],
+      "optionalClientScopes": [],
+      "attributes": {}
+    },
+    {
+      "clientId": "mcp-gateway-telemetry",
+      "enabled": true,
+      "bearerOnly": true,
+      "publicClient": false,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "fullScopeAllowed": false,
+      "redirectUris": [],
+      "defaultClientScopes": [],
+      "optionalClientScopes": [],
+      "attributes": {}
+    },
+    {
+      "clientId": "tickets-api",
+      "enabled": true,
+      "bearerOnly": true,
+      "publicClient": false,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "fullScopeAllowed": false,
+      "redirectUris": [],
+      "defaultClientScopes": [],
+      "optionalClientScopes": [],
+      "attributes": {}
+    }
+  ],
+  "scopeMappings": [
+    {
+      "client": "web-app",
+      "roles": [
+        "customer",
+        "support_agent",
+        "support_manager"
+      ]
+    },
+    {
+      "client": "ai-agent",
+      "roles": [
+        "customer",
+        "support_agent",
+        "support_manager"
+      ]
+    },
+    {
+      "client": "mcp-gateway",
+      "roles": [
+        "customer",
+        "support_agent",
+        "support_manager"
+      ]
+    },
+    {
+      "client": "tickets-mcp-server",
+      "roles": [
+        "customer",
+        "support_agent",
+        "support_manager"
+      ]
+    },
+    {
+      "clientScope": "tickets:read_own",
+      "roles": [
+        "customer",
+        "support_agent",
+        "support_manager"
+      ]
+    },
+    {
+      "clientScope": "tickets:create",
+      "roles": [
+        "customer",
+        "support_agent",
+        "support_manager"
+      ]
+    },
+    {
+      "clientScope": "tickets:read_all",
+      "roles": [
+        "support_agent",
+        "support_manager"
+      ]
+    },
+    {
+      "clientScope": "tickets:triage",
+      "roles": [
+        "support_agent",
+        "support_manager"
+      ]
+    },
+    {
+      "clientScope": "tickets:refund",
+      "roles": [
+        "support_manager"
+      ]
+    },
+    {
+      "clientScope": "tickets:delete",
+      "roles": [
+        "support_manager"
+      ]
+    },
+    {
+      "clientScope": "hitl:decide",
+      "roles": [
+        "support_manager"
+      ]
+    },
+    {
+      "clientScope": "audit:read",
+      "roles": [
+        "customer",
+        "support_agent",
+        "support_manager"
+      ]
+    }
+  ]
+}

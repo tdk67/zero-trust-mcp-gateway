@@ -1,0 +1,5 @@
+#!/usr/bin/env sh
+set -eu
+
+uv run python scripts/secret_scan.py
+uv run python scripts/generate_infra.py --check

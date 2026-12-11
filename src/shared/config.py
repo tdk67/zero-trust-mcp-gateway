@@ -1,0 +1,492 @@
+"""Fail-fast typed configuration loader and environment validator (zero silent defaults)."""
+
+from __future__ import annotations
+
+import json
+import os
+from collections.abc import Mapping, Sequence
+from copy import deepcopy
+from pathlib import Path
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, create_model, model_validator
+
+ROOT_DIR = Path(__file__).resolve().parent.parent.parent
+DEFAULT_CONFIG_PATH = ROOT_DIR / "config.json"
+
+NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class _StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class ServiceEndpoint(_StrictModel):
+    host: NonEmptyStr
+    port: int = Field(ge=1, le=65535)
+
+
+class ServicesConfig(_StrictModel):
+    web_bff: ServiceEndpoint
+    ai_agent: ServiceEndpoint
+    mcp_gateway: ServiceEndpoint
+    tickets_mcp_server: ServiceEndpoint
+    tickets_mcp_mutable: ServiceEndpoint
+    tickets_api: ServiceEndpoint
+    apisix: ServiceEndpoint
+    keycloak: ServiceEndpoint
+    openbao: ServiceEndpoint
+    postgres: ServiceEndpoint
+    mailpit_smtp: ServiceEndpoint
+    mailpit_http: ServiceEndpoint
+
+
+class ConfidentialOidcClientConfig(_StrictModel):
+    client_type: Literal["confidential"]
+    access_token_lifespan_seconds: int = Field(ge=1, le=3600)
+    standard_flow: bool
+    exchange_enabled: bool
+    lab_only: bool
+    redirect_uris: list[str]
+    default_scopes: list[str]
+    optional_scopes: list[str]
+
+
+class BearerOnlyOidcClientConfig(_StrictModel):
+    client_type: Literal["bearer_only"]
+    lab_only: bool
+
+
+OidcClientConfig = Annotated[
+    ConfidentialOidcClientConfig | BearerOnlyOidcClientConfig,
+    Field(discriminator="client_type"),
+]
+
+
+class OidcScopeConfig(_StrictModel):
+    allowed_roles: list[NonEmptyStr]
+    cacheable: bool
+    lab_only: bool
+
+
+class SeedUserConfig(_StrictModel):
+    email: NonEmptyStr
+    role: NonEmptyStr
+    lab_only: bool
+
+
+class OidcConfig(_StrictModel):
+    realm: NonEmptyStr
+    issuer: NonEmptyStr
+    front_url: NonEmptyStr
+    internal_url: NonEmptyStr
+    jwks_uri: NonEmptyStr
+    token_endpoint: NonEmptyStr
+    discovery_url: NonEmptyStr
+    web_app_redirect_uri: NonEmptyStr
+    smtp_from_email: NonEmptyStr
+    claims_scope_name: NonEmptyStr
+    realm_access_token_lifespan_seconds: int = Field(ge=1, le=3600)
+    jwt_leeway_seconds: int = Field(ge=0, le=120)
+    jwks_cache_ttl_seconds: int = Field(ge=1, le=3600)
+    roles: list[NonEmptyStr]
+    lab_roles: list[NonEmptyStr]
+    cache_safety_margin_seconds: int = Field(ge=0, le=120)
+    clients: dict[NonEmptyStr, OidcClientConfig]
+    scopes: dict[NonEmptyStr, OidcScopeConfig]
+    seed_users: dict[NonEmptyStr, SeedUserConfig]
+
+
+class ApisixRouteConfig(_StrictModel):
+    id: NonEmptyStr
+    uri: NonEmptyStr
+    methods: list[Literal["GET", "POST", "PUT", "PATCH", "DELETE"]]
+    required_scopes: list[NonEmptyStr]
+    any_of_scopes: list[NonEmptyStr]
+    priority: int = 0
+    lab_only: bool
+
+
+class ApisixConfig(_StrictModel):
+    router_http: Literal["radixtree_uri_with_parameter", "radixtree_uri", "radixtree_host_uri"]
+    audience_client_id: NonEmptyStr
+    routes: list[ApisixRouteConfig]
+
+
+class McpServerConfig(_StrictModel):
+    base_url: NonEmptyStr
+    allowlisted: bool
+    lab_only: bool
+
+
+class PiiPatternsConfig(_StrictModel):
+    ssn_regex: NonEmptyStr
+    email_regex: NonEmptyStr
+    card_candidate_regex: NonEmptyStr
+
+
+class McpGatewayConfig(_StrictModel):
+    protocol_version: NonEmptyStr
+    prm_resource_uri: NonEmptyStr
+    prm_metadata_url: NonEmptyStr
+    servers: dict[NonEmptyStr, McpServerConfig]
+    tool_pins: dict[str, str]
+    privilege_ceiling_blocked_tools: list[NonEmptyStr]
+    pii_scan_fields: list[NonEmptyStr]
+    pii_patterns: PiiPatternsConfig
+    injection_marker_patterns: list[NonEmptyStr]
+
+
+class HitlConfig(_StrictModel):
+    approval_ttl_seconds: int = Field(ge=1, le=300)
+    assertion_ttl_seconds: int = Field(ge=1, le=300)
+    transit_key_name: NonEmptyStr
+    transit_key_type: Literal["ecdsa-p256", "ed25519"]
+    require_distinct_approver: bool
+    max_refund_amount_cents: int = Field(ge=1)
+
+
+class RateLimitBucketConfig(_StrictModel):
+    count: int = Field(ge=1)
+    time_window_seconds: int = Field(ge=1)
+
+
+class ApisixRateLimitConfig(RateLimitBucketConfig):
+    group: NonEmptyStr
+
+
+class RateLimitsConfig(_StrictModel):
+    mcp_gateway: RateLimitBucketConfig
+    apisix: ApisixRateLimitConfig
+
+
+class SessionConfig(_StrictModel):
+    idle_ttl_seconds: int = Field(ge=60)
+    max_ttl_seconds: int = Field(ge=60)
+    hitl_token_max_age_seconds: int = Field(ge=10, le=300)
+    telemetry_token_max_age_seconds: int = Field(ge=10, le=300)
+    csrf_header_name: NonEmptyStr
+    csrf_header_value: NonEmptyStr
+
+
+class OpenBaoConfig(_StrictModel):
+    url: NonEmptyStr
+    kv_mount: NonEmptyStr
+    transit_mount: NonEmptyStr
+    database_mount: NonEmptyStr
+    approle_mount: NonEmptyStr
+    audit_hmac_kv_path: NonEmptyStr
+    keycloak_clients_kv_prefix: NonEmptyStr
+    secret_id_wrap_ttl_seconds: int = Field(ge=10, le=300)
+    approle_token_ttl_seconds: int = Field(ge=10, le=300)
+    approle_token_max_ttl_seconds: int = Field(ge=10, le=300)
+    db_default_ttl_seconds: int = Field(ge=10, le=300)
+    db_max_ttl_seconds: int = Field(ge=10, le=300)
+    db_pool_max_lifetime_seconds: int = Field(ge=10, le=300)
+
+
+class TestingConfig(_StrictModel):
+    mailpit_front_url: NonEmptyStr
+    mailpit_http_seconds: float = Field(gt=0)
+    mailpit_poll_attempts: int = Field(ge=1)
+    mailpit_poll_interval_seconds: float = Field(gt=0)
+
+
+class LlmConfig(_StrictModel):
+    mode: Literal["deterministic", "adversarial", "live_llm"]
+    provider: NonEmptyStr
+    base_url: NonEmptyStr
+    model_name: NonEmptyStr
+    timeout_seconds: int = Field(ge=1)
+
+
+class TimeoutsConfig(_StrictModel):
+    http_seconds: int = Field(ge=1)
+    startup_seconds: int = Field(ge=1)
+    reset_budget_seconds: int = Field(ge=1)
+
+
+class AppConfig(_StrictModel):
+    profile: NonEmptyStr
+    lab_mode: bool
+    services: ServicesConfig
+    oidc: OidcConfig
+    apisix: ApisixConfig
+    mcp_gateway: McpGatewayConfig
+    hitl: HitlConfig
+    rate_limits: RateLimitsConfig
+    session: SessionConfig
+    openbao: OpenBaoConfig
+    testing: TestingConfig
+    llm: LlmConfig
+    timeouts: TimeoutsConfig
+    profiles: dict[NonEmptyStr, dict[str, Any]]
+
+    def active_clients(self) -> dict[str, OidcClientConfig]:
+        """Return OIDC clients enabled for the current lab_mode."""
+        return {
+            cid: cfg for cid, cfg in self.oidc.clients.items() if self.lab_mode or not cfg.lab_only
+        }
+
+    def active_scopes(self) -> dict[str, OidcScopeConfig]:
+        """Return OIDC operation scopes enabled for the current lab_mode."""
+        return {
+            name: cfg for name, cfg in self.oidc.scopes.items() if self.lab_mode or not cfg.lab_only
+        }
+
+    def active_roles(self) -> list[str]:
+        """Return realm roles enabled for the current lab_mode."""
+        return [*self.oidc.roles, *(self.oidc.lab_roles if self.lab_mode else [])]
+
+    def active_seed_users(self) -> dict[str, SeedUserConfig]:
+        """Return seeded users enabled for the current lab_mode."""
+        return {
+            uname: cfg
+            for uname, cfg in self.oidc.seed_users.items()
+            if self.lab_mode or not cfg.lab_only
+        }
+
+    def active_servers(self) -> dict[str, McpServerConfig]:
+        """Return MCP upstream servers enabled for the current lab_mode."""
+        return {
+            sid: cfg
+            for sid, cfg in self.mcp_gateway.servers.items()
+            if self.lab_mode or not cfg.lab_only
+        }
+
+    def active_apisix_routes(self) -> list[ApisixRouteConfig]:
+        """Return APISIX routes enabled for the current lab_mode."""
+        return [r for r in self.apisix.routes if self.lab_mode or not r.lab_only]
+
+    @model_validator(mode="after")
+    def _validate_security_invariants(self) -> AppConfig:
+        non_cacheable_scopes = (
+            "tickets:refund",
+            "tickets:delete",
+            "hitl:decide",
+            "audit:read",
+            "tickets:admin_reset",
+        )
+        for sc in non_cacheable_scopes:
+            if sc not in self.oidc.scopes:
+                raise ValueError(f"oidc.scopes must declare {sc!r}")
+            if self.oidc.scopes[sc].cacheable:
+                raise ValueError(f"oidc.scopes[{sc!r}].cacheable must be false")
+
+        # Validate OIDC endpoint URL consistency with front_url, internal_url, and realm
+        front = self.oidc.front_url.rstrip("/")
+        internal = self.oidc.internal_url.rstrip("/")
+        realm = self.oidc.realm
+        expected_urls = {
+            "issuer": f"{front}/realms/{realm}",
+            "jwks_uri": f"{internal}/realms/{realm}/protocol/openid-connect/certs",
+            "token_endpoint": f"{internal}/realms/{realm}/protocol/openid-connect/token",
+            "discovery_url": f"{internal}/realms/{realm}/.well-known/openid-configuration",
+        }
+        for attr, expected in expected_urls.items():
+            actual = getattr(self.oidc, attr)
+            if actual != expected:
+                raise ValueError(f"oidc.{attr}={actual!r} inconsistent with expected {expected!r}")
+
+        if not (
+            self.openbao.db_pool_max_lifetime_seconds
+            < self.openbao.db_default_ttl_seconds
+            <= self.openbao.db_max_ttl_seconds
+            <= 300
+        ):
+            raise ValueError(
+                "openbao DB TTL invariant violated: pool_max_lifetime < db_default_ttl <= db_max_ttl <= 300"
+            )
+
+        if not (
+            self.openbao.approle_token_ttl_seconds
+            <= self.openbao.approle_token_max_ttl_seconds
+            <= 300
+        ):
+            raise ValueError(
+                "openbao AppRole TTL invariant violated: approle_token_ttl <= approle_token_max_ttl <= 300"
+            )
+
+        lab_roles_set = set(self.oidc.lab_roles)
+        valid_roles = set(self.oidc.roles) | lab_roles_set
+        for scope_name, scope_cfg in self.oidc.scopes.items():
+            unknown = set(scope_cfg.allowed_roles) - valid_roles
+            if unknown:
+                raise ValueError(f"Scope {scope_name!r} references unknown roles: {sorted(unknown)}")
+            if not scope_cfg.lab_only:
+                leaked_roles = set(scope_cfg.allowed_roles) & lab_roles_set
+                if leaked_roles:
+                    raise ValueError(
+                        f"Non-lab scope {scope_name!r} references lab-only roles: {sorted(leaked_roles)}"
+                    )
+
+        for uname, ucfg in self.oidc.seed_users.items():
+            if ucfg.role not in valid_roles:
+                raise ValueError(f"Seed user {uname!r} references unknown role: {ucfg.role!r}")
+            if not ucfg.lab_only and ucfg.role in lab_roles_set:
+                raise ValueError(f"Non-lab seed user {uname!r} references lab-only role: {ucfg.role!r}")
+
+        valid_clients = set(self.oidc.clients.keys())
+        valid_scopes = set(self.oidc.scopes.keys())
+        client_all_scopes: dict[str, set[str]] = {}
+        for cid, ccfg in self.oidc.clients.items():
+            if isinstance(ccfg, BearerOnlyOidcClientConfig):
+                client_all_scopes[cid] = set()
+                continue
+            scopes_for_client = set(ccfg.default_scopes) | set(ccfg.optional_scopes)
+            client_all_scopes[cid] = scopes_for_client
+            for scope_name in scopes_for_client:
+                if scope_name == self.oidc.claims_scope_name:
+                    continue
+                if scope_name.startswith("aud-"):
+                    target = scope_name.removeprefix("aud-")
+                    if target not in valid_clients:
+                        raise ValueError(
+                            f"Client {cid!r} references unknown audience client {target!r} in {scope_name!r}"
+                        )
+                    if not ccfg.lab_only and self.oidc.clients[target].lab_only:
+                        raise ValueError(
+                            f"Non-lab client {cid!r} references lab-only audience target {target!r}"
+                        )
+                elif scope_name not in valid_scopes:
+                    raise ValueError(
+                        f"Client {cid!r} references undeclared scope {scope_name!r}"
+                    )
+                elif not ccfg.lab_only and self.oidc.scopes[scope_name].lab_only:
+                    raise ValueError(
+                        f"Non-lab client {cid!r} references lab-only scope {scope_name!r}"
+                    )
+
+        # APISIX route & router validation (H-1, H-3, H-8)
+        if self.apisix.audience_client_id not in valid_clients:
+            raise ValueError(
+                f"apisix.audience_client_id {self.apisix.audience_client_id!r} not in oidc.clients"
+            )
+        seen_route_ids: set[str] = set()
+        for route in self.apisix.routes:
+            if route.id in seen_route_ids:
+                raise ValueError(f"Duplicate APISIX route id: {route.id!r}")
+            seen_route_ids.add(route.id)
+            if not route.methods:
+                raise ValueError(f"APISIX route {route.id!r} must declare at least one HTTP method")
+            if not route.required_scopes and not route.any_of_scopes:
+                raise ValueError(
+                    f"APISIX route {route.id!r} must declare required_scopes or any_of_scopes"
+                )
+            if "*" in route.uri[:-1]:
+                raise ValueError(
+                    f"APISIX route {route.id!r} has mid-path '*' in uri {route.uri!r}; use parameter segments instead"
+                )
+            if "/:" in route.uri and self.apisix.router_http != "radixtree_uri_with_parameter":
+                raise ValueError(
+                    f"APISIX route {route.id!r} uses parameter URI {route.uri!r} requiring router_http='radixtree_uri_with_parameter'"
+                )
+            for sname in (*route.required_scopes, *route.any_of_scopes):
+                if sname not in valid_scopes:
+                    raise ValueError(
+                        f"APISIX route {route.id!r} references undeclared scope {sname!r}"
+                    )
+                if not route.lab_only and self.oidc.scopes[sname].lab_only:
+                    raise ValueError(
+                        f"Non-lab APISIX route {route.id!r} references lab-only scope {sname!r}"
+                    )
+
+        # ADR-1 per-client ceiling & hop reachability invariants
+        for req_client in ("web-app", "ai-agent", "mcp-gateway", "tickets-mcp-server"):
+            if req_client not in client_all_scopes:
+                raise ValueError(f"Missing required OIDC client {req_client!r}")
+
+        forbidden_agent = client_all_scopes["ai-agent"] & {
+            "tickets:refund",
+            "tickets:delete",
+            "hitl:decide",
+        }
+        if forbidden_agent:
+            raise ValueError(f"ai-agent must never hold privileged scopes: {sorted(forbidden_agent)}")
+
+        delete_holders = {
+            cid for cid, scs in client_all_scopes.items() if "tickets:delete" in scs
+        }
+        if delete_holders != {"web-app"}:
+            raise ValueError(f"tickets:delete must be held only by web-app, got {sorted(delete_holders)}")
+
+        refund_holders = {
+            cid for cid, scs in client_all_scopes.items() if "tickets:refund" in scs
+        }
+        expected_refund_holders = {"web-app", "mcp-gateway", "tickets-mcp-server"}
+        if refund_holders != expected_refund_holders:
+            raise ValueError(
+                f"tickets:refund holders must be {sorted(expected_refund_holders)}, got {sorted(refund_holders)}"
+            )
+
+        required_aud_edges = {
+            "web-app": {
+                "aud-web-app",
+                "aud-tickets-api",
+                "aud-mcp-gateway-hitl",
+                "aud-mcp-gateway-telemetry",
+                "aud-ai-agent",
+            },
+            "ai-agent": {"aud-mcp-gateway"},
+            "mcp-gateway": {"aud-tickets-mcp-server"},
+            "tickets-mcp-server": {"aud-tickets-api"},
+        }
+        for cid, needed in required_aud_edges.items():
+            missing = needed - client_all_scopes[cid]
+            if missing:
+                raise ValueError(f"Client {cid!r} missing required audience scopes: {sorted(missing)}")
+
+        return self
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = deepcopy(base)
+    for key, val in override.items():
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], val)
+        else:
+            merged[key] = deepcopy(val)
+    return merged
+
+
+def load_config(config_path: Path | None = None, profile: str | None = None) -> AppConfig:
+    """Load and strictly validate config.json and every declared profile."""
+    path = config_path or DEFAULT_CONFIG_PATH
+    if not path.exists():
+        raise FileNotFoundError(f"Missing configuration file: {path}")
+
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Configuration root must be a JSON object: {path}")
+
+    AppConfig.model_validate(raw)
+
+    validated_profiles: dict[str, AppConfig] = {}
+    for pname, override in raw["profiles"].items():
+        if not isinstance(override, dict):
+            raise ValueError(f"Profile override for {pname!r} must be a JSON object")
+        merged = _deep_merge(raw, override)
+        merged["profile"] = pname
+        validated_profiles[pname] = AppConfig.model_validate(merged)
+
+    selected_profile = profile or os.getenv("APP_PROFILE") or raw["profile"]
+    if selected_profile not in validated_profiles:
+        raise ValueError(f"Unknown configuration profile: {selected_profile!r}")
+    return validated_profiles[selected_profile]
+
+
+def validate_required_env(
+    required_keys: Sequence[str],
+    env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Validate that every required environment variable is present and non-empty without leaking values."""
+    source = env if env is not None else os.environ
+    subset = {key: source[key] for key in required_keys if key in source}
+    fields: dict[str, Any] = {key: (NonEmptyStr, ...) for key in required_keys}
+    env_model = create_model(
+        "RequiredEnv",
+        __config__=ConfigDict(extra="ignore", hide_input_in_errors=True),
+        **fields,
+    )
+    validated = env_model.model_validate(subset)
+    return validated.model_dump()

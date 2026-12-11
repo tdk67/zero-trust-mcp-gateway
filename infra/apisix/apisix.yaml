@@ -1,0 +1,483 @@
+routes:
+- id: tickets-mine
+  uri: /api/v1/tickets/mine
+  methods:
+  - GET
+  priority: 10
+  plugins:
+    openid-connect:
+      client_id: tickets-api
+      client_secret: unused-bearer-only-jwks
+      discovery: http://keycloak:8080/realms/support-lab/.well-known/openid-configuration
+      bearer_only: true
+      use_jwks: true
+      ssl_verify: false
+      set_access_token_header: false
+      accept_unsupported_alg: false
+      iat_slack: 30
+      session:
+        secret: $ENV://APISIX_SESSION_SECRET
+      required_scopes:
+      - tickets:read_own
+    serverless-pre-function:
+      phase: access
+      functions:
+      - "return function(conf, ctx)\n  local core = require(\"apisix.core\")\n  local\
+        \ ngx = ngx\n  core.request.set_header(ctx, \"X-Verified-Sub\", nil)\n  core.request.set_header(ctx,\
+        \ \"X-Verified-Azp\", nil)\n  core.request.set_header(ctx, \"X-RateLimit-Key\"\
+        , nil)\n  local raw_corr = core.request.header(ctx, \"X-Correlation-Id\")\n\
+        \  local corr_id = \"apisix-edge\"\n  if type(raw_corr) == \"string\" and\
+        \ #raw_corr > 0 and #raw_corr <= 128 and raw_corr:match(\"^[A-Za-z0-9%-]+$\"\
+        ) then\n    corr_id = raw_corr\n  end\n  local function json_err(status, code,\
+        \ msg)\n    ngx.header[\"Content-Type\"] = \"application/json\"\n    return\
+        \ status, core.json.encode({error_code = code, message = msg, correlation_id\
+        \ = corr_id})\n  end\n  local auth = core.request.header(ctx, \"Authorization\"\
+        )\n  if not auth or not auth:match(\"^Bearer%s+\") then\n    return json_err(401,\
+        \ \"UNAUTHORIZED\", \"Missing bearer token\")\n  end\n  local token = auth:gsub(\"\
+        ^Bearer%s+\", \"\")\n  local _, p_start = token:find(\"%.\")\n  if not p_start\
+        \ then return json_err(401, \"INVALID_TOKEN\", \"Malformed JWT\") end\n  local\
+        \ p_end = token:find(\"%.\", p_start + 1)\n  if not p_end then return json_err(401,\
+        \ \"INVALID_TOKEN\", \"Malformed JWT\") end\n  local payload_b64 = token:sub(p_start\
+        \ + 1, p_end - 1)\n  payload_b64 = payload_b64:gsub(\"-\", \"+\"):gsub(\"\
+        _\", \"/\")\n  local pad = #payload_b64 % 4\n  if pad > 0 then payload_b64\
+        \ = payload_b64 .. string.rep(\"=\", 4 - pad) end\n  local decoded = ngx.decode_base64(payload_b64)\n\
+        \  if not decoded then return json_err(401, \"INVALID_TOKEN\", \"Invalid base64\
+        \ payload\") end\n  local data = core.json.decode(decoded)\n  if type(data)\
+        \ ~= \"table\" then return json_err(401, \"INVALID_TOKEN\", \"Invalid JSON\
+        \ payload\") end\n\n  local aud_ok = false\n  if type(data.aud) == \"string\"\
+        \ and data.aud == \"tickets-api\" then\n    aud_ok = true\n  elseif type(data.aud)\
+        \ == \"table\" then\n    for _, v in ipairs(data.aud) do\n      if v == \"\
+        tickets-api\" then aud_ok = true break end\n    end\n  end\n  if not aud_ok\
+        \ then\n    return json_err(403, \"AUDIENCE_MISMATCH\", \"Token audience not\
+        \ issued for tickets-api\")\n  end\n  if data.email_verified ~= true then\n\
+        \    return json_err(403, \"EMAIL_NOT_VERIFIED\", \"Email verification required\"\
+        )\n  end\n  if not data.sub or data.sub == \"\" or not data.azp or data.azp\
+        \ == \"\" then\n    return json_err(401, \"INVALID_TOKEN\", \"Missing sub\
+        \ or azp claim\")\n  end\n  core.request.set_header(ctx, \"X-Verified-Sub\"\
+        , tostring(data.sub))\n  core.request.set_header(ctx, \"X-Verified-Azp\",\
+        \ tostring(data.azp))\n  core.request.set_header(ctx, \"X-RateLimit-Key\"\
+        , tostring(data.sub) .. \":\" .. tostring(data.azp))\nend"
+    limit-count:
+      count: 20
+      time_window: 60
+      rejected_code: 429
+      key_type: var
+      key: http_x_ratelimit_key
+      group: tickets-api
+  upstream:
+    type: roundrobin
+    nodes:
+      tickets-api:8001: 1
+- id: tickets-create
+  uri: /api/v1/tickets
+  methods:
+  - POST
+  plugins:
+    openid-connect:
+      client_id: tickets-api
+      client_secret: unused-bearer-only-jwks
+      discovery: http://keycloak:8080/realms/support-lab/.well-known/openid-configuration
+      bearer_only: true
+      use_jwks: true
+      ssl_verify: false
+      set_access_token_header: false
+      accept_unsupported_alg: false
+      iat_slack: 30
+      session:
+        secret: $ENV://APISIX_SESSION_SECRET
+      required_scopes:
+      - tickets:create
+    serverless-pre-function:
+      phase: access
+      functions:
+      - "return function(conf, ctx)\n  local core = require(\"apisix.core\")\n  local\
+        \ ngx = ngx\n  core.request.set_header(ctx, \"X-Verified-Sub\", nil)\n  core.request.set_header(ctx,\
+        \ \"X-Verified-Azp\", nil)\n  core.request.set_header(ctx, \"X-RateLimit-Key\"\
+        , nil)\n  local raw_corr = core.request.header(ctx, \"X-Correlation-Id\")\n\
+        \  local corr_id = \"apisix-edge\"\n  if type(raw_corr) == \"string\" and\
+        \ #raw_corr > 0 and #raw_corr <= 128 and raw_corr:match(\"^[A-Za-z0-9%-]+$\"\
+        ) then\n    corr_id = raw_corr\n  end\n  local function json_err(status, code,\
+        \ msg)\n    ngx.header[\"Content-Type\"] = \"application/json\"\n    return\
+        \ status, core.json.encode({error_code = code, message = msg, correlation_id\
+        \ = corr_id})\n  end\n  local auth = core.request.header(ctx, \"Authorization\"\
+        )\n  if not auth or not auth:match(\"^Bearer%s+\") then\n    return json_err(401,\
+        \ \"UNAUTHORIZED\", \"Missing bearer token\")\n  end\n  local token = auth:gsub(\"\
+        ^Bearer%s+\", \"\")\n  local _, p_start = token:find(\"%.\")\n  if not p_start\
+        \ then return json_err(401, \"INVALID_TOKEN\", \"Malformed JWT\") end\n  local\
+        \ p_end = token:find(\"%.\", p_start + 1)\n  if not p_end then return json_err(401,\
+        \ \"INVALID_TOKEN\", \"Malformed JWT\") end\n  local payload_b64 = token:sub(p_start\
+        \ + 1, p_end - 1)\n  payload_b64 = payload_b64:gsub(\"-\", \"+\"):gsub(\"\
+        _\", \"/\")\n  local pad = #payload_b64 % 4\n  if pad > 0 then payload_b64\
+        \ = payload_b64 .. string.rep(\"=\", 4 - pad) end\n  local decoded = ngx.decode_base64(payload_b64)\n\
+        \  if not decoded then return json_err(401, \"INVALID_TOKEN\", \"Invalid base64\
+        \ payload\") end\n  local data = core.json.decode(decoded)\n  if type(data)\
+        \ ~= \"table\" then return json_err(401, \"INVALID_TOKEN\", \"Invalid JSON\
+        \ payload\") end\n\n  local aud_ok = false\n  if type(data.aud) == \"string\"\
+        \ and data.aud == \"tickets-api\" then\n    aud_ok = true\n  elseif type(data.aud)\
+        \ == \"table\" then\n    for _, v in ipairs(data.aud) do\n      if v == \"\
+        tickets-api\" then aud_ok = true break end\n    end\n  end\n  if not aud_ok\
+        \ then\n    return json_err(403, \"AUDIENCE_MISMATCH\", \"Token audience not\
+        \ issued for tickets-api\")\n  end\n  if data.email_verified ~= true then\n\
+        \    return json_err(403, \"EMAIL_NOT_VERIFIED\", \"Email verification required\"\
+        )\n  end\n  if not data.sub or data.sub == \"\" or not data.azp or data.azp\
+        \ == \"\" then\n    return json_err(401, \"INVALID_TOKEN\", \"Missing sub\
+        \ or azp claim\")\n  end\n  core.request.set_header(ctx, \"X-Verified-Sub\"\
+        , tostring(data.sub))\n  core.request.set_header(ctx, \"X-Verified-Azp\",\
+        \ tostring(data.azp))\n  core.request.set_header(ctx, \"X-RateLimit-Key\"\
+        , tostring(data.sub) .. \":\" .. tostring(data.azp))\nend"
+    limit-count:
+      count: 20
+      time_window: 60
+      rejected_code: 429
+      key_type: var
+      key: http_x_ratelimit_key
+      group: tickets-api
+  upstream:
+    type: roundrobin
+    nodes:
+      tickets-api:8001: 1
+- id: tickets-list-all
+  uri: /api/v1/tickets
+  methods:
+  - GET
+  plugins:
+    openid-connect:
+      client_id: tickets-api
+      client_secret: unused-bearer-only-jwks
+      discovery: http://keycloak:8080/realms/support-lab/.well-known/openid-configuration
+      bearer_only: true
+      use_jwks: true
+      ssl_verify: false
+      set_access_token_header: false
+      accept_unsupported_alg: false
+      iat_slack: 30
+      session:
+        secret: $ENV://APISIX_SESSION_SECRET
+      required_scopes:
+      - tickets:read_all
+    serverless-pre-function:
+      phase: access
+      functions:
+      - "return function(conf, ctx)\n  local core = require(\"apisix.core\")\n  local\
+        \ ngx = ngx\n  core.request.set_header(ctx, \"X-Verified-Sub\", nil)\n  core.request.set_header(ctx,\
+        \ \"X-Verified-Azp\", nil)\n  core.request.set_header(ctx, \"X-RateLimit-Key\"\
+        , nil)\n  local raw_corr = core.request.header(ctx, \"X-Correlation-Id\")\n\
+        \  local corr_id = \"apisix-edge\"\n  if type(raw_corr) == \"string\" and\
+        \ #raw_corr > 0 and #raw_corr <= 128 and raw_corr:match(\"^[A-Za-z0-9%-]+$\"\
+        ) then\n    corr_id = raw_corr\n  end\n  local function json_err(status, code,\
+        \ msg)\n    ngx.header[\"Content-Type\"] = \"application/json\"\n    return\
+        \ status, core.json.encode({error_code = code, message = msg, correlation_id\
+        \ = corr_id})\n  end\n  local auth = core.request.header(ctx, \"Authorization\"\
+        )\n  if not auth or not auth:match(\"^Bearer%s+\") then\n    return json_err(401,\
+        \ \"UNAUTHORIZED\", \"Missing bearer token\")\n  end\n  local token = auth:gsub(\"\
+        ^Bearer%s+\", \"\")\n  local _, p_start = token:find(\"%.\")\n  if not p_start\
+        \ then return json_err(401, \"INVALID_TOKEN\", \"Malformed JWT\") end\n  local\
+        \ p_end = token:find(\"%.\", p_start + 1)\n  if not p_end then return json_err(401,\
+        \ \"INVALID_TOKEN\", \"Malformed JWT\") end\n  local payload_b64 = token:sub(p_start\
+        \ + 1, p_end - 1)\n  payload_b64 = payload_b64:gsub(\"-\", \"+\"):gsub(\"\
+        _\", \"/\")\n  local pad = #payload_b64 % 4\n  if pad > 0 then payload_b64\
+        \ = payload_b64 .. string.rep(\"=\", 4 - pad) end\n  local decoded = ngx.decode_base64(payload_b64)\n\
+        \  if not decoded then return json_err(401, \"INVALID_TOKEN\", \"Invalid base64\
+        \ payload\") end\n  local data = core.json.decode(decoded)\n  if type(data)\
+        \ ~= \"table\" then return json_err(401, \"INVALID_TOKEN\", \"Invalid JSON\
+        \ payload\") end\n\n  local aud_ok = false\n  if type(data.aud) == \"string\"\
+        \ and data.aud == \"tickets-api\" then\n    aud_ok = true\n  elseif type(data.aud)\
+        \ == \"table\" then\n    for _, v in ipairs(data.aud) do\n      if v == \"\
+        tickets-api\" then aud_ok = true break end\n    end\n  end\n  if not aud_ok\
+        \ then\n    return json_err(403, \"AUDIENCE_MISMATCH\", \"Token audience not\
+        \ issued for tickets-api\")\n  end\n  if data.email_verified ~= true then\n\
+        \    return json_err(403, \"EMAIL_NOT_VERIFIED\", \"Email verification required\"\
+        )\n  end\n  if not data.sub or data.sub == \"\" or not data.azp or data.azp\
+        \ == \"\" then\n    return json_err(401, \"INVALID_TOKEN\", \"Missing sub\
+        \ or azp claim\")\n  end\n  core.request.set_header(ctx, \"X-Verified-Sub\"\
+        , tostring(data.sub))\n  core.request.set_header(ctx, \"X-Verified-Azp\",\
+        \ tostring(data.azp))\n  core.request.set_header(ctx, \"X-RateLimit-Key\"\
+        , tostring(data.sub) .. \":\" .. tostring(data.azp))\nend"
+    limit-count:
+      count: 20
+      time_window: 60
+      rejected_code: 429
+      key_type: var
+      key: http_x_ratelimit_key
+      group: tickets-api
+  upstream:
+    type: roundrobin
+    nodes:
+      tickets-api:8001: 1
+- id: tickets-get-one
+  uri: /api/v1/tickets/:ticket_id
+  methods:
+  - GET
+  plugins:
+    openid-connect:
+      client_id: tickets-api
+      client_secret: unused-bearer-only-jwks
+      discovery: http://keycloak:8080/realms/support-lab/.well-known/openid-configuration
+      bearer_only: true
+      use_jwks: true
+      ssl_verify: false
+      set_access_token_header: false
+      accept_unsupported_alg: false
+      iat_slack: 30
+      session:
+        secret: $ENV://APISIX_SESSION_SECRET
+    serverless-pre-function:
+      phase: access
+      functions:
+      - "return function(conf, ctx)\n  local core = require(\"apisix.core\")\n  local\
+        \ ngx = ngx\n  core.request.set_header(ctx, \"X-Verified-Sub\", nil)\n  core.request.set_header(ctx,\
+        \ \"X-Verified-Azp\", nil)\n  core.request.set_header(ctx, \"X-RateLimit-Key\"\
+        , nil)\n  local raw_corr = core.request.header(ctx, \"X-Correlation-Id\")\n\
+        \  local corr_id = \"apisix-edge\"\n  if type(raw_corr) == \"string\" and\
+        \ #raw_corr > 0 and #raw_corr <= 128 and raw_corr:match(\"^[A-Za-z0-9%-]+$\"\
+        ) then\n    corr_id = raw_corr\n  end\n  local function json_err(status, code,\
+        \ msg)\n    ngx.header[\"Content-Type\"] = \"application/json\"\n    return\
+        \ status, core.json.encode({error_code = code, message = msg, correlation_id\
+        \ = corr_id})\n  end\n  local auth = core.request.header(ctx, \"Authorization\"\
+        )\n  if not auth or not auth:match(\"^Bearer%s+\") then\n    return json_err(401,\
+        \ \"UNAUTHORIZED\", \"Missing bearer token\")\n  end\n  local token = auth:gsub(\"\
+        ^Bearer%s+\", \"\")\n  local _, p_start = token:find(\"%.\")\n  if not p_start\
+        \ then return json_err(401, \"INVALID_TOKEN\", \"Malformed JWT\") end\n  local\
+        \ p_end = token:find(\"%.\", p_start + 1)\n  if not p_end then return json_err(401,\
+        \ \"INVALID_TOKEN\", \"Malformed JWT\") end\n  local payload_b64 = token:sub(p_start\
+        \ + 1, p_end - 1)\n  payload_b64 = payload_b64:gsub(\"-\", \"+\"):gsub(\"\
+        _\", \"/\")\n  local pad = #payload_b64 % 4\n  if pad > 0 then payload_b64\
+        \ = payload_b64 .. string.rep(\"=\", 4 - pad) end\n  local decoded = ngx.decode_base64(payload_b64)\n\
+        \  if not decoded then return json_err(401, \"INVALID_TOKEN\", \"Invalid base64\
+        \ payload\") end\n  local data = core.json.decode(decoded)\n  if type(data)\
+        \ ~= \"table\" then return json_err(401, \"INVALID_TOKEN\", \"Invalid JSON\
+        \ payload\") end\n\n  local aud_ok = false\n  if type(data.aud) == \"string\"\
+        \ and data.aud == \"tickets-api\" then\n    aud_ok = true\n  elseif type(data.aud)\
+        \ == \"table\" then\n    for _, v in ipairs(data.aud) do\n      if v == \"\
+        tickets-api\" then aud_ok = true break end\n    end\n  end\n  if not aud_ok\
+        \ then\n    return json_err(403, \"AUDIENCE_MISMATCH\", \"Token audience not\
+        \ issued for tickets-api\")\n  end\n  if data.email_verified ~= true then\n\
+        \    return json_err(403, \"EMAIL_NOT_VERIFIED\", \"Email verification required\"\
+        )\n  end\n  if not data.sub or data.sub == \"\" or not data.azp or data.azp\
+        \ == \"\" then\n    return json_err(401, \"INVALID_TOKEN\", \"Missing sub\
+        \ or azp claim\")\n  end\n  local allowed_any = {[\"tickets:read_all\"] =\
+        \ true, [\"tickets:read_own\"] = true}\n  local has_any_scope = false\n  if\
+        \ type(data.scope) == \"string\" then\n    for s in data.scope:gmatch(\"%S+\"\
+        ) do\n      if allowed_any[s] then has_any_scope = true break end\n    end\n\
+        \  end\n  if not has_any_scope then\n    return json_err(403, \"INSUFFICIENT_SCOPE\"\
+        , \"Missing required scope\")\n  end\n  core.request.set_header(ctx, \"X-Verified-Sub\"\
+        , tostring(data.sub))\n  core.request.set_header(ctx, \"X-Verified-Azp\",\
+        \ tostring(data.azp))\n  core.request.set_header(ctx, \"X-RateLimit-Key\"\
+        , tostring(data.sub) .. \":\" .. tostring(data.azp))\nend"
+    limit-count:
+      count: 20
+      time_window: 60
+      rejected_code: 429
+      key_type: var
+      key: http_x_ratelimit_key
+      group: tickets-api
+  upstream:
+    type: roundrobin
+    nodes:
+      tickets-api:8001: 1
+- id: tickets-triage
+  uri: /api/v1/tickets/:ticket_id/triage
+  methods:
+  - POST
+  plugins:
+    openid-connect:
+      client_id: tickets-api
+      client_secret: unused-bearer-only-jwks
+      discovery: http://keycloak:8080/realms/support-lab/.well-known/openid-configuration
+      bearer_only: true
+      use_jwks: true
+      ssl_verify: false
+      set_access_token_header: false
+      accept_unsupported_alg: false
+      iat_slack: 30
+      session:
+        secret: $ENV://APISIX_SESSION_SECRET
+      required_scopes:
+      - tickets:triage
+    serverless-pre-function:
+      phase: access
+      functions:
+      - "return function(conf, ctx)\n  local core = require(\"apisix.core\")\n  local\
+        \ ngx = ngx\n  core.request.set_header(ctx, \"X-Verified-Sub\", nil)\n  core.request.set_header(ctx,\
+        \ \"X-Verified-Azp\", nil)\n  core.request.set_header(ctx, \"X-RateLimit-Key\"\
+        , nil)\n  local raw_corr = core.request.header(ctx, \"X-Correlation-Id\")\n\
+        \  local corr_id = \"apisix-edge\"\n  if type(raw_corr) == \"string\" and\
+        \ #raw_corr > 0 and #raw_corr <= 128 and raw_corr:match(\"^[A-Za-z0-9%-]+$\"\
+        ) then\n    corr_id = raw_corr\n  end\n  local function json_err(status, code,\
+        \ msg)\n    ngx.header[\"Content-Type\"] = \"application/json\"\n    return\
+        \ status, core.json.encode({error_code = code, message = msg, correlation_id\
+        \ = corr_id})\n  end\n  local auth = core.request.header(ctx, \"Authorization\"\
+        )\n  if not auth or not auth:match(\"^Bearer%s+\") then\n    return json_err(401,\
+        \ \"UNAUTHORIZED\", \"Missing bearer token\")\n  end\n  local token = auth:gsub(\"\
+        ^Bearer%s+\", \"\")\n  local _, p_start = token:find(\"%.\")\n  if not p_start\
+        \ then return json_err(401, \"INVALID_TOKEN\", \"Malformed JWT\") end\n  local\
+        \ p_end = token:find(\"%.\", p_start + 1)\n  if not p_end then return json_err(401,\
+        \ \"INVALID_TOKEN\", \"Malformed JWT\") end\n  local payload_b64 = token:sub(p_start\
+        \ + 1, p_end - 1)\n  payload_b64 = payload_b64:gsub(\"-\", \"+\"):gsub(\"\
+        _\", \"/\")\n  local pad = #payload_b64 % 4\n  if pad > 0 then payload_b64\
+        \ = payload_b64 .. string.rep(\"=\", 4 - pad) end\n  local decoded = ngx.decode_base64(payload_b64)\n\
+        \  if not decoded then return json_err(401, \"INVALID_TOKEN\", \"Invalid base64\
+        \ payload\") end\n  local data = core.json.decode(decoded)\n  if type(data)\
+        \ ~= \"table\" then return json_err(401, \"INVALID_TOKEN\", \"Invalid JSON\
+        \ payload\") end\n\n  local aud_ok = false\n  if type(data.aud) == \"string\"\
+        \ and data.aud == \"tickets-api\" then\n    aud_ok = true\n  elseif type(data.aud)\
+        \ == \"table\" then\n    for _, v in ipairs(data.aud) do\n      if v == \"\
+        tickets-api\" then aud_ok = true break end\n    end\n  end\n  if not aud_ok\
+        \ then\n    return json_err(403, \"AUDIENCE_MISMATCH\", \"Token audience not\
+        \ issued for tickets-api\")\n  end\n  if data.email_verified ~= true then\n\
+        \    return json_err(403, \"EMAIL_NOT_VERIFIED\", \"Email verification required\"\
+        )\n  end\n  if not data.sub or data.sub == \"\" or not data.azp or data.azp\
+        \ == \"\" then\n    return json_err(401, \"INVALID_TOKEN\", \"Missing sub\
+        \ or azp claim\")\n  end\n  core.request.set_header(ctx, \"X-Verified-Sub\"\
+        , tostring(data.sub))\n  core.request.set_header(ctx, \"X-Verified-Azp\",\
+        \ tostring(data.azp))\n  core.request.set_header(ctx, \"X-RateLimit-Key\"\
+        , tostring(data.sub) .. \":\" .. tostring(data.azp))\nend"
+    limit-count:
+      count: 20
+      time_window: 60
+      rejected_code: 429
+      key_type: var
+      key: http_x_ratelimit_key
+      group: tickets-api
+  upstream:
+    type: roundrobin
+    nodes:
+      tickets-api:8001: 1
+- id: tickets-refund
+  uri: /api/v1/tickets/:ticket_id/refund
+  methods:
+  - POST
+  plugins:
+    openid-connect:
+      client_id: tickets-api
+      client_secret: unused-bearer-only-jwks
+      discovery: http://keycloak:8080/realms/support-lab/.well-known/openid-configuration
+      bearer_only: true
+      use_jwks: true
+      ssl_verify: false
+      set_access_token_header: false
+      accept_unsupported_alg: false
+      iat_slack: 30
+      session:
+        secret: $ENV://APISIX_SESSION_SECRET
+      required_scopes:
+      - tickets:refund
+    serverless-pre-function:
+      phase: access
+      functions:
+      - "return function(conf, ctx)\n  local core = require(\"apisix.core\")\n  local\
+        \ ngx = ngx\n  core.request.set_header(ctx, \"X-Verified-Sub\", nil)\n  core.request.set_header(ctx,\
+        \ \"X-Verified-Azp\", nil)\n  core.request.set_header(ctx, \"X-RateLimit-Key\"\
+        , nil)\n  local raw_corr = core.request.header(ctx, \"X-Correlation-Id\")\n\
+        \  local corr_id = \"apisix-edge\"\n  if type(raw_corr) == \"string\" and\
+        \ #raw_corr > 0 and #raw_corr <= 128 and raw_corr:match(\"^[A-Za-z0-9%-]+$\"\
+        ) then\n    corr_id = raw_corr\n  end\n  local function json_err(status, code,\
+        \ msg)\n    ngx.header[\"Content-Type\"] = \"application/json\"\n    return\
+        \ status, core.json.encode({error_code = code, message = msg, correlation_id\
+        \ = corr_id})\n  end\n  local auth = core.request.header(ctx, \"Authorization\"\
+        )\n  if not auth or not auth:match(\"^Bearer%s+\") then\n    return json_err(401,\
+        \ \"UNAUTHORIZED\", \"Missing bearer token\")\n  end\n  local token = auth:gsub(\"\
+        ^Bearer%s+\", \"\")\n  local _, p_start = token:find(\"%.\")\n  if not p_start\
+        \ then return json_err(401, \"INVALID_TOKEN\", \"Malformed JWT\") end\n  local\
+        \ p_end = token:find(\"%.\", p_start + 1)\n  if not p_end then return json_err(401,\
+        \ \"INVALID_TOKEN\", \"Malformed JWT\") end\n  local payload_b64 = token:sub(p_start\
+        \ + 1, p_end - 1)\n  payload_b64 = payload_b64:gsub(\"-\", \"+\"):gsub(\"\
+        _\", \"/\")\n  local pad = #payload_b64 % 4\n  if pad > 0 then payload_b64\
+        \ = payload_b64 .. string.rep(\"=\", 4 - pad) end\n  local decoded = ngx.decode_base64(payload_b64)\n\
+        \  if not decoded then return json_err(401, \"INVALID_TOKEN\", \"Invalid base64\
+        \ payload\") end\n  local data = core.json.decode(decoded)\n  if type(data)\
+        \ ~= \"table\" then return json_err(401, \"INVALID_TOKEN\", \"Invalid JSON\
+        \ payload\") end\n\n  local aud_ok = false\n  if type(data.aud) == \"string\"\
+        \ and data.aud == \"tickets-api\" then\n    aud_ok = true\n  elseif type(data.aud)\
+        \ == \"table\" then\n    for _, v in ipairs(data.aud) do\n      if v == \"\
+        tickets-api\" then aud_ok = true break end\n    end\n  end\n  if not aud_ok\
+        \ then\n    return json_err(403, \"AUDIENCE_MISMATCH\", \"Token audience not\
+        \ issued for tickets-api\")\n  end\n  if data.email_verified ~= true then\n\
+        \    return json_err(403, \"EMAIL_NOT_VERIFIED\", \"Email verification required\"\
+        )\n  end\n  if not data.sub or data.sub == \"\" or not data.azp or data.azp\
+        \ == \"\" then\n    return json_err(401, \"INVALID_TOKEN\", \"Missing sub\
+        \ or azp claim\")\n  end\n  core.request.set_header(ctx, \"X-Verified-Sub\"\
+        , tostring(data.sub))\n  core.request.set_header(ctx, \"X-Verified-Azp\",\
+        \ tostring(data.azp))\n  core.request.set_header(ctx, \"X-RateLimit-Key\"\
+        , tostring(data.sub) .. \":\" .. tostring(data.azp))\nend"
+    limit-count:
+      count: 20
+      time_window: 60
+      rejected_code: 429
+      key_type: var
+      key: http_x_ratelimit_key
+      group: tickets-api
+  upstream:
+    type: roundrobin
+    nodes:
+      tickets-api:8001: 1
+- id: tickets-delete
+  uri: /api/v1/tickets/:ticket_id
+  methods:
+  - DELETE
+  plugins:
+    openid-connect:
+      client_id: tickets-api
+      client_secret: unused-bearer-only-jwks
+      discovery: http://keycloak:8080/realms/support-lab/.well-known/openid-configuration
+      bearer_only: true
+      use_jwks: true
+      ssl_verify: false
+      set_access_token_header: false
+      accept_unsupported_alg: false
+      iat_slack: 30
+      session:
+        secret: $ENV://APISIX_SESSION_SECRET
+      required_scopes:
+      - tickets:delete
+    serverless-pre-function:
+      phase: access
+      functions:
+      - "return function(conf, ctx)\n  local core = require(\"apisix.core\")\n  local\
+        \ ngx = ngx\n  core.request.set_header(ctx, \"X-Verified-Sub\", nil)\n  core.request.set_header(ctx,\
+        \ \"X-Verified-Azp\", nil)\n  core.request.set_header(ctx, \"X-RateLimit-Key\"\
+        , nil)\n  local raw_corr = core.request.header(ctx, \"X-Correlation-Id\")\n\
+        \  local corr_id = \"apisix-edge\"\n  if type(raw_corr) == \"string\" and\
+        \ #raw_corr > 0 and #raw_corr <= 128 and raw_corr:match(\"^[A-Za-z0-9%-]+$\"\
+        ) then\n    corr_id = raw_corr\n  end\n  local function json_err(status, code,\
+        \ msg)\n    ngx.header[\"Content-Type\"] = \"application/json\"\n    return\
+        \ status, core.json.encode({error_code = code, message = msg, correlation_id\
+        \ = corr_id})\n  end\n  local auth = core.request.header(ctx, \"Authorization\"\
+        )\n  if not auth or not auth:match(\"^Bearer%s+\") then\n    return json_err(401,\
+        \ \"UNAUTHORIZED\", \"Missing bearer token\")\n  end\n  local token = auth:gsub(\"\
+        ^Bearer%s+\", \"\")\n  local _, p_start = token:find(\"%.\")\n  if not p_start\
+        \ then return json_err(401, \"INVALID_TOKEN\", \"Malformed JWT\") end\n  local\
+        \ p_end = token:find(\"%.\", p_start + 1)\n  if not p_end then return json_err(401,\
+        \ \"INVALID_TOKEN\", \"Malformed JWT\") end\n  local payload_b64 = token:sub(p_start\
+        \ + 1, p_end - 1)\n  payload_b64 = payload_b64:gsub(\"-\", \"+\"):gsub(\"\
+        _\", \"/\")\n  local pad = #payload_b64 % 4\n  if pad > 0 then payload_b64\
+        \ = payload_b64 .. string.rep(\"=\", 4 - pad) end\n  local decoded = ngx.decode_base64(payload_b64)\n\
+        \  if not decoded then return json_err(401, \"INVALID_TOKEN\", \"Invalid base64\
+        \ payload\") end\n  local data = core.json.decode(decoded)\n  if type(data)\
+        \ ~= \"table\" then return json_err(401, \"INVALID_TOKEN\", \"Invalid JSON\
+        \ payload\") end\n\n  local aud_ok = false\n  if type(data.aud) == \"string\"\
+        \ and data.aud == \"tickets-api\" then\n    aud_ok = true\n  elseif type(data.aud)\
+        \ == \"table\" then\n    for _, v in ipairs(data.aud) do\n      if v == \"\
+        tickets-api\" then aud_ok = true break end\n    end\n  end\n  if not aud_ok\
+        \ then\n    return json_err(403, \"AUDIENCE_MISMATCH\", \"Token audience not\
+        \ issued for tickets-api\")\n  end\n  if data.email_verified ~= true then\n\
+        \    return json_err(403, \"EMAIL_NOT_VERIFIED\", \"Email verification required\"\
+        )\n  end\n  if not data.sub or data.sub == \"\" or not data.azp or data.azp\
+        \ == \"\" then\n    return json_err(401, \"INVALID_TOKEN\", \"Missing sub\
+        \ or azp claim\")\n  end\n  core.request.set_header(ctx, \"X-Verified-Sub\"\
+        , tostring(data.sub))\n  core.request.set_header(ctx, \"X-Verified-Azp\",\
+        \ tostring(data.azp))\n  core.request.set_header(ctx, \"X-RateLimit-Key\"\
+        , tostring(data.sub) .. \":\" .. tostring(data.azp))\nend"
+    limit-count:
+      count: 20
+      time_window: 60
+      rejected_code: 429
+      key_type: var
+      key: http_x_ratelimit_key
+      group: tickets-api
+  upstream:
+    type: roundrobin
+    nodes:
+      tickets-api:8001: 1
+
+#END

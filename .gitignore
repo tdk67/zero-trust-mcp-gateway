@@ -1,0 +1,16 @@
+# Local review notes (not versioned)
+reviews/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Python & tooling
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Generated spike artifacts (contain rendered local secrets)
+tests/spikes/.generated/

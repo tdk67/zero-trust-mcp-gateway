@@ -1,0 +1,11 @@
+deployment:
+  role: data_plane
+  role_data_plane:
+    config_provider: yaml
+apisix:
+  enable_admin: false
+  router:
+    http: radixtree_uri_with_parameter
+nginx_config:
+  envs:
+  - APISIX_SESSION_SECRET
