@@ -1,0 +1,203 @@
+"""Unit tests for T-02b-1: Postgres multi-DB init SQL and OpenBao core role provisioning."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+
+from scripts.openbao_init import (
+    OpenBaoAdminPort,
+    provision_openbao_core,
+)
+from src.shared.config import ROOT_DIR, load_config
+
+
+class FakeOpenBaoAdminClient:
+    """In-memory OpenBaoAdminPort double for testing provisioning logic."""
+
+    def __init__(self) -> None:
+        self.mounts: dict[str, dict[str, Any]] = {}
+        self.auth_methods: dict[str, dict[str, Any]] = {}
+        self.store: dict[str, dict[str, Any]] = {}
+        self.mount_calls: list[str] = []
+        self.auth_calls: list[str] = []
+
+    def list_mounts(self) -> dict[str, Any]:
+        return dict(self.mounts)
+
+    def enable_mount(
+        self, path: str, engine_type: str, options: dict[str, Any] | None = None
+    ) -> None:
+        key = f"{path.strip('/')}/"
+        self.mount_calls.append(key)
+        self.mounts[key] = {"type": engine_type, "options": options or {}}
+
+    def list_auth(self) -> dict[str, Any]:
+        return dict(self.auth_methods)
+
+    def enable_auth(self, path: str, auth_type: str) -> None:
+        key = f"{path.strip('/')}/"
+        self.auth_calls.append(key)
+        self.auth_methods[key] = {"type": auth_type}
+
+    def write(self, path: str, payload: dict[str, Any]) -> None:
+        self.store[path.lstrip("/")] = payload
+
+    def read(self, path: str) -> dict[str, Any] | None:
+        return self.store.get(path.lstrip("/"))
+
+
+def test_fake_client_satisfies_openbao_admin_port() -> None:
+    assert isinstance(FakeOpenBaoAdminClient(), OpenBaoAdminPort)
+
+
+def test_postgres_init_sql_enforces_isolation_and_append_only_audit() -> None:
+    sql_path: Path = ROOT_DIR / "infra" / "postgres" / "init-dbs.sql"
+    sql = sql_path.read_text(encoding="utf-8")
+
+    for db in ("keycloak", "tickets", "gateway", "audit"):
+        assert f"CREATE DATABASE {db};" in sql
+        assert f"REVOKE ALL ON DATABASE {db} FROM PUBLIC;" in sql
+
+    for role in (
+        "tickets_owner",
+        "gateway_owner",
+        "audit_owner",
+        "tickets_app",
+        "gateway_app",
+        "audit_writer",
+        "audit_reader",
+    ):
+        assert f"CREATE ROLE {role} NOLOGIN;" in sql
+
+    assert "GRANT SELECT, INSERT ON TABLES TO audit_writer;" in sql
+    assert "GRANT SELECT ON TABLES TO audit_reader;" in sql
+    assert not re.search(r"TO\s+audit_writer.*(UPDATE|DELETE)", sql)
+    assert not re.search(r"TO\s+audit_reader.*(INSERT|UPDATE|DELETE)", sql)
+    non_comment_sql = "\n".join(
+        line for line in sql.splitlines() if not line.lstrip().startswith("--")
+    )
+    assert "PASSWORD" not in non_comment_sql.upper()
+
+
+def test_openbao_core_provisioning_default_and_idempotency() -> None:
+    cfg = load_config(profile="default")
+    fake = FakeOpenBaoAdminClient()
+    provision_openbao_core(fake, cfg, postgres_password="test-pg-pass-not-real")
+
+    assert {"secret/", "transit/", "database/"} <= set(fake.mounts)
+    assert "approle/" in fake.auth_methods
+
+    # Transit key is non-exportable ECDSA P-256
+    transit = fake.store["transit/keys/hitl-assertion"]
+    assert transit == {
+        "type": "ecdsa-p256",
+        "exportable": False,
+        "allow_plaintext_backup": False,
+    }
+
+    # Audit HMAC key created
+    hmac_doc = fake.store["secret/data/audit/hmac-key"]
+    hmac_hex = hmac_doc["data"]["key_hex"]
+    assert len(hmac_hex) == 64
+
+    # Idempotent re-run does not re-enable mounts/auth or overwrite existing HMAC key
+    provision_openbao_core(fake, cfg, postgres_password="test-pg-pass-not-real")
+    assert len(fake.mount_calls) == 3
+    assert len(fake.auth_calls) == 1
+    assert fake.store["secret/data/audit/hmac-key"]["data"]["key_hex"] == hmac_hex
+
+    # 3 isolated DB connections
+    tickets_conn = fake.store["database/config/tickets-db"]
+    gateway_conn = fake.store["database/config/gateway-db"]
+    audit_conn = fake.store["database/config/audit-db"]
+    assert tickets_conn["allowed_roles"] == ["tickets-api-role"]
+    assert gateway_conn["allowed_roles"] == ["gateway-role"]
+    assert audit_conn["allowed_roles"] == [
+        "audit-writer-gateway-role",
+        "audit-writer-tickets-role",
+        "audit-reader-inspector-role",
+    ]
+    assert tickets_conn["plugin_name"] == "postgresql-database-plugin"
+
+    # 5 dynamic PG roles with <=300s TTLs & pg_terminate_backend revocation
+    expected_pg_roles = {
+        "tickets-api-role": ("tickets-db", "tickets_app"),
+        "gateway-role": ("gateway-db", "gateway_app"),
+        "audit-writer-gateway-role": ("audit-db", "audit_writer"),
+        "audit-writer-tickets-role": ("audit-db", "audit_writer"),
+        "audit-reader-inspector-role": ("audit-db", "audit_reader"),
+    }
+    for rname, (db_name, pg_group) in expected_pg_roles.items():
+        r = fake.store[f"database/roles/{rname}"]
+        assert r["db_name"] == db_name
+        assert r["default_ttl"] == "180s"
+        assert r["max_ttl"] == "300s"
+        assert any(f"GRANT {pg_group}" in s for s in r["creation_statements"])
+        rev_sql = "\n".join(r["revocation_statements"])
+        assert "pg_terminate_backend" in rev_sql
+        assert f"REVOKE {pg_group}" in rev_sql
+        assert 'DROP ROLE IF EXISTS "{{name}}"' in rev_sql
+
+    # Exactly 5 AppRoles in default profile (no tester-role)
+    approles = {k for k in fake.store if k.startswith("auth/approle/role/")}
+    assert approles == {
+        "auth/approle/role/web-bff-role",
+        "auth/approle/role/ai-agent-role",
+        "auth/approle/role/mcp-gateway-role",
+        "auth/approle/role/tickets-mcp-role",
+        "auth/approle/role/tickets-api-role",
+    }
+    for key in approles:
+        role_cfg = fake.store[key]
+        assert role_cfg["bind_secret_id"] is True
+        assert role_cfg["secret_id_num_uses"] == 1
+        assert role_cfg["token_ttl"] == "180s"
+        assert role_cfg["token_max_ttl"] == "300s"
+
+    # Least-privilege policy checks (allowed + forbidden)
+    web_pol = fake.store["sys/policies/acl/web-bff-policy"]["policy"]
+    assert "secret/data/keycloak/clients/web-app" in web_pol
+    assert "database/" not in web_pol
+    assert "transit/" not in web_pol
+
+    agent_pol = fake.store["sys/policies/acl/ai-agent-policy"]["policy"]
+    assert "secret/data/keycloak/clients/ai-agent" in agent_pol
+    assert "database/" not in agent_pol
+    assert "transit/" not in agent_pol
+
+    tmcp_pol = fake.store["sys/policies/acl/tickets-mcp-policy"]["policy"]
+    assert "secret/data/keycloak/clients/tickets-mcp-server" in tmcp_pol
+    assert "transit/" not in tmcp_pol
+    assert "database/" not in tmcp_pol
+
+    tapi_pol = fake.store["sys/policies/acl/tickets-api-policy"]["policy"]
+    assert "transit/keys/hitl-assertion" in tapi_pol
+    assert "database/creds/tickets-api-role" in tapi_pol
+    assert "database/creds/audit-writer-tickets-role" in tapi_pol
+    assert "secret/data/audit/hmac-key" in tapi_pol
+    assert "transit/sign" not in tapi_pol
+
+    mgw_pol = fake.store["sys/policies/acl/mcp-gateway-policy"]["policy"]
+    assert "transit/sign/hitl-assertion" in mgw_pol
+    assert "transit/keys/hitl-assertion" in mgw_pol
+    assert "database/creds/gateway-role" in mgw_pol
+    assert "database/creds/audit-writer-gateway-role" in mgw_pol
+    assert "database/creds/audit-reader-inspector-role" in mgw_pol
+    assert "secret/data/keycloak/clients/mcp-gateway" in mgw_pol
+    assert "secret/data/audit/hmac-key" in mgw_pol
+
+
+def test_openbao_core_provisioning_test_profile_adds_tester_role() -> None:
+    cfg = load_config(profile="test")
+    assert cfg.lab_mode is True
+    fake = FakeOpenBaoAdminClient()
+    provision_openbao_core(fake, cfg, postgres_password="test-pg-pass-not-real")
+
+    assert "auth/approle/role/tester-role" in fake.store
+    tester_pol = fake.store["sys/policies/acl/tester-policy"]["policy"]
+    assert "secret/data/keycloak/clients/*" in tester_pol
+    assert "sys/leases/revoke" in tester_pol
+    assert "auth/token/revoke-accessor" in tester_pol
+    assert "transit/sign" not in tester_pol
