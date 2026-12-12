@@ -63,7 +63,9 @@ def test_tester_loopback_forwarders_and_openbao_auth(
     )
     assert mp_r.status_code == 200
 
-    # Loopback forwarder 3: web-bff callback port (127.0.0.1:3000) is bound and accepting TCP
+
+def test_tester_web_bff_loopback_listener_bind_only(app_cfg: AppConfig) -> None:
+    """Verify only that 127.0.0.1:3000 is bound; replace/extend with HTTP assertion in T-05b-2."""
     bff_port = urlparse(app_cfg.oidc.web_app_redirect_uri).port
     assert bff_port is not None
     with socket.create_connection(("127.0.0.1", bff_port), timeout=2.0):

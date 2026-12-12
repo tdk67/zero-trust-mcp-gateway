@@ -54,6 +54,7 @@ def build_forward_targets(cfg: AppConfig) -> tuple[ForwardTarget, ...]:
 
 
 async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    """Relay stream bytes until EOF, then close the peer writer (HTTP/1.1 semantics; no TCP half-close)."""
     try:
         while True:
             chunk = await reader.read(_CHUNK_BYTES)
@@ -102,7 +103,6 @@ class TcpForwarder:
         self._ready = threading.Event()
         self._startup_error: BaseException | None = None
         self._servers: list[asyncio.Server] = []
-        self.bound_ports: dict[tuple[str, int], int] = {}
 
     def __enter__(self) -> TcpForwarder:
         self._thread = threading.Thread(target=self._run_loop, name="tester-forwarder", daemon=True)
@@ -155,9 +155,6 @@ class TcpForwarder:
                 port=target.local_port,
             )
             self._servers.append(server)
-            if server.sockets:
-                actual_port = int(server.sockets[0].getsockname()[1])
-                self.bound_ports[(host, port)] = actual_port
 
     async def _shutdown(self) -> None:
         for server in self._servers:

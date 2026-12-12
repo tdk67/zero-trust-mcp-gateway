@@ -33,6 +33,9 @@ class HarnessSettings:
     """Typed OIDC/Mailpit settings decoupled from spike_config.json vs AppConfig."""
 
     realm: str
+    admin_realm: str
+    admin_client_id: str
+    admin_username: str
     keycloak_front_url: str
     mailpit_api_url: str
     web_app_redirect_uri: str
@@ -71,6 +74,9 @@ class HarnessSettings:
         client_id_by_name = {cid: cid for cid in cfg.oidc.clients}
         return cls(
             realm=cfg.oidc.realm,
+            admin_realm=cfg.services.keycloak.admin_realm,
+            admin_client_id=cfg.services.keycloak.admin_client_id,
+            admin_username=cfg.services.keycloak.admin_username,
             keycloak_front_url=cfg.oidc.front_url,
             mailpit_api_url=mailpit_api_url or cfg.testing.mailpit_front_url,
             web_app_redirect_uri=cfg.oidc.web_app_redirect_uri,
@@ -95,6 +101,9 @@ class HarnessSettings:
         t = cfg["timeouts"]
         return cls(
             realm=cfg["realm"],
+            admin_realm="master",
+            admin_client_id="admin-cli",
+            admin_username="admin",
             keycloak_front_url=cfg["keycloak_front_url"],
             mailpit_api_url=cfg["mailpit_api_url"],
             web_app_redirect_uri=cfg["web_app_redirect_uri"],
@@ -378,11 +387,11 @@ class KeycloakAdminClient:
         if self._cached_token is not None and now < (self._token_expires_at - 10.0):
             return self._cached_token
         r = httpx.post(
-            f"{self.base}/realms/master/protocol/openid-connect/token",
+            f"{self.base}/realms/{self.settings.admin_realm}/protocol/openid-connect/token",
             data={
                 "grant_type": "password",
-                "client_id": "admin-cli",
-                "username": "admin",
+                "client_id": self.settings.admin_client_id,
+                "username": self.settings.admin_username,
                 "password": self.admin_password,
             },
             timeout=self.timeout,

@@ -2,10 +2,13 @@ services:
   postgres:
     image: postgres:16-alpine
     environment:
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      APP_PROFILE: default
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
     volumes:
       - ./infra/postgres/init-dbs.sql:/docker-entrypoint-initdb.d/01-init-dbs.sql:ro
-      - pg_data:/var/lib/postgresql/data
+    tmpfs:
+      - /var/lib/postgresql/data:size=512m
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d tickets"]
       interval: 2s
@@ -31,7 +34,7 @@ services:
     image: ghcr.io/openbao/openbao:2.1.0
     command: ["server", "-dev", "-dev-listen-address=0.0.0.0:8200"]
     environment:
-      BAO_DEV_ROOT_TOKEN_ID: ${OPENBAO_ROOT_TOKEN}
+      BAO_DEV_ROOT_TOKEN_ID: ${OPENBAO_ROOT_TOKEN:?set OPENBAO_ROOT_TOKEN in .env}
     cap_add:
       - IPC_LOCK
     healthcheck:
@@ -55,9 +58,9 @@ services:
       KC_DB: postgres
       KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
       KC_DB_USERNAME: postgres
-      KC_DB_PASSWORD: ${POSTGRES_PASSWORD}
+      KC_DB_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       KC_BOOTSTRAP_ADMIN_USERNAME: admin
-      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?set KEYCLOAK_ADMIN_PASSWORD in .env}
       KC_HOSTNAME: http://localhost:8080
       KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
       KC_HTTP_ENABLED: "true"
@@ -89,23 +92,41 @@ services:
       - idp-backend
       - smtp
 
-  openbao-init:
+  secrets-holder:
+    image: ztmcp-python:local
     build:
       context: .
       dockerfile: infra/docker/Dockerfile.python
       target: runtime
-    command: ["python", "scripts/openbao_init.py", "--hold-ready-file", "/tmp/openbao-init.ready"]
+    command:
+      [
+        "python",
+        "-c",
+        "import signal, sys; signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); signal.pause()",
+      ]
+    network_mode: "none"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - secrets_web_bff:/run/openbao-secrets/web-bff:ro
+      - secrets_ai_agent:/run/openbao-secrets/ai-agent:ro
+      - secrets_mcp_gateway:/run/openbao-secrets/mcp-gateway:ro
+      - secrets_tickets_mcp:/run/openbao-secrets/tickets-mcp-server:ro
+      - secrets_tickets_api:/run/openbao-secrets/tickets-api:ro
+      - secrets_tester:/run/openbao-secrets/tester:ro
+
+  openbao-init:
+    image: ztmcp-python:local
+    restart: "no"
+    command: ["python", "scripts/openbao_init.py"]
     environment:
       APP_PROFILE: default
-      OPENBAO_ROOT_TOKEN: ${OPENBAO_ROOT_TOKEN}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD}
-      LAB_DEMO_USER_PASSWORD: ${LAB_DEMO_USER_PASSWORD}
-    healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/openbao-init.ready"]
-      interval: 1s
-      timeout: 2s
-      retries: 30
+      OPENBAO_ROOT_TOKEN: ${OPENBAO_ROOT_TOKEN:?set OPENBAO_ROOT_TOKEN in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?set KEYCLOAK_ADMIN_PASSWORD in .env}
+      LAB_DEMO_USER_PASSWORD: ${LAB_DEMO_USER_PASSWORD:?set LAB_DEMO_USER_PASSWORD in .env}
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -118,6 +139,8 @@ services:
       - secrets_tickets_api:/run/openbao-secrets/tickets-api:rw
       - secrets_tester:/run/openbao-secrets/tester:rw
     depends_on:
+      secrets-holder:
+        condition: service_started
       postgres:
         condition: service_healthy
       keycloak:
@@ -130,7 +153,7 @@ services:
   apisix:
     image: apache/apisix:3.11.0-debian
     environment:
-      APISIX_SESSION_SECRET: ${APISIX_SESSION_SECRET}
+      APISIX_SESSION_SECRET: ${APISIX_SESSION_SECRET:?set APISIX_SESSION_SECRET in .env}
     volumes:
       - ./infra/apisix/config.yaml:/usr/local/apisix/conf/config.yaml:ro
       - ./infra/apisix/apisix.yaml:/usr/local/apisix/conf/apisix.yaml:ro
@@ -154,10 +177,7 @@ services:
       - idp-backend
 
   tickets-api:
-    build:
-      context: .
-      dockerfile: infra/docker/Dockerfile.python
-      target: runtime
+    image: ztmcp-python:local
     command: ["uvicorn", "src.tickets_api.main:app", "--host", "0.0.0.0", "--port", "8001"]
     environment:
       APP_PROFILE: default
@@ -169,7 +189,7 @@ services:
       - secrets_tickets_api:/run/openbao-secrets:ro
     depends_on:
       openbao-init:
-        condition: service_healthy
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
     networks:
@@ -178,10 +198,7 @@ services:
       - idp-backend
 
   tickets-mcp-server:
-    build:
-      context: .
-      dockerfile: infra/docker/Dockerfile.python
-      target: runtime
+    image: ztmcp-python:local
     command: ["uvicorn", "src.tickets_mcp_server.main:app", "--host", "0.0.0.0", "--port", "8002"]
     environment:
       APP_PROFILE: default
@@ -193,7 +210,7 @@ services:
       - secrets_tickets_mcp:/run/openbao-secrets:ro
     depends_on:
       openbao-init:
-        condition: service_healthy
+        condition: service_completed_successfully
       apisix:
         condition: service_healthy
     networks:
@@ -203,10 +220,7 @@ services:
 
   tickets-mcp-mutable:
     profiles: ["test"]
-    build:
-      context: .
-      dockerfile: infra/docker/Dockerfile.python
-      target: runtime
+    image: ztmcp-python:local
     command:
       [
         "uvicorn",
@@ -225,16 +239,13 @@ services:
       - ALL
     depends_on:
       openbao-init:
-        condition: service_healthy
+        condition: service_completed_successfully
     networks:
       - mcp
       - idp-mcp
 
   mcp-gateway:
-    build:
-      context: .
-      dockerfile: infra/docker/Dockerfile.python
-      target: runtime
+    image: ztmcp-python:local
     command: ["uvicorn", "src.mcp_gateway.main:app", "--host", "0.0.0.0", "--port", "8000"]
     environment:
       APP_PROFILE: default
@@ -246,7 +257,7 @@ services:
       - secrets_mcp_gateway:/run/openbao-secrets:ro
     depends_on:
       openbao-init:
-        condition: service_healthy
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       tickets-mcp-server:
@@ -258,10 +269,7 @@ services:
       - idp-mcp
 
   ai-agent:
-    build:
-      context: .
-      dockerfile: infra/docker/Dockerfile.python
-      target: runtime
+    image: ztmcp-python:local
     command: ["uvicorn", "src.ai_agent.main:app", "--host", "0.0.0.0", "--port", "8004"]
     environment:
       APP_PROFILE: default
@@ -273,7 +281,7 @@ services:
       - secrets_ai_agent:/run/openbao-secrets:ro
     depends_on:
       openbao-init:
-        condition: service_healthy
+        condition: service_completed_successfully
       mcp-gateway:
         condition: service_started
     networks:
@@ -282,14 +290,11 @@ services:
       - llm-egress
 
   web-bff:
-    build:
-      context: .
-      dockerfile: infra/docker/Dockerfile.python
-      target: runtime
+    image: ztmcp-python:local
     command: ["uvicorn", "src.web_bff.main:app", "--host", "0.0.0.0", "--port", "8005"]
     environment:
       APP_PROFILE: default
-      BFF_SESSION_SECRET: ${BFF_SESSION_SECRET}
+      BFF_SESSION_SECRET: ${BFF_SESSION_SECRET:?set BFF_SESSION_SECRET in .env}
     ports:
       - "127.0.0.1:3000:8005"
     security_opt:
@@ -300,7 +305,7 @@ services:
       - secrets_web_bff:/run/openbao-secrets:ro
     depends_on:
       openbao-init:
-        condition: service_healthy
+        condition: service_completed_successfully
       apisix:
         condition: service_healthy
       mcp-gateway:
@@ -315,14 +320,15 @@ services:
 
   tester:
     profiles: ["test"]
+    image: ztmcp-python-tester:local
     build:
       context: .
       dockerfile: infra/docker/Dockerfile.python
       target: tester
     environment:
       APP_PROFILE: test
-      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD}
-      LAB_DEMO_USER_PASSWORD: ${LAB_DEMO_USER_PASSWORD}
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?set KEYCLOAK_ADMIN_PASSWORD in .env}
+      LAB_DEMO_USER_PASSWORD: ${LAB_DEMO_USER_PASSWORD:?set LAB_DEMO_USER_PASSWORD in .env}
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -331,7 +337,7 @@ services:
       - secrets_tester:/run/openbao-secrets:ro
     depends_on:
       openbao-init:
-        condition: service_healthy
+        condition: service_completed_successfully
       keycloak:
         condition: service_healthy
       apisix:
@@ -345,7 +351,6 @@ services:
       - data
 
 volumes:
-  pg_data:
   secrets_web_bff:
     driver: local
     driver_opts:

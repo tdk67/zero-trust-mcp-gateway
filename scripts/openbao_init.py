@@ -294,10 +294,16 @@ class HttpKeycloakAdminSyncClient:
         realm: str,
         admin_password: str,
         timeout_seconds: float,
+        admin_realm: str,
+        admin_client_id: str,
+        admin_username: str,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._realm = realm
         self._admin_password = admin_password
+        self._admin_realm = admin_realm
+        self._admin_client_id = admin_client_id
+        self._admin_username = admin_username
         self._client = httpx.Client(base_url=self._base_url, timeout=timeout_seconds)
         self._cached_token: str | None = None
         self._token_expires_at: float = 0.0
@@ -316,11 +322,11 @@ class HttpKeycloakAdminSyncClient:
         if self._cached_token is not None and now < (self._token_expires_at - 10.0):
             return self._cached_token
         resp = self._client.post(
-            "/realms/master/protocol/openid-connect/token",
+            f"/realms/{self._admin_realm}/protocol/openid-connect/token",
             data={
                 "grant_type": "password",
-                "client_id": "admin-cli",
-                "username": "admin",
+                "client_id": self._admin_client_id,
+                "username": self._admin_username,
                 "password": self._admin_password,
             },
         )
@@ -393,9 +399,9 @@ def build_database_connections(cfg: AppConfig, postgres_password: str) -> dict[s
     return {
         spec.conn_name: {
             "plugin_name": "postgresql-database-plugin",
-            "connection_url": f"{base_url}/{spec.db_name}?sslmode=disable",
+            "connection_url": f"{base_url}/{spec.db_name}?sslmode={pg.sslmode}",
             "allowed_roles": list(spec.allowed_roles),
-            "username": "postgres",
+            "username": pg.bootstrap_user,
             "password": postgres_password,
             "verify_connection": True,
         }
@@ -528,26 +534,27 @@ def _ensure_auth(client: OpenBaoAdminPort, auth_path: str, auth_type: str) -> No
 
 
 def _extract_kv_v2_data(doc: dict[str, Any] | None) -> dict[str, Any] | None:
-    if not isinstance(doc, dict):
+    if doc is None:
         return None
+    if not isinstance(doc, dict):
+        raise ValueError("Unexpected OpenBao KV v2 read response shape: missing 'data.data' object")
     inner = doc.get("data")
     if not isinstance(inner, dict):
-        return None
+        raise ValueError("Unexpected OpenBao KV v2 read response shape: missing 'data.data' object")
     nested = inner.get("data")
-    if isinstance(nested, dict):
-        return nested
-    return inner
+    if not isinstance(nested, dict):
+        raise ValueError("Unexpected OpenBao KV v2 read response shape: missing 'data.data' object")
+    return nested
 
 
-def _extract_transit_type(doc: dict[str, Any] | None) -> str | None:
+def _extract_transit_type(doc: dict[str, Any]) -> str:
     if not isinstance(doc, dict):
-        return None
+        raise ValueError("Unexpected OpenBao Transit key response shape: missing 'data.type' string")
     inner = doc.get("data")
-    if isinstance(inner, dict) and isinstance(inner.get("type"), str):
-        return inner["type"]
-    if isinstance(doc.get("type"), str):
-        return doc["type"]
-    return None
+    key_type = inner.get("type") if isinstance(inner, dict) else None
+    if not isinstance(key_type, str) or not key_type:
+        raise ValueError("Unexpected OpenBao Transit key response shape: missing 'data.type' string")
+    return key_type
 
 
 def provision_openbao_core(
@@ -566,12 +573,12 @@ def provision_openbao_core(
     _ensure_mount(client, db, "database")
     _ensure_auth(client, ar, "approle")
 
-    # Transit asymmetric key for HITL assertions (fail fast if existing key has mismatched type)
+    # Transit asymmetric key for HITL assertions (fail fast if existing key has mismatched type or invalid shape)
     transit_path = f"{tr}/keys/{cfg.hitl.transit_key_name}"
     existing_transit = client.read(transit_path)
     if existing_transit is not None:
         existing_type = _extract_transit_type(existing_transit)
-        if existing_type is not None and existing_type != cfg.hitl.transit_key_type:
+        if existing_type != cfg.hitl.transit_key_type:
             raise ValueError(
                 f"Existing Transit key {cfg.hitl.transit_key_name!r} has type {existing_type!r}, "
                 f"expected {cfg.hitl.transit_key_type!r}"
@@ -702,55 +709,13 @@ def provision_all(
     return {"synced": synced, "delivered": {k: str(v) for k, v in delivered.items()}}
 
 
-def _hold_tmpfs_mounts(ready_file: Path) -> None:
-    """Mark readiness and replace process with an env-scrubbed pause holder for tmpfs mounts."""
-    ready_file.parent.mkdir(parents=True, exist_ok=True)
-    ready_file.write_text("ready\n", encoding="utf-8")
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os.execvpe(
-        sys.executable,
-        [
-            sys.executable,
-            "-c",
-            "import signal, sys; signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); signal.pause()",
-        ],
-        {},
-    )
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--profile",
-        default=None,
-        help="Optional configuration profile override (defaults to APP_PROFILE or config.json profile).",
-    )
-    parser.add_argument(
-        "--openbao-url",
-        default=None,
-        help="Optional OpenBao base URL override (defaults to config.json openbao.url).",
-    )
-    parser.add_argument(
-        "--keycloak-url",
-        default=None,
-        help="Optional Keycloak internal base URL override (defaults to config.json oidc.internal_url).",
-    )
-    parser.add_argument(
-        "--secrets-dir",
-        default=None,
-        help="Optional AppRole tmpfs delivery directory (defaults to config.json openbao.secrets_dir).",
-    )
-    parser.add_argument(
-        "--core-only",
-        action="store_true",
-        help="Only provision OpenBao core mounts, keys, DB roles, policies, and AppRoles (skip Keycloak sync and secret_id delivery).",
-    )
-    parser.add_argument(
-        "--hold-ready-file",
-        default=None,
-        help="Optional path to touch after provisioning before exec-ing into an env-scrubbed pause holder to pin tmpfs mounts.",
-    )
+    parser.add_argument("--profile", default=None, help="Optional configuration profile override (defaults to APP_PROFILE or config.json profile).")
+    parser.add_argument("--openbao-url", default=None, help="Optional OpenBao base URL override (defaults to config.json openbao.url).")
+    parser.add_argument("--keycloak-url", default=None, help="Optional Keycloak internal base URL override (defaults to config.json oidc.internal_url).")
+    parser.add_argument("--secrets-dir", default=None, help="Optional AppRole tmpfs delivery directory (defaults to config.json openbao.secrets_dir).")
+    parser.add_argument("--core-only", action="store_true", help="Only provision OpenBao core mounts, keys, DB roles, policies, and AppRoles (skip Keycloak sync and secret_id delivery).")
     args = parser.parse_args(argv)
 
     cfg = load_config(profile=args.profile)
@@ -758,7 +723,6 @@ def main(argv: list[str] | None = None) -> int:
         ("--openbao-url", args.openbao_url),
         ("--keycloak-url", args.keycloak_url),
         ("--secrets-dir", args.secrets_dir),
-        ("--hold-ready-file", args.hold_ready_file),
     ):
         if raw_val is not None and not raw_val.strip():
             raise ValueError(f"{flag_name} must be non-empty when provided")
@@ -794,6 +758,9 @@ def main(argv: list[str] | None = None) -> int:
             realm=cfg.oidc.realm,
             admin_password=env_vals["KEYCLOAK_ADMIN_PASSWORD"],
             timeout_seconds=timeout,
+            admin_realm=cfg.services.keycloak.admin_realm,
+            admin_client_id=cfg.services.keycloak.admin_client_id,
+            admin_username=cfg.services.keycloak.admin_username,
         ) as keycloak_client:
             summary = provision_all(
                 openbao=openbao_client,
@@ -808,8 +775,6 @@ def main(argv: list[str] | None = None) -> int:
         f"clients={len(summary['synced']['clients'])}, users={len(summary['synced']['users'])}, "
         f"approles={len(summary['delivered'])})."
     )
-    if args.hold_ready_file is not None:
-        _hold_tmpfs_mounts(Path(args.hold_ready_file.strip()))
     return 0
 
 

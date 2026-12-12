@@ -1,0 +1,40 @@
+# T-02c Shipping-Realm & Conformance Gate Results
+
+**Recorded:** 2026-12-11 (post-`review_07` hardening)
+**Environment:** Windows 11 + WSL2 (`Ubuntu-24.04`, Docker Engine `29.1.4`, Docker Compose `v5.0.1`)
+**Stack Images:** `ztmcp-python:local` (shared runtime), `ztmcp-python-tester:local` (tester), `quay.io/keycloak/keycloak:26.2.5` (`--optimized`), `apache/apisix:3.11.0-debian`, `ghcr.io/openbao/openbao:2.1.0`, `postgres:16-alpine` (`tmpfs`), `axllent/mailpit:v1.21.8`, `traefik/whoami:v1.10` (`compose.conformance.yml` stub for `tickets-api` prior to `T-04`)
+
+## Commands Executed
+
+```bash
+# Compose fail-fast validation (0 warnings) + empty-env failure check
+docker compose config --quiet
+docker compose -f docker-compose.yml -f docker-compose.test.yml config --quiet
+docker compose --env-file /dev/null config --quiet   # exits 1: missing BFF_SESSION_SECRET
+
+# H-1 profile-switch regression: default -> down (no -v) -> test
+docker compose -p ztreview07 -f docker-compose.yml -f tests/integration/compose.conformance.yml up -d --build --wait postgres mailpit keycloak openbao secrets-holder openbao-init tickets-api apisix
+docker compose -p ztreview07 down
+docker compose -p ztreview07 -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml up -d --wait postgres mailpit keycloak openbao secrets-holder openbao-init tickets-api apisix
+
+# M-3 live probe
+docker compose -p ztreview07 ps -a openbao-init       # Exited (0)
+docker compose -p ztreview07 exec -T secrets-holder env   # 0 bootstrap secrets
+
+# Consecutive tester conformance runs
+docker compose -p ztreview07 -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml build tester
+docker compose -p ztreview07 -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml run --rm tester uv run pytest tests/integration/test_harness_smoke.py tests/integration/test_realm_conformance.py -v   # Run 1
+docker compose -p ztreview07 -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml run --rm tester uv run pytest tests/integration/test_harness_smoke.py tests/integration/test_realm_conformance.py -v   # Run 2
+docker compose -p ztreview07 -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml down -v
+```
+
+## Summary
+
+| Check | Result | Timing / Evidence |
+|---|---|---|
+| Cold boot (`up -d --wait` on ephemeral `tmpfs` `postgres` + 8 conformance services) | **Passed (`<= 120s` `NFR-3` budget)** | **`86.58s`** |
+| H-1 Profile switch (`default` -> `down` -> `test`) | **Passed** | Clean realm re-import; `openbao-init` exited `0` |
+| M-3 Secret holder isolation | **Passed** | `openbao-init` `Exited (0)`; `secrets-holder env` holds zero bootstrap secrets |
+| L-3 Single runtime image | **Passed** | Single `ztmcp-python:local` image + separate `ztmcp-python-tester:local` |
+| `tester` Conformance Run 1 | **12 passed, 0 failed** | `24.14s` (`test_harness_smoke.py` + `test_realm_conformance.py`) |
+| `tester` Conformance Run 2 (repeat on same stack) | **12 passed, 0 failed** | `16.67s` (proves `tmpfs` mounts & reusable `tester-role` persist across runs) |

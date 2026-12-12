@@ -26,6 +26,17 @@ class ServiceEndpoint(_StrictModel):
     port: int = Field(ge=1, le=65535)
 
 
+class KeycloakServiceEndpoint(ServiceEndpoint):
+    admin_realm: NonEmptyStr
+    admin_client_id: NonEmptyStr
+    admin_username: NonEmptyStr
+
+
+class PostgresServiceEndpoint(ServiceEndpoint):
+    bootstrap_user: NonEmptyStr
+    sslmode: Literal["disable", "allow", "prefer", "require", "verify-ca", "verify-full"]
+
+
 class ServicesConfig(_StrictModel):
     web_bff: ServiceEndpoint
     ai_agent: ServiceEndpoint
@@ -34,9 +45,9 @@ class ServicesConfig(_StrictModel):
     tickets_mcp_mutable: ServiceEndpoint
     tickets_api: ServiceEndpoint
     apisix: ServiceEndpoint
-    keycloak: ServiceEndpoint
+    keycloak: KeycloakServiceEndpoint
     openbao: ServiceEndpoint
-    postgres: ServiceEndpoint
+    postgres: PostgresServiceEndpoint
     mailpit_smtp: ServiceEndpoint
     mailpit_http: ServiceEndpoint
 

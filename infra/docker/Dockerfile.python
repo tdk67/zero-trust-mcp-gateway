@@ -23,8 +23,6 @@ FROM base AS runtime
 
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project \
-    && rm -rf /tmp/uv-cache \
-    && mkdir -p /tmp/uv-cache \
     && chown appuser:appuser /tmp/uv-cache
 
 COPY config.json ./
@@ -45,8 +43,6 @@ FROM base AS tester
 
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-install-project \
-    && rm -rf /tmp/uv-cache \
-    && mkdir -p /tmp/uv-cache \
     && chown appuser:appuser /tmp/uv-cache
 
 COPY config.json ./

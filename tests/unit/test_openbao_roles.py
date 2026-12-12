@@ -56,7 +56,10 @@ class FakeOpenBaoAdminClient:
         self.timeline.append(("openbao.write", clean))
 
     def read(self, path: str) -> dict[str, Any] | None:
-        return self.store.get(path.lstrip("/"))
+        val = self.store.get(path.lstrip("/"))
+        if val is None:
+            return None
+        return {"data": val}
 
     def read_role_id(self, approle_mount: str, role_name: str) -> str:
         role_path = f"auth/{approle_mount.strip('/')}/role/{role_name}"
@@ -169,10 +172,12 @@ def test_openbao_core_provisioning_default_and_idempotency() -> None:
     assert len(fake.auth_calls) == 1
     assert fake.store["secret/data/audit/hmac-key"]["data"]["key_hex"] == hmac_hex
 
-    # 3 isolated DB connections
+    # 3 isolated DB connections (L-2: bootstrap_user and sslmode from config.json)
     tickets_conn = fake.store["database/config/tickets-db"]
     gateway_conn = fake.store["database/config/gateway-db"]
     audit_conn = fake.store["database/config/audit-db"]
+    assert tickets_conn["username"] == cfg.services.postgres.bootstrap_user
+    assert f"?sslmode={cfg.services.postgres.sslmode}" in tickets_conn["connection_url"]
     assert tickets_conn["allowed_roles"] == ["tickets-api-role"]
     assert gateway_conn["allowed_roles"] == ["gateway-role"]
     assert audit_conn["allowed_roles"] == [
@@ -289,13 +294,19 @@ def test_openbao_core_provisioning_test_profile_adds_tester_role() -> None:
     assert "transit/sign" not in tester_pol
 
 
-def test_transit_key_type_mismatch_raises_value_error() -> None:
+def test_transit_key_type_mismatch_and_malformed_shapes_raise_value_error() -> None:
     cfg = load_config(profile="default")
     fake = FakeOpenBaoAdminClient()
-    fake.write("transit/keys/hitl-assertion", {"data": {"type": "ed25519"}})
+    fake.write("transit/keys/hitl-assertion", {"type": "ed25519"})
 
     with pytest.raises(ValueError, match="mismatched|type"):
         provision_openbao_core(fake, cfg, postgres_password=secrets.token_urlsafe(16))
+
+    # L-1: malformed Transit read missing data.type must fail fast instead of skipping
+    bad_shape = FakeOpenBaoAdminClient()
+    bad_shape.write("transit/keys/hitl-assertion", {"unexpected": 1})
+    with pytest.raises(ValueError, match="Transit key response shape"):
+        provision_openbao_core(bad_shape, cfg, postgres_password=secrets.token_urlsafe(16))
 
 
 def test_http_openbao_unwrap_data_raises_when_data_missing() -> None:

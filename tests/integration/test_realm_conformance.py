@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import time
 from collections.abc import Callable
 from typing import Any
@@ -269,7 +270,7 @@ def test_shipping_role_gated_scope_omission(
     assert _op_scopes(decode_unverified(tok_b)) == {"tickets:read_all"}
 
 
-def test_shipping_apisix_header_stripping_and_negative_jwts(
+def test_shipping_apisix_negative_jwts(
     app_cfg: AppConfig,
     client_secrets: dict[str, str],
     apisix_base_url: str,
@@ -277,7 +278,6 @@ def test_shipping_apisix_header_stripping_and_negative_jwts(
 ) -> None:
     uname = ephemeral_user("conf_jwt", "support_manager")
     toks = mint_chain(app_cfg, client_secrets, uname, op_scope="tickets:read_all")
-    claims_b = decode_unverified(toks["tok_b"])
     url = f"{apisix_base_url}/api/v1/tickets"
     timeout = float(app_cfg.timeouts.http_seconds)
 
@@ -292,11 +292,6 @@ def test_shipping_apisix_header_stripping_and_negative_jwts(
         timeout=timeout,
     )
     assert r_ok.status_code == 200
-    if "text/plain" in r_ok.headers.get("content-type", ""):
-        assert f"X-Verified-Sub: {claims_b['sub']}" in r_ok.text
-        assert f"X-Verified-Azp: {claims_b['azp']}" in r_ok.text
-        assert "forged-admin-sub" not in r_ok.text
-        assert "X-Access-Token" not in r_ok.text
 
     # Unauthenticated -> 401
     assert httpx.get(url, timeout=timeout).status_code == 401
@@ -481,12 +476,6 @@ def test_shipping_apisix_parameter_route_matching(
         headers={"Authorization": f"Bearer {bob_delete}"},
         timeout=timeout,
     ).status_code == 404
-    if "text/plain" in r_triage.headers.get("content-type", ""):
-        assert httpx.delete(
-            f"{apisix_base_url}/api/v1/tickets/T-005",
-            headers={"Authorization": f"Bearer {bob_delete}"},
-            timeout=timeout,
-        ).status_code == 200
 
     # POST /api/v1/admin/reset -> tickets:admin_reset
     assert httpx.post(
@@ -499,6 +488,54 @@ def test_shipping_apisix_parameter_route_matching(
         headers={"Authorization": f"Bearer {lab_tok}"},
         timeout=timeout,
     ).status_code not in (401, 403, 404)
+
+
+@pytest.mark.skipif(
+    os.getenv("CONFORMANCE_WHOAMI_STUB") != "1",
+    reason="Requires whoami echo stub (tests/integration/compose.conformance.yml)",
+)
+def test_shipping_apisix_whoami_header_stripping_and_delete_route(
+    app_cfg: AppConfig,
+    client_secrets: dict[str, str],
+    apisix_base_url: str,
+    ephemeral_user: Callable[[str, str | None], str],
+) -> None:
+    """Unconditionally verify APISIX header stripping and DELETE routing against the whoami stub."""
+    uname = ephemeral_user("conf_whoami", "support_manager")
+    toks = mint_chain(app_cfg, client_secrets, uname, op_scope="tickets:read_all")
+    claims_b = decode_unverified(toks["tok_b"])
+    timeout = float(app_cfg.timeouts.http_seconds)
+
+    r_ok = httpx.get(
+        f"{apisix_base_url}/api/v1/tickets",
+        headers={
+            "Authorization": f"Bearer {toks['tok_b']}",
+            "X-Verified-Sub": "forged-admin-sub",
+            "X-Verified-Azp": "web-app",
+            "X-RateLimit-Key": "forged:key",
+        },
+        timeout=timeout,
+    )
+    assert r_ok.status_code == 200
+    assert "text/plain" in r_ok.headers.get("content-type", "")
+    assert f"X-Verified-Sub: {claims_b['sub']}" in r_ok.text
+    assert f"X-Verified-Azp: {claims_b['azp']}" in r_ok.text
+    assert "forged-admin-sub" not in r_ok.text
+    assert "X-Access-Token" not in r_ok.text
+
+    bob_tok = headless_pkce_login(
+        app_cfg, client_secrets["web-app"], "bob", client_secrets["user_password"]
+    )["access_token"]
+    bob_delete = _exchange_or_assert(
+        app_cfg, client_secrets, "web-app", bob_tok, "tickets-api", "aud-tickets-api tickets:delete"
+    )
+    r_del = httpx.delete(
+        f"{apisix_base_url}/api/v1/tickets/T-005",
+        headers={"Authorization": f"Bearer {bob_delete}"},
+        timeout=timeout,
+    )
+    assert r_del.status_code == 200
+    assert "text/plain" in r_del.headers.get("content-type", "")
 
 
 def test_shipping_apisix_shared_group_rate_limit_sub_azp(

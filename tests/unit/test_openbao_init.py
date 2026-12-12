@@ -178,6 +178,8 @@ def test_cli_main_fails_fast_on_missing_env_and_uses_explicit_cli_flags(
 
     seen_urls: dict[str, str] = {}
 
+    seen_kc_args: dict[str, Any] = {}
+
     class StubBao(FakeOpenBaoAdminClient):
         def __init__(self, base_url: str, root_token: str, timeout_seconds: float) -> None:
             super().__init__()
@@ -191,10 +193,20 @@ def test_cli_main_fails_fast_on_missing_env_and_uses_explicit_cli_flags(
 
     class StubKc(FakeKeycloakAdminSyncClient):
         def __init__(
-            self, base_url: str, realm: str, admin_password: str, timeout_seconds: float
+            self,
+            base_url: str,
+            realm: str,
+            admin_password: str,
+            timeout_seconds: float,
+            admin_realm: str,
+            admin_client_id: str,
+            admin_username: str,
         ) -> None:
             super().__init__()
             seen_urls["keycloak_url"] = base_url
+            seen_kc_args["admin_realm"] = admin_realm
+            seen_kc_args["admin_client_id"] = admin_client_id
+            seen_kc_args["admin_username"] = admin_username
 
         def __enter__(self) -> StubKc:
             return self
@@ -226,31 +238,28 @@ def test_cli_main_fails_fast_on_missing_env_and_uses_explicit_cli_flags(
         "openbao_url": "http://127.0.0.1:8200",
         "keycloak_url": "http://127.0.0.1:8080",
     }
+    cfg = load_config(profile="test")
+    assert seen_kc_args == {
+        "admin_realm": cfg.services.keycloak.admin_realm,
+        "admin_client_id": cfg.services.keycloak.admin_client_id,
+        "admin_username": cfg.services.keycloak.admin_username,
+    }
     assert (secrets_dir / "tester" / "approle.json").exists()
 
-    exec_calls: list[tuple[str, list[str], dict[str, str]]] = []
 
-    def _fake_execvpe(file: str, argv_list: list[str], env_map: dict[str, str]) -> None:
-        exec_calls.append((file, argv_list, dict(env_map)))
+def test_sync_keycloak_secrets_fails_fast_on_malformed_kv_v2_shape(tmp_path: Path) -> None:
+    cfg = load_config(profile="default")
+    bao = FakeOpenBaoAdminClient()
+    kc = FakeKeycloakAdminSyncClient()
+    # Flat payload lacking nested KV v2 data.data must raise ValueError instead of regenerating
+    bao.write("secret/data/keycloak/clients/web-app", {"client_secret": "flat-malformed"})
 
-    monkeypatch.setattr(os, "execvpe", _fake_execvpe)
-    ready_file = tmp_path / "openbao-init.ready"
-    rc_hold = main(
-        [
-            "--profile",
-            "test",
-            "--openbao-url",
-            "http://127.0.0.1:8200",
-            "--keycloak-url",
-            "http://127.0.0.1:8080",
-            "--secrets-dir",
-            str(secrets_dir),
-            "--hold-ready-file",
-            str(ready_file),
-        ]
-    )
-    assert rc_hold == 0
-    assert ready_file.read_text(encoding="utf-8") == "ready\n"
-    assert len(exec_calls) == 1
-    assert exec_calls[0][2] == {}
-    assert "signal.pause()" in " ".join(exec_calls[0][1])
+    with pytest.raises(ValueError, match="KV v2 read response shape"):
+        provision_all(
+            openbao=bao,
+            keycloak=kc,
+            cfg=cfg,
+            postgres_password=secrets.token_urlsafe(16),
+            demo_user_password=secrets.token_urlsafe(16),
+            secrets_dir=tmp_path / "secrets",
+        )

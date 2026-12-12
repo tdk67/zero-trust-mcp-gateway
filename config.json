@@ -9,9 +9,20 @@
     "tickets_mcp_mutable": { "host": "tickets-mcp-mutable", "port": 8003 },
     "tickets_api": { "host": "tickets-api", "port": 8001 },
     "apisix": { "host": "apisix", "port": 9080 },
-    "keycloak": { "host": "keycloak", "port": 8080 },
+    "keycloak": {
+      "host": "keycloak",
+      "port": 8080,
+      "admin_realm": "master",
+      "admin_client_id": "admin-cli",
+      "admin_username": "admin"
+    },
     "openbao": { "host": "openbao", "port": 8200 },
-    "postgres": { "host": "postgres", "port": 5432 },
+    "postgres": {
+      "host": "postgres",
+      "port": 5432,
+      "bootstrap_user": "postgres",
+      "sslmode": "disable"
+    },
     "mailpit_smtp": { "host": "mailpit", "port": 1025 },
     "mailpit_http": { "host": "mailpit", "port": 8025 }
   },

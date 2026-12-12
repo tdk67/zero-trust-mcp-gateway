@@ -43,6 +43,11 @@ def test_default_config_loads_with_security_invariants() -> None:
     assert cfg.openbao.approle_token_period_seconds == 180
     assert cfg.openbao.secret_id_wrap_ttl_seconds >= cfg.timeouts.startup_seconds
     assert cfg.openbao.secrets_dir == "/run/openbao-secrets"
+    assert cfg.services.keycloak.admin_realm == "master"
+    assert cfg.services.keycloak.admin_client_id == "admin-cli"
+    assert cfg.services.keycloak.admin_username == "admin"
+    assert cfg.services.postgres.bootstrap_user == "postgres"
+    assert cfg.services.postgres.sslmode == "disable"
 
     assert "lab-admin" not in cfg.active_clients()
     assert "test-short-ttl" not in cfg.active_clients()
@@ -195,6 +200,21 @@ def test_lab_only_reference_consistency_and_apisix_uri_invariants(tmp_path: Path
     with pytest.raises(ValidationError, match="secret_id_wrap_ttl_seconds"):
         load_config(config_path=p7)
 
+    # Probe 8 (L-2): missing services.postgres.bootstrap_user or services.keycloak.admin_realm fails fast
+    r8 = _raw_default_config()
+    del r8["services"]["postgres"]["bootstrap_user"]
+    p8 = tmp_path / "missing_pg_user.json"
+    p8.write_text(json.dumps(r8), encoding="utf-8")
+    with pytest.raises(ValidationError):
+        load_config(config_path=p8)
+
+    r9 = _raw_default_config()
+    del r9["services"]["keycloak"]["admin_realm"]
+    p9 = tmp_path / "missing_kc_admin_realm.json"
+    p9.write_text(json.dumps(r9), encoding="utf-8")
+    with pytest.raises(ValidationError):
+        load_config(config_path=p9)
+
 
 def test_unknown_profile_raises_value_error() -> None:
     with pytest.raises(ValueError, match="Unknown configuration profile"):
@@ -289,6 +309,9 @@ def test_all_10_hexagonal_ports_dtos_and_clocks() -> None:
 
     cfg = load_config(profile="test")
     hs = HarnessSettings.from_app_config(cfg)
+    assert hs.admin_realm == cfg.services.keycloak.admin_realm
+    assert hs.admin_client_id == cfg.services.keycloak.admin_client_id
+    assert hs.admin_username == cfg.services.keycloak.admin_username
     assert hs.mailpit_api_url == cfg.testing.mailpit_front_url
     assert hs.mailpit_http_seconds == cfg.testing.mailpit_http_seconds
     assert hs.mailpit_poll_attempts == cfg.testing.mailpit_poll_attempts

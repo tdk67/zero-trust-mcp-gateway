@@ -1,4 +1,8 @@
 services:
+  postgres:
+    environment:
+      APP_PROFILE: test
+
   keycloak:
     volumes: !override
       - ./infra/keycloak/realm-export.test.json:/opt/keycloak/data/import/realm-export.test.json:ro

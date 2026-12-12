@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import socket
 import threading
 from pathlib import Path
@@ -42,8 +43,10 @@ def _free_port() -> int:
 
 
 def test_compose_12_networks_ports_tmpfs_and_ordering() -> None:
+    cfg = load_config(profile="default")
     base = _load_yaml(ROOT_DIR / "docker-compose.yml")
     test_overlay = _load_yaml(ROOT_DIR / "docker-compose.test.yml")
+    conformance_overlay = _load_yaml(ROOT_DIR / "tests" / "integration" / "compose.conformance.yml")
 
     expected_networks = {
         "edge": False,
@@ -94,6 +97,25 @@ def test_compose_12_networks_ports_tmpfs_and_ordering() -> None:
     for sname, exp_nets in expected_service_nets.items():
         assert set(services[sname]["networks"]) == exp_nets, f"Network mismatch for {sname}"
 
+    # H-1: postgres uses ephemeral tmpfs (no persistent pg_data volume) and profile markers
+    volumes = base["volumes"]
+    assert "pg_data" not in volumes
+    assert any("/var/lib/postgresql/data" in t for t in services["postgres"]["tmpfs"])
+    assert services["postgres"]["environment"]["APP_PROFILE"] == "default"
+    assert test_overlay["services"]["postgres"]["environment"]["APP_PROFILE"] == "test"
+
+    # L-2: Compose DB bootstrap username and Keycloak bootstrap admin username match config.json
+    assert services["postgres"]["environment"]["POSTGRES_USER"] == cfg.services.postgres.bootstrap_user
+    assert any(
+        f"-U {cfg.services.postgres.bootstrap_user}" in part
+        for part in services["postgres"]["healthcheck"]["test"]
+    )
+    assert services["keycloak"]["environment"]["KC_DB_USERNAME"] == cfg.services.postgres.bootstrap_user
+    assert (
+        services["keycloak"]["environment"]["KC_BOOTSTRAP_ADMIN_USERNAME"]
+        == cfg.services.keycloak.admin_username
+    )
+
     # 6 per-service tmpfs volumes aligned with UID/GID 1000
     tmpfs_vols = {
         "secrets_web_bff": "web-bff",
@@ -103,7 +125,6 @@ def test_compose_12_networks_ports_tmpfs_and_ordering() -> None:
         "secrets_tickets_api": "tickets-api",
         "secrets_tester": "tester",
     }
-    volumes = base["volumes"]
     for vol_name, svc_name in tmpfs_vols.items():
         opts = volumes[vol_name]["driver_opts"]
         assert opts["type"] == "tmpfs"
@@ -112,23 +133,54 @@ def test_compose_12_networks_ports_tmpfs_and_ordering() -> None:
         assert "gid=1000" in opts["o"]
         assert services[svc_name]["volumes"] == [f"{vol_name}:/run/openbao-secrets:ro"]
 
-    # tester holds zero bootstrap superuser/root secrets
+    # M-3 + L-3: env-less secrets-holder builds runtime image once and pins tmpfs mounts (:ro);
+    # openbao-init runs as a true one-shot and exits 0.
+    holder = services["secrets-holder"]
+    assert holder["image"] == "ztmcp-python:local"
+    assert holder["build"]["target"] == "runtime"
+    assert holder["network_mode"] == "none"
+    assert "networks" not in holder
+    assert "environment" not in holder
+    assert set(holder["volumes"]) == {
+        f"{vol_name}:/run/openbao-secrets/{svc_name}:ro"
+        for vol_name, svc_name in tmpfs_vols.items()
+    }
+
+    init_svc = services["openbao-init"]
+    assert init_svc["image"] == "ztmcp-python:local"
+    assert "build" not in init_svc
+    assert init_svc["restart"] == "no"
+    assert "healthcheck" not in init_svc
+    assert "--hold-ready-file" not in init_svc["command"]
+    assert init_svc["depends_on"]["secrets-holder"]["condition"] == "service_started"
+    assert init_svc["depends_on"]["keycloak"]["condition"] == "service_healthy"
+    assert init_svc["networks"] == ["idp-edge"]
+
+    # tester holds zero bootstrap superuser/root secrets and builds tester target separately
     tester_env = services["tester"]["environment"]
     assert "POSTGRES_PASSWORD" not in tester_env
     assert "OPENBAO_ROOT_TOKEN" not in tester_env
     assert "test" in services["tester"]["profiles"]
     assert "test" in services["tickets-mcp-mutable"]["profiles"]
+    assert services["tester"]["image"] == "ztmcp-python-tester:local"
+    assert services["tester"]["build"]["target"] == "tester"
 
-    # Startup ordering: openbao-init after keycloak healthy; holds tmpfs mounts via ready healthcheck
-    assert "--hold-ready-file" in services["openbao-init"]["command"]
-    assert "healthcheck" in services["openbao-init"]
-    assert services["openbao-init"]["depends_on"]["keycloak"]["condition"] == "service_healthy"
-    for svc_name in ("tickets-api", "tickets-mcp-server", "mcp-gateway", "ai-agent", "web-bff", "tester"):
-        assert services[svc_name]["depends_on"]["openbao-init"]["condition"] == "service_healthy"
-    for svc_name in ("tickets-api", "tickets-mcp-server", "mcp-gateway", "ai-agent", "web-bff"):
+    runtime_services = (
+        "tickets-api",
+        "tickets-mcp-server",
+        "tickets-mcp-mutable",
+        "mcp-gateway",
+        "ai-agent",
+        "web-bff",
+    )
+    for svc_name in runtime_services:
+        assert services[svc_name]["image"] == "ztmcp-python:local"
+        assert "build" not in services[svc_name]
         assert services[svc_name]["environment"]["APP_PROFILE"] == "default"
+    for svc_name in (*runtime_services, "tester"):
+        assert services[svc_name]["depends_on"]["openbao-init"]["condition"] == "service_completed_successfully"
 
-    # Default vs test overlay mounts & profiles
+    # Default vs test overlay mounts & profiles + M-4 conformance marker
     assert services["keycloak"]["build"]["dockerfile"] == "infra/docker/Dockerfile.keycloak"
     assert "--optimized" in services["keycloak"]["command"]
     assert any("realm-export.json" in v for v in services["keycloak"]["volumes"])
@@ -136,6 +188,31 @@ def test_compose_12_networks_ports_tmpfs_and_ordering() -> None:
     assert any("realm-export.test.json" in v for v in test_overlay["services"]["keycloak"]["volumes"])
     assert any("apisix.test.yaml" in v for v in test_overlay["services"]["apisix"]["volumes"])
     assert test_overlay["services"]["openbao-init"]["environment"]["APP_PROFILE"] == "test"
+    assert conformance_overlay["services"]["tester"]["environment"]["CONFORMANCE_WHOAMI_STUB"] == "1"
+    assert (
+        conformance_overlay["services"]["tickets-api"]["depends_on"]["openbao-init"]["condition"]
+        == "service_completed_successfully"
+    )
+
+
+def test_compose_secret_interpolations_fail_fast() -> None:
+    """Verify M-1: every ${VAR} interpolation across Compose files uses :? fail-fast syntax."""
+    compose_files = (
+        ROOT_DIR / "docker-compose.yml",
+        ROOT_DIR / "docker-compose.test.yml",
+        ROOT_DIR / "tests" / "integration" / "compose.conformance.yml",
+    )
+    pattern = re.compile(r"\$\{([^}]+)\}")
+    total_interpolations = 0
+    for path in compose_files:
+        text = path.read_text(encoding="utf-8")
+        for match in pattern.finditer(text):
+            total_interpolations += 1
+            expr = match.group(1)
+            assert ":?" in expr, f"Unsafe Compose interpolation without :? in {path.name}: ${{{expr}}}"
+            _, err_msg = expr.split(":?", 1)
+            assert err_msg.strip(), f"Empty error message in :? interpolation in {path.name}: ${{{expr}}}"
+    assert total_interpolations >= 6
 
 
 def test_build_forward_targets_and_live_tcp_forwarder() -> None:

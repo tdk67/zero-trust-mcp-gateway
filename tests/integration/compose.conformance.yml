@@ -3,7 +3,11 @@ services:
   tickets-api:
     image: traefik/whoami:v1.10
     command: ["--port", "8001"]
-    build: !reset null
-    depends_on: !reset {}
+    depends_on: !override
+      openbao-init:
+        condition: service_completed_successfully
     volumes: !reset []
     environment: !reset {}
+  tester:
+    environment:
+      CONFORMANCE_WHOAMI_STUB: "1"
