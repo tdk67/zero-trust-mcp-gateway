@@ -28,6 +28,9 @@
 │   ├── keycloak/ (realm-export.json, realm-export.test.json)
 │   └── apisix/ (config.yaml, apisix.yaml, apisix.test.yaml)
 ├── migrations/
+│   ├── __init__.py
+│   ├── base_env.py
+│   ├── runner.py
 │   ├── tickets/
 │   ├── gateway/
 │   └── audit/
@@ -42,7 +45,7 @@
     ├── support/ (oidc_harness.py, clocks.py, probe.py, tester_entrypoint.py)
     ├── spikes/ (compose.spike.yml, apisix-config.yaml, render_spike_configs.py, spike_config.json, conftest.py, test_spike_0a_keycloak.py, test_spike_0b_apisix.py)
     ├── unit/ (test_config.py, test_infra_generator.py, test_openbao_roles.py, test_openbao_init.py, test_compose_and_forwarder.py, test_jwt_auth.py, test_openbao_client.py, test_audit_client.py, test_tickets_service.py, test_mcp_server.py, test_policy_rules.py, test_pii_and_pins.py, test_hitl_state.py, test_agent_adapters.py, test_web_bff.py)
-    └── integration/ (conftest.py, test_harness_smoke.py, test_realm_conformance.py, test_walking_skeleton.py, test_auth_and_crud.py, test_at1_*.py, test_at2_*.py, test_at3_*.py, test_at4_*.py, test_at5_*.py, test_at6_*.py, test_at7_*.py, test_ui_inspector.py, test_nfr_suite.py)
+    └── integration/ (conftest.py, test_harness_smoke.py, test_realm_conformance.py, test_shared_adapters_contract.py, test_migrations_and_audit.py, test_walking_skeleton.py, test_auth_and_crud.py, test_at1_*.py, test_at2_*.py, test_at3_*.py, test_at4_*.py, test_at5_*.py, test_at6_*.py, test_at7_*.py, test_ui_inspector.py, test_nfr_suite.py)
 ```
 
 ---
@@ -174,12 +177,12 @@ flowchart TD
 - **Definition of Done:** Shared auth and dynamic-secrets adapters pass unit and live contract tests.
 
 #### `T-03b` — Shared `audit_client.py` (Fail-Closed `503`, HMAC) & Alembic Migrations (`tickets`, `gateway`, `audit`)
-- **Estimate:** `3.5h`
+- **Estimate:** `3.5h` *(Complete — `96` unit tests + `16/16` live integration tests passing in `tests/integration/RESULTS.md`)*
 - **Dependencies:** `T-02c`
 - **Traces To:** `FR-9, NFR-5, NFR-6` / `DESIGN §1 (ADR-5, ADR-9), §3.5, §5.1–5.2, §7.2`
-- **Scope:** `src/shared/audit_client.py`, `migrations/tickets/`, `migrations/gateway/`, `migrations/audit/`, `tests/unit/test_audit_client.py`
+- **Scope:** `src/shared/audit_client.py`, `migrations/base_env.py`, `migrations/runner.py`, `migrations/tickets/`, `migrations/gateway/`, `migrations/audit/`, `tests/unit/test_audit_client.py`, `tests/integration/test_migrations_and_audit.py`
 - **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_audit_client.py` fails (`exit != 0`).
-- **Post-Task Verification:** `uv run pytest tests/unit/test_audit_client.py -v` passes (`exit 0`, verifying `token_summary`, HMAC-SHA256 arg digest, `lab_run_id`, and fail-closed `503` on DB error); Alembic `env.py` executes `SET ROLE <db>_owner` and upgrades all 3 DBs (`tickets` incl. `consumed_hitl_jtis`, `gateway`, `audit` keeping `audit_events` strictly `INSERT`-only for `audit_writer` while granting `SELECT` on `lab_epochs` only if required) cleanly (`exit 0`); integration check verifies `pg_tables.tableowner == '<db>_owner'` and `information_schema.role_table_grants` / `has_table_privilege` for `audit_writer` (no `SELECT`/`UPDATE`/`DELETE`/`TRUNCATE` on `audit_events`) and `audit_reader` (`SELECT` only).
+- **Post-Task Verification:** `uv run pytest tests/unit/test_audit_client.py -v` passes (`exit 0`, verifying `token_summary`, HMAC-SHA256 arg digest, `lab_run_id`, and fail-closed `503` on DB error); `python -m migrations.runner` executes `SET ROLE <db>_owner` and upgrades all 3 DBs (`tickets` incl. `consumed_hitl_jtis`, `gateway`, `audit` keeping `audit_events` strictly `INSERT`-only for `audit_writer` while granting `SELECT` on `lab_epochs` only) idempotently (`exit 0`); live integration check (`tests/integration/test_migrations_and_audit.py`) verifies `pg_tables.tableowner == '<db>_owner'`, `information_schema.role_table_grants` / `has_table_privilege` for `audit_writer` (no `SELECT`/`UPDATE`/`DELETE`/`TRUNCATE` on `audit_events`) and `audit_reader` (`SELECT` only), live `InsufficientPrivilegeError` enforcement, and `AuditClient` round trip + pool hot-swap.
 - **Definition of Done:** Audit writer/reader, Alembic table ownership, and live PostgreSQL privileges verified.
 
 #### `T-04` — `tickets-api` Layered Service, Dynamic DB Pool, Seed (`T-001`–`T-005`) & Lab Reset

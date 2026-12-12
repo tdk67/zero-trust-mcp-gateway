@@ -53,3 +53,24 @@ docker compose -p ztreview08 -f docker-compose.yml -f docker-compose.test.yml -f
 ```
 
 - **Result:** **14 passed, 0 failed** in `16.21s` (`12` conformance tests + `test_live_jwt_auth_adapter_verify_and_exchange` + `test_live_openbao_client_unwrap_login_renew_db_and_transit` verifying real Keycloak 26.2.5 Hop 1 exchange + JWKS encryption/signing key filtering + `roles ∩ scopes`, and real OpenBao 2.1.0 `sys/wrapping/unwrap`, AppRole login, `renew-self`/`lookup-self`, KV v2 read, dynamic PostgreSQL `SELECT 1`, Transit public-key PEM retrieval, and `sys/leases/revoke`).
+
+---
+
+## T-03a Remediation (`review_09`) & T-03b Live Verification (Alembic + PostgreSQL Privileges + `AuditClient`)
+
+**Recorded:** 2026-12-12
+
+```bash
+docker compose -p ztt03b -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml up -d --wait postgres mailpit keycloak openbao secrets-holder openbao-init tickets-api apisix
+(set -a && source <(tr -d "\r" < .env) && set +a && \
+  docker compose -p ztt03b -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml run --rm --no-deps --entrypoint= -e POSTGRES_PASSWORD -e APP_PROFILE=test tester uv run python -m migrations.runner && \
+  docker compose -p ztt03b -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml run --rm --no-deps --entrypoint= -e POSTGRES_PASSWORD -e APP_PROFILE=test tester uv run python -m migrations.runner)
+docker compose -p ztt03b -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml run --rm tester uv run pytest tests/integration/test_harness_smoke.py tests/integration/test_realm_conformance.py tests/integration/test_shared_adapters_contract.py tests/integration/test_migrations_and_audit.py -v
+docker compose -p ztt03b -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml down -v
+```
+
+- **Migrations:** Both runs of `python -m migrations.runner` exited `0` (`Alembic upgrade complete (profile=test, revision=head, databases=tickets,gateway,audit)`), proving clean DDL + idempotency across `tickets`, `gateway`, and `audit`.
+- **Integration Suite Result:** **16 passed, 0 failed** in `24.42s`:
+  - `12` T-02c shipping-realm & APISIX conformance tests;
+  - `2` T-03a live contract tests, now including **live OpenBao 2.1.0 Transit ES256 `sign_hitl_jws` -> `get_transit_public_keys` -> `verify_hitl_jws` round trip**;
+  - `2` T-03b live DB & audit tests verifying `pg_tables.tableowner == '<db>_owner'` across all 3 DBs, zero runtime access on `alembic_version`, `information_schema.role_table_grants` + `has_table_privilege` (`audit_writer` strictly `INSERT`-only on `audit_events` + `INSERT`/`SELECT` on `lab_epochs`; `audit_reader` `SELECT`-only), runtime `asyncpg.InsufficientPrivilegeError` denials, and `AuditClient` append/query/HMAC/`token_summary`/`lab_run_id` epoch isolation + `AsyncpgAuditPool.swap_lease()` rotation.
