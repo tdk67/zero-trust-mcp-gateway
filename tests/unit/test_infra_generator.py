@@ -15,7 +15,6 @@ from scripts.generate_infra import (
     APISIX_DIR,
     KC_DIR,
     build_apisix_config,
-    build_apisix_yaml,
     build_realm_export,
     generate_all,
 )

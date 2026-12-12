@@ -94,7 +94,7 @@ def ensure_spike_stack_ready(spike_cfg: dict[str, Any]) -> None:
 
 
 @pytest.fixture(scope="session")
-def kc_admin(spike_cfg: dict[str, Any], ensure_spike_stack_ready: None) -> KeycloakAdminClient:
+def kc_admin(spike_cfg: dict[str, Any], ensure_spike_stack_ready: None) -> KeycloakAdminClient:  # noqa: ARG001
     return KeycloakAdminClient(spike_cfg)
 
 

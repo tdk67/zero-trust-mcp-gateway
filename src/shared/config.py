@@ -32,9 +32,17 @@ class KeycloakServiceEndpoint(ServiceEndpoint):
     admin_username: NonEmptyStr
 
 
+class PostgresDatabasesConfig(_StrictModel):
+    keycloak: NonEmptyStr
+    tickets: NonEmptyStr
+    gateway: NonEmptyStr
+    audit: NonEmptyStr
+
+
 class PostgresServiceEndpoint(ServiceEndpoint):
     bootstrap_user: NonEmptyStr
     sslmode: Literal["disable", "allow", "prefer", "require", "verify-ca", "verify-full"]
+    databases: PostgresDatabasesConfig
 
 
 class ServicesConfig(_StrictModel):
@@ -99,7 +107,9 @@ class OidcConfig(_StrictModel):
     claims_scope_name: NonEmptyStr
     realm_access_token_lifespan_seconds: int = Field(ge=1, le=3600)
     jwt_leeway_seconds: int = Field(ge=0, le=120)
+    jwt_algorithms: list[NonEmptyStr] = Field(min_length=1)
     jwks_cache_ttl_seconds: int = Field(ge=1, le=3600)
+    jwks_min_refresh_interval_seconds: int = Field(ge=1, le=300)
     roles: list[NonEmptyStr]
     lab_roles: list[NonEmptyStr]
     cache_safety_margin_seconds: int = Field(ge=0, le=120)
@@ -180,6 +190,14 @@ class SessionConfig(_StrictModel):
     csrf_header_value: NonEmptyStr
 
 
+class OpenBaoDbRolesConfig(_StrictModel):
+    tickets_api: NonEmptyStr
+    gateway: NonEmptyStr
+    audit_writer_gateway: NonEmptyStr
+    audit_writer_tickets: NonEmptyStr
+    audit_reader_inspector: NonEmptyStr
+
+
 class OpenBaoConfig(_StrictModel):
     url: NonEmptyStr
     secrets_dir: NonEmptyStr
@@ -191,9 +209,15 @@ class OpenBaoConfig(_StrictModel):
     keycloak_clients_kv_prefix: NonEmptyStr
     secret_id_wrap_ttl_seconds: int = Field(ge=10, le=300)
     approle_token_period_seconds: int = Field(ge=10, le=300)
+    token_renew_fraction: float = Field(gt=0.0, lt=1.0)
+    db_lease_rotate_fraction: float = Field(gt=0.0, lt=1.0)
+    renew_retry_seconds: int = Field(ge=1, le=60)
+    maintenance_min_interval_seconds: float = Field(gt=0.0, le=60.0)
+    transit_key_cache_ttl_seconds: int = Field(ge=1, le=3600)
     db_default_ttl_seconds: int = Field(ge=10, le=300)
     db_max_ttl_seconds: int = Field(ge=10, le=300)
     db_pool_max_lifetime_seconds: int = Field(ge=10, le=300)
+    db_roles: OpenBaoDbRolesConfig
 
 
 class TestingConfig(_StrictModel):
@@ -271,6 +295,9 @@ class AppConfig(_StrictModel):
 
     @model_validator(mode="after")
     def _validate_security_invariants(self) -> AppConfig:
+        if any(alg.lower() == "none" for alg in self.oidc.jwt_algorithms):
+            raise ValueError("oidc.jwt_algorithms must not include 'none'")
+
         non_cacheable_scopes = (
             "tickets:refund",
             "tickets:delete",
@@ -312,6 +339,10 @@ class AppConfig(_StrictModel):
         if not (10 <= self.openbao.approle_token_period_seconds <= 300):
             raise ValueError(
                 "openbao AppRole periodic token invariant violated: 10 <= approle_token_period_seconds <= 300"
+            )
+        if self.openbao.renew_retry_seconds >= self.openbao.approle_token_period_seconds:
+            raise ValueError(
+                "openbao.renew_retry_seconds must be < openbao.approle_token_period_seconds"
             )
         if self.openbao.secret_id_wrap_ttl_seconds < self.timeouts.startup_seconds:
             raise ValueError(

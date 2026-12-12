@@ -31,6 +31,7 @@ from src.shared.config import (  # noqa: E402
     load_config,
     validate_required_env,
 )
+from src.shared.openbao_shapes import extract_kv_v2_data, extract_transit_key_type  # noqa: E402
 
 
 @runtime_checkable
@@ -167,8 +168,15 @@ SERVICE_ACCESS_SPECS: tuple[ServiceAccessSpec, ...] = (
         approle_name="tester-role",
         policy_name="tester-policy",
         kv_read_all_clients=True,
-        db_roles=("tickets-api-role",),
+        read_audit_hmac=True,
+        db_roles=(
+            "tickets-api-role",
+            "gateway-role",
+            "audit-writer-gateway-role",
+            "audit-reader-inspector-role",
+        ),
         transit_read=True,
+        transit_sign=True,
         can_manage_leases=True,
         wrap_secret_id=False,
         single_use_secret_id=False,
@@ -533,30 +541,6 @@ def _ensure_auth(client: OpenBaoAdminPort, auth_path: str, auth_type: str) -> No
         client.enable_auth(auth_path, auth_type)
 
 
-def _extract_kv_v2_data(doc: dict[str, Any] | None) -> dict[str, Any] | None:
-    if doc is None:
-        return None
-    if not isinstance(doc, dict):
-        raise ValueError("Unexpected OpenBao KV v2 read response shape: missing 'data.data' object")
-    inner = doc.get("data")
-    if not isinstance(inner, dict):
-        raise ValueError("Unexpected OpenBao KV v2 read response shape: missing 'data.data' object")
-    nested = inner.get("data")
-    if not isinstance(nested, dict):
-        raise ValueError("Unexpected OpenBao KV v2 read response shape: missing 'data.data' object")
-    return nested
-
-
-def _extract_transit_type(doc: dict[str, Any]) -> str:
-    if not isinstance(doc, dict):
-        raise ValueError("Unexpected OpenBao Transit key response shape: missing 'data.type' string")
-    inner = doc.get("data")
-    key_type = inner.get("type") if isinstance(inner, dict) else None
-    if not isinstance(key_type, str) or not key_type:
-        raise ValueError("Unexpected OpenBao Transit key response shape: missing 'data.type' string")
-    return key_type
-
-
 def provision_openbao_core(
     client: OpenBaoAdminPort,
     cfg: AppConfig,
@@ -577,7 +561,7 @@ def provision_openbao_core(
     transit_path = f"{tr}/keys/{cfg.hitl.transit_key_name}"
     existing_transit = client.read(transit_path)
     if existing_transit is not None:
-        existing_type = _extract_transit_type(existing_transit)
+        existing_type = extract_transit_key_type(existing_transit)
         if existing_type != cfg.hitl.transit_key_type:
             raise ValueError(
                 f"Existing Transit key {cfg.hitl.transit_key_name!r} has type {existing_type!r}, "
@@ -622,7 +606,7 @@ def sync_keycloak_secrets(
         if not isinstance(ccfg, ConfidentialOidcClientConfig):
             continue
         kv_path = f"{kv}/data/{kc_prefix}/{client_id}"
-        existing_data = _extract_kv_v2_data(openbao.read(kv_path))
+        existing_data = extract_kv_v2_data(openbao.read(kv_path))
         secret = existing_data.get("client_secret") if existing_data else None
         if not isinstance(secret, str) or not secret:
             secret = secrets.token_urlsafe(32)

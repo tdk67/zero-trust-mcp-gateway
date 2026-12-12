@@ -35,6 +35,8 @@ def test_default_config_loads_with_security_invariants() -> None:
     cfg = load_config()
     assert cfg.profile == "default"
     assert cfg.lab_mode is False
+    assert cfg.oidc.jwt_algorithms == ["RS256"]
+    assert cfg.oidc.jwks_min_refresh_interval_seconds == 30
     assert cfg.oidc.scopes["tickets:refund"].cacheable is False
     assert cfg.mcp_gateway.prm_resource_uri == "http://mcp-gateway:8000/mcp"
     assert cfg.hitl.approval_ttl_seconds == 300
@@ -48,6 +50,13 @@ def test_default_config_loads_with_security_invariants() -> None:
     assert cfg.services.keycloak.admin_username == "admin"
     assert cfg.services.postgres.bootstrap_user == "postgres"
     assert cfg.services.postgres.sslmode == "disable"
+    assert cfg.services.postgres.databases.tickets == "tickets"
+    assert cfg.services.postgres.databases.gateway == "gateway"
+    assert cfg.services.postgres.databases.audit == "audit"
+    assert cfg.openbao.token_renew_fraction == 0.5
+    assert cfg.openbao.db_lease_rotate_fraction == 0.75
+    assert cfg.openbao.renew_retry_seconds == 5
+    assert cfg.openbao.db_roles.tickets_api == "tickets-api-role"
 
     assert "lab-admin" not in cfg.active_clients()
     assert "test-short-ttl" not in cfg.active_clients()
@@ -214,6 +223,42 @@ def test_lab_only_reference_consistency_and_apisix_uri_invariants(tmp_path: Path
     p9.write_text(json.dumps(r9), encoding="utf-8")
     with pytest.raises(ValidationError):
         load_config(config_path=p9)
+
+    r10 = _raw_default_config()
+    del r10["oidc"]["jwt_algorithms"]
+    p10 = tmp_path / "missing_jwt_algorithms.json"
+    p10.write_text(json.dumps(r10), encoding="utf-8")
+    with pytest.raises(ValidationError):
+        load_config(config_path=p10)
+
+    r11 = _raw_default_config()
+    r11["oidc"]["jwt_algorithms"] = ["RS256", "none"]
+    p11 = tmp_path / "none_jwt_algorithm.json"
+    p11.write_text(json.dumps(r11), encoding="utf-8")
+    with pytest.raises(ValidationError, match="none"):
+        load_config(config_path=p11)
+
+    r12 = _raw_default_config()
+    del r12["oidc"]["jwks_min_refresh_interval_seconds"]
+    p12 = tmp_path / "missing_jwks_min_refresh.json"
+    p12.write_text(json.dumps(r12), encoding="utf-8")
+    with pytest.raises(ValidationError):
+        load_config(config_path=p12)
+
+    r13 = _raw_default_config()
+    del r13["openbao"]["renew_retry_seconds"]
+    p13 = tmp_path / "missing_renew_retry.json"
+    p13.write_text(json.dumps(r13), encoding="utf-8")
+    with pytest.raises(ValidationError):
+        load_config(config_path=p13)
+
+    r14 = _raw_default_config()
+    r14["openbao"]["renew_retry_seconds"] = 30
+    r14["openbao"]["approle_token_period_seconds"] = 20
+    p14 = tmp_path / "bad_renew_retry_bound.json"
+    p14.write_text(json.dumps(r14), encoding="utf-8")
+    with pytest.raises(ValidationError, match="renew_retry_seconds"):
+        load_config(config_path=p14)
 
 
 def test_unknown_profile_raises_value_error() -> None:

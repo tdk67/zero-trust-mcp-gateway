@@ -38,3 +38,18 @@ docker compose -p ztreview07 -f docker-compose.yml -f docker-compose.test.yml -f
 | L-3 Single runtime image | **Passed** | Single `ztmcp-python:local` image + separate `ztmcp-python-tester:local` |
 | `tester` Conformance Run 1 | **12 passed, 0 failed** | `24.14s` (`test_harness_smoke.py` + `test_realm_conformance.py`) |
 | `tester` Conformance Run 2 (repeat on same stack) | **12 passed, 0 failed** | `16.67s` (proves `tmpfs` mounts & reusable `tester-role` persist across runs) |
+
+---
+
+## T-03a Live Contract Verification (`review_08` Follow-up)
+
+**Recorded:** 2026-12-12
+
+```bash
+docker compose -p ztreview08 -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml up -d --build --wait postgres mailpit keycloak openbao secrets-holder openbao-init tickets-api apisix
+docker compose -p ztreview08 -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml build tester
+docker compose -p ztreview08 -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml run --rm tester uv run pytest tests/integration/test_harness_smoke.py tests/integration/test_realm_conformance.py tests/integration/test_shared_adapters_contract.py -v
+docker compose -p ztreview08 -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml down -v
+```
+
+- **Result:** **14 passed, 0 failed** in `16.21s` (`12` conformance tests + `test_live_jwt_auth_adapter_verify_and_exchange` + `test_live_openbao_client_unwrap_login_renew_db_and_transit` verifying real Keycloak 26.2.5 Hop 1 exchange + JWKS encryption/signing key filtering + `roles ∩ scopes`, and real OpenBao 2.1.0 `sys/wrapping/unwrap`, AppRole login, `renew-self`/`lookup-self`, KV v2 read, dynamic PostgreSQL `SELECT 1`, Transit public-key PEM retrieval, and `sys/leases/revoke`).

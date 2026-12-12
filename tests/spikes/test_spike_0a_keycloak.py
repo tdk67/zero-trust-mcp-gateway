@@ -273,9 +273,7 @@ def test_mailpit_self_registration_and_verification(
     spike_cfg: dict[str, Any], spike_secrets: dict[str, str], kc_admin: KeycloakAdminClient
 ) -> None:
     base = spike_cfg["keycloak_front_url"]
-    realm = spike_cfg["realm"]
     client_id = spike_cfg["clients"]["web_app"]
-    redirect_uri = spike_cfg["web_app_redirect_uri"]
     mailpit = spike_cfg["mailpit_api_url"]
     timeouts = spike_cfg["timeouts"]
     http_to = timeouts["http_seconds"]

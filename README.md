@@ -3,7 +3,7 @@
 Enterprise AI agents connected via MCP inherit excessive human privileges, leak upstream tokens across hops, and fall victim to indirect prompt injection when perimeter auth is the only control. `ZeroTrustMCPGateway` is a 100% local, reproducible security engineering lab that enforces 4-hop OAuth 2.1 audience-bound token exchange, an Open-Closed MCP Governance Gateway, dynamic short-lived OpenBao secrets, and isolated PostgreSQL databases behind a thin Customer Support Desk.
 
 > [!NOTE]
-> **Current Milestone:** Phase 0 Spikes (`T-00a`–`T-00b`) and Milestone A Infrastructure (`T-01`–`T-02c`) are complete. The `src/tickets_api`, `src/tickets_mcp_server`, `src/mcp_gateway`, `src/ai_agent`, and `src/web_bff` application modules are not implemented yet (`T-04`–`T-05b-2`), so running bare `docker compose up` starts those containers into immediate exit—use the [T-02c conformance subset](#t-02c-conformance-gate-shipping-realm--apisix) below until `T-05b-2` lands.
+> **Current Milestone:** Phase 0 Spikes (`T-00a`–`T-00b`), Milestone A Infrastructure (`T-01`–`T-02c`), and Shared Auth / OpenBao Adapters (`T-03a`) are complete. The `src/tickets_api`, `src/tickets_mcp_server`, `src/mcp_gateway`, `src/ai_agent`, and `src/web_bff` application modules are not implemented yet (`T-04`–`T-05b-2`), so running bare `docker compose up` starts those containers into immediate exit—use the [T-02c conformance subset](#t-02c-conformance-gate-shipping-realm--apisix) below until `T-05b-2` lands.
 
 ## Current Milestone Status
 
@@ -13,7 +13,8 @@ Enterprise AI agents connected via MCP inherit excessive human privileges, leak 
 | `T-01` – `T-02a` | Fail-fast `config.json` loader, 10 hexagonal ports, `secret_scan.py`, `generate_infra.py` | **Complete** |
 | `T-02b-1` – `T-02b-2` | Postgres multi-DB SQL (`init-dbs.sql`) & OpenBao provisioning / Keycloak sync / `tmpfs` delivery | **Complete** |
 | `T-02c` | 12-network hardened Compose, `secrets-holder`, one-shot `openbao-init`, `tester` conformance gate | **Complete** |
-| `T-03a` – `T-08a` | Shared JWT/OpenBao/Audit clients, Alembic migrations, 5 Python services, Milestone A suite (`AT-1`–`AT-3`) | Planned |
+| `T-03a` | Shared async `JwtAuthAdapter` (JWKS TTL/rate-limit, `ClockPort`, `roles∩scopes`, exchange), `OpenBaoClient` & typed `AuthError`s | **Complete** |
+| `T-03b` – `T-08a` | Shared Audit client, Alembic migrations, 5 Python services, Milestone A suite (`AT-1`–`AT-3`) | Planned |
 | `T-09a` – `T-15` | HITL Transit assertions, tool pinning, PII scan, telemetry, Web UI & Inspector, NFRs (`AT-4`–`AT-7`) | Planned |
 
 ---
@@ -74,7 +75,7 @@ For full ADRs, threat model, and protocol contracts, see [DESIGN.md](./DESIGN.md
 
 ### Step-by-Step Setup
 
-1. Enable repository commit hooks once on a fresh clone (runs `secret_scan.py` and `generate_infra.py --check`):
+1. Enable repository commit hooks once on a fresh clone (runs `secret_scan.py`, `generate_infra.py --check`, and `ruff check`):
 
    ```bash
    git config core.hooksPath .githooks
@@ -103,10 +104,10 @@ For full ADRs, threat model, and protocol contracts, see [DESIGN.md](./DESIGN.md
    | `EXTERNAL_LLM_API_KEY` | Optional (Live external LLM mode only) | Leave empty for deterministic/local runs |
    | `SPIKE_*` (5 keys) | Phase 0 Spikes (`tests/spikes/`) only | Only needed if re-running historical Phase 0 spikes |
 
-   To populate all local lab stack secrets cleanly with CSPRNG values (without printing secrets):
+   To populate missing or blank local lab stack secrets cleanly with CSPRNG values without overwriting existing `.env` keys (such as `EXTERNAL_LLM_API_KEY` or `SPIKE_*`) or printing secrets:
 
    ```bash
-   uv run python -c "import secrets; from pathlib import Path; p=Path('.env'); keys=['POSTGRES_PASSWORD','KEYCLOAK_ADMIN_PASSWORD','OPENBAO_ROOT_TOKEN','BFF_SESSION_SECRET','APISIX_SESSION_SECRET','LAB_DEMO_USER_PASSWORD']; p.write_text('\n'.join(f'{k}={secrets.token_urlsafe(24)}' for k in keys)+'\n')"
+   uv run python -c "import secrets; from pathlib import Path; p=Path('.env'); req={'POSTGRES_PASSWORD','KEYCLOAK_ADMIN_PASSWORD','OPENBAO_ROOT_TOKEN','BFF_SESSION_SECRET','APISIX_SESSION_SECRET','LAB_DEMO_USER_PASSWORD'}; lines=p.read_text(encoding='utf-8').splitlines() if p.exists() else []; out=[]; seen=set(); [out.append(l if '=' not in l or l.split('=',1)[0].strip() not in req or l.split('=',1)[1].strip() else f\"{l.split('=',1)[0].strip()}={secrets.token_urlsafe(24)}\") or seen.add(l.split('=',1)[0].strip()) for l in lines]; [out.append(f'{k}={secrets.token_urlsafe(24)}') for k in sorted(req-seen)]; p.write_text('\n'.join(out)+'\n', encoding='utf-8')"
    ```
 
 ---
@@ -119,6 +120,7 @@ Runs entirely locally with zero containers:
 
 ```bash
 uv run pytest -v
+uv run ruff check
 uv run python scripts/secret_scan.py
 uv run python scripts/generate_infra.py --check
 ```
@@ -142,7 +144,7 @@ Boot the 8 conformance services (`traefik/whoami` stands in for `tickets-api` vi
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml up -d --build --wait postgres mailpit keycloak openbao secrets-holder openbao-init tickets-api apisix
-docker compose -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml run --rm tester uv run pytest tests/integration/test_harness_smoke.py tests/integration/test_realm_conformance.py -v
+docker compose -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml run --rm tester uv run pytest tests/integration/test_harness_smoke.py tests/integration/test_realm_conformance.py tests/integration/test_shared_adapters_contract.py -v
 docker compose -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml down -v
 ```
 

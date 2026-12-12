@@ -69,8 +69,6 @@ class SecretsPort(Protocol):
 
     async def get_audit_hmac_key(self) -> bytes: ...
 
-    async def revoke_lease(self, lease_id: str) -> None: ...
-
 
 @runtime_checkable
 class TicketRepositoryPort(Protocol):

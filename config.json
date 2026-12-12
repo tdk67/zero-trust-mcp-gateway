@@ -21,7 +21,13 @@
       "host": "postgres",
       "port": 5432,
       "bootstrap_user": "postgres",
-      "sslmode": "disable"
+      "sslmode": "disable",
+      "databases": {
+        "keycloak": "keycloak",
+        "tickets": "tickets",
+        "gateway": "gateway",
+        "audit": "audit"
+      }
     },
     "mailpit_smtp": { "host": "mailpit", "port": 1025 },
     "mailpit_http": { "host": "mailpit", "port": 8025 }
@@ -39,7 +45,9 @@
     "claims_scope_name": "lab-claims",
     "realm_access_token_lifespan_seconds": 300,
     "jwt_leeway_seconds": 30,
+    "jwt_algorithms": ["RS256"],
     "jwks_cache_ttl_seconds": 300,
+    "jwks_min_refresh_interval_seconds": 30,
     "roles": ["customer", "support_agent", "support_manager"],
     "lab_roles": ["lab_admin"],
     "cache_safety_margin_seconds": 10,
@@ -354,9 +362,21 @@
     "keycloak_clients_kv_prefix": "keycloak/clients",
     "secret_id_wrap_ttl_seconds": 120,
     "approle_token_period_seconds": 180,
+    "token_renew_fraction": 0.5,
+    "db_lease_rotate_fraction": 0.75,
+    "renew_retry_seconds": 5,
+    "maintenance_min_interval_seconds": 1.0,
+    "transit_key_cache_ttl_seconds": 300,
     "db_default_ttl_seconds": 180,
     "db_max_ttl_seconds": 300,
-    "db_pool_max_lifetime_seconds": 120
+    "db_pool_max_lifetime_seconds": 120,
+    "db_roles": {
+      "tickets_api": "tickets-api-role",
+      "gateway": "gateway-role",
+      "audit_writer_gateway": "audit-writer-gateway-role",
+      "audit_writer_tickets": "audit-writer-tickets-role",
+      "audit_reader_inspector": "audit-reader-inspector-role"
+    }
   },
   "testing": {
     "mailpit_front_url": "http://localhost:8025/api/v1",

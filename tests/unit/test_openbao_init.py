@@ -7,6 +7,7 @@ import os
 import secrets
 import stat
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -183,6 +184,8 @@ def test_cli_main_fails_fast_on_missing_env_and_uses_explicit_cli_flags(
     class StubBao(FakeOpenBaoAdminClient):
         def __init__(self, base_url: str, root_token: str, timeout_seconds: float) -> None:
             super().__init__()
+            assert root_token
+            assert timeout_seconds > 0
             seen_urls["openbao_url"] = base_url
 
         def __enter__(self) -> StubBao:
@@ -203,6 +206,7 @@ def test_cli_main_fails_fast_on_missing_env_and_uses_explicit_cli_flags(
             admin_username: str,
         ) -> None:
             super().__init__()
+            assert realm and admin_password and timeout_seconds > 0
             seen_urls["keycloak_url"] = base_url
             seen_kc_args["admin_realm"] = admin_realm
             seen_kc_args["admin_client_id"] = admin_client_id

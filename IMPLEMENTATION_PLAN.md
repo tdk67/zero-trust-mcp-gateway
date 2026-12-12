@@ -32,16 +32,16 @@
 │   ├── gateway/
 │   └── audit/
 ├── src/
-│   ├── shared/ (config.py, schemas.py, ports.py, jwt_auth.py, openbao_client.py, audit_client.py)
+│   ├── shared/ (config.py, schemas.py, ports.py, errors.py, jwt_auth.py, openbao_shapes.py, openbao_client.py, audit_client.py)
 │   ├── tickets_api/ (main.py, routes.py, service.py, repository.py, seed.py)
-│   ├── tickets_mcp_server/ (main.py, tools.py, exchange.py, api_client.py)
+│   ├── tickets_mcp_server/ (main.py, tools.py, api_client.py)
 │   ├── mcp_gateway/ (main.py, proxy.py, policy_registry.py, hitl_routes.py, telemetry_routes.py, repository.py, rules/)
 │   ├── ai_agent/ (main.py, orchestrator.py, mcp_client.py, adapters/)
 │   └── web_bff/ (main.py, auth_routes.py, api_routes.py, session_store.py, static/)
 └── tests/
     ├── support/ (oidc_harness.py, clocks.py, probe.py, tester_entrypoint.py)
     ├── spikes/ (compose.spike.yml, apisix-config.yaml, render_spike_configs.py, spike_config.json, conftest.py, test_spike_0a_keycloak.py, test_spike_0b_apisix.py)
-    ├── unit/ (test_config.py, test_infra_generator.py, test_jwt_and_scopes.py, test_tickets_service.py, test_mcp_server.py, test_policy_rules.py, test_pii_and_pins.py, test_hitl_state.py, test_agent_adapters.py, test_web_bff.py)
+    ├── unit/ (test_config.py, test_infra_generator.py, test_openbao_roles.py, test_openbao_init.py, test_compose_and_forwarder.py, test_jwt_auth.py, test_openbao_client.py, test_audit_client.py, test_tickets_service.py, test_mcp_server.py, test_policy_rules.py, test_pii_and_pins.py, test_hitl_state.py, test_agent_adapters.py, test_web_bff.py)
     └── integration/ (conftest.py, test_harness_smoke.py, test_realm_conformance.py, test_walking_skeleton.py, test_auth_and_crud.py, test_at1_*.py, test_at2_*.py, test_at3_*.py, test_at4_*.py, test_at5_*.py, test_at6_*.py, test_at7_*.py, test_ui_inspector.py, test_nfr_suite.py)
 ```
 
@@ -164,14 +164,14 @@ flowchart TD
 - **Post-Task Verification:** `docker compose config --quiet` and `docker compose -f docker-compose.yml -f docker-compose.test.yml config --quiet` pass (`exit 0`, zero blank-string warnings, fail-fast `:?` interpolation); `postgres` runs on ephemeral `tmpfs` (`default -> down -> test` profile switch succeeds); env-less `secrets-holder` (`network_mode: "none"`) pins `tmpfs` mounts `:ro` while one-shot `openbao-init` (`restart: "no"`) runs after `keycloak` healthy, writes wrapped files last, and exits `0`, and runtime services `depends_on: openbao-init: service_completed_successfully`; `docker compose -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml up -d --wait postgres mailpit keycloak openbao secrets-holder openbao-init tickets-api apisix` converges healthy in `<= 120s` (`86.58s`); `docker compose -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml run --rm tester uv run pytest tests/integration/test_harness_smoke.py tests/integration/test_realm_conformance.py -v` passes (`12/12` across two consecutive runs): proves `tester` loopback forwarders (`127.0.0.1:{8080,3000,8025}`) + PKCE + Mailpit smoke, live Postgres `has_database_privilege` isolation (including `postgres` maintenance DB denied to dynamic roles), all Spike 0A/0B assertions against the shipping `test`-profile realm & APISIX config (`spike_config.json` frozen as historical once green), unconditional `whoami`-stub header stripping (`CONFORMANCE_WHOAMI_STUB=1`), and APISIX route matching (`POST /api/v1/tickets/:ticket_id/triage` -> `tickets:triage`, `POST /api/v1/tickets/:ticket_id/refund` -> `tickets:refund`, `GET /api/v1/tickets/mine` vs `GET /api/v1/tickets/:ticket_id`, `DELETE /api/v1/tickets/:ticket_id`, and `DELETE /api/v1/tickets/T-1/triage` -> `404`).
 - **Definition of Done:** Hardened base infrastructure stack, `tester` loopback forwarders, Postgres DB isolation checks, and shipping-realm conformance suite pass within budget.
 
-#### `T-03a` — Shared `jwt_auth.py` (JWKS, `ClockPort`, `roles ∩ scopes`) & `openbao_client.py`
-- **Estimate:** `4h`
+#### `T-03a` — Shared `jwt_auth.py` (JWKS, `ClockPort`, `roles ∩ scopes`), `errors.py`, `openbao_shapes.py` & `openbao_client.py`
+- **Estimate:** `4h` *(Complete)*
 - **Dependencies:** `T-02c`
 - **Traces To:** `FR-3, FR-4, FR-10, NFR-5` / `DESIGN §1 (ADR-4, ADR-5), §3.2, §7.2`
-- **Scope:** `src/shared/jwt_auth.py`, `src/shared/openbao_client.py`, `tests/unit/test_jwt_and_openbao.py`
-- **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_jwt_and_openbao.py` fails (`exit != 0`).
-- **Post-Task Verification:** `uv run pytest tests/unit/test_jwt_and_openbao.py -v` passes (`exit 0`): confirms cached JWKS + single kid-miss refresh, `ClockPort` expiry + `jwt_leeway_seconds`, `aud` membership + forbidden cross-zone rejection, `email_verified: false -> 403`, `roles ∩ scopes`, `tmpfs` `secret_id` unwrap, periodic AppRole token renewal across `> 2x` period without re-login and fail-closed `503` on token revocation, Transit sign/verify, and DB pool hot-swap callback.
-- **Definition of Done:** Shared auth and dynamic-secrets adapters pass unit tests.
+- **Scope:** `src/shared/errors.py`, `src/shared/jwt_auth.py`, `src/shared/openbao_shapes.py`, `src/shared/openbao_client.py`, `tests/unit/test_jwt_auth.py`, `tests/unit/test_openbao_client.py`, `tests/integration/test_shared_adapters_contract.py`
+- **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_jwt_auth.py tests/unit/test_openbao_client.py` fails (`exit != 0`).
+- **Post-Task Verification:** `uv run pytest tests/unit/test_jwt_auth.py tests/unit/test_openbao_client.py -v` passes (`exit 0`): confirms cached JWKS + single kid-miss refresh + outage failure backoff, `ClockPort` expiry + `jwt_leeway_seconds`, `aud` membership + forbidden cross-zone rejection, `email_verified: false -> 403`, `roles ∩ scopes`, client-safe `ServiceError` envelopes, `tmpfs` `secret_id` unwrap, periodic AppRole token renewal across `> 2x` period without re-login (with transient retry and fail-closed `503` on 403/expiry), Transit sign/verify (key-version aware), and resilient DB pool hot-swap callbacks; plus live contract checks in `tests/integration/test_shared_adapters_contract.py`.
+- **Definition of Done:** Shared auth and dynamic-secrets adapters pass unit and live contract tests.
 
 #### `T-03b` — Shared `audit_client.py` (Fail-Closed `503`, HMAC) & Alembic Migrations (`tickets`, `gateway`, `audit`)
 - **Estimate:** `3.5h`
@@ -195,7 +195,7 @@ flowchart TD
 - **Estimate:** `4h`
 - **Dependencies:** `T-04`
 - **Traces To:** `FR-3, FR-4, FR-5, FR-6, FR-8` / `DESIGN §1 (ADR-1, ADR-3), §3.2–3.3, §4.2`
-- **Scope:** `src/tickets_mcp_server/main.py`, `src/tickets_mcp_server/tools.py`, `src/tickets_mcp_server/exchange.py`, `src/tickets_mcp_server/api_client.py`, `tests/unit/test_mcp_server.py`
+- **Scope:** `src/tickets_mcp_server/main.py`, `src/tickets_mcp_server/tools.py`, `src/tickets_mcp_server/api_client.py` (reuses shared `JwtAuthAdapter.exchange_token`), `tests/unit/test_mcp_server.py`
 - **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_mcp_server.py` fails (`exit != 0`).
 - **Post-Task Verification:** `uv run pytest tests/unit/test_mcp_server.py -v` passes (`exit 0`): confirms `aud == "tickets-mcp-server"` validation (`AT-2.4` unit), strict `additionalProperties: false` schemas (zero `user_id` on `list_my_tickets`), `lab_mode` `delete_ticket` registration, Hop 3 exchange (`tickets:refund` uncached, others cached `TTL - 10s`), `X-HITL-Assertion` forwarding, and `--mode=mutable` with `POST /_lab/mutate-tool`.
 - **Definition of Done:** `tickets-mcp-server` tools, Hop 3 exchange, and mutable fixture mode pass unit tests.
