@@ -74,3 +74,20 @@ docker compose -p ztt03b -f docker-compose.yml -f docker-compose.test.yml -f tes
   - `12` T-02c shipping-realm & APISIX conformance tests;
   - `2` T-03a live contract tests, now including **live OpenBao 2.1.0 Transit ES256 `sign_hitl_jws` -> `get_transit_public_keys` -> `verify_hitl_jws` round trip**;
   - `2` T-03b live DB & audit tests verifying `pg_tables.tableowner == '<db>_owner'` across all 3 DBs, zero runtime access on `alembic_version`, `information_schema.role_table_grants` + `has_table_privilege` (`audit_writer` strictly `INSERT`-only on `audit_events` + `INSERT`/`SELECT` on `lab_epochs`; `audit_reader` `SELECT`-only), runtime `asyncpg.InsufficientPrivilegeError` denials, and `AuditClient` append/query/HMAC/`token_summary`/`lab_run_id` epoch isolation + `AsyncpgAuditPool.swap_lease()` rotation.
+
+---
+
+## Milestone A Full-Stack Verification (`T-04`–`T-08a`)
+
+**Recorded:** 2026-12-13
+**Environment:** Windows 11 + WSL2 (`Ubuntu-24.04`), full `test`-profile Compose stack (`postgres`, `mailpit`, `openbao`, `keycloak`, `secrets-holder`, `db-migrate`, `openbao-init`, `apisix`, `tickets-api`, `tickets-mcp-server`, `mcp-gateway`, `ai-agent`, `web-bff`, `tester`)
+
+### Summary
+
+| Check | Result | Timing / Evidence |
+|---|---|---|
+| Full-stack cold boot (`up -d --wait` with parallel Python service startup + `/healthz`) | **Passed (`<= 120s` `NFR-3` budget)** | **`106s`** |
+| Unit tests (`uv run pytest -v`) | **110 passed, 0 failed** | `12.59s` |
+| Live Integration Suite (`tester` across 9 integration files) | **28 passed, 1 skipped** (`CONFORMANCE_WHOAMI_STUB` skipped against real `tickets-api`) | `106.63s` (`T-AUTH-1..2`, `T-CRUD-1`, `T-DISC-1`, `AT-1.1..1.3`, `AT-2.1..2.4`, `AT-3.1..3.4`, `T-02c`/`T-03a`/`T-03b` regressions) |
+| `AT-2.5` Container Reachability Matrix (`tests.support.probe`) | **19 allowed `REACHABLE` (`exit 0`), 12 forbidden `BLOCKED_OK` (`exit 1`), 3 L7 `401` blocks** | `ai-agent` blocked from `apisix:9080`, `tickets-api:8001`, `tickets-mcp-server:8002`, `postgres:5432`; `web-bff` blocked from `tickets-api:8001`, `postgres:5432`; `mcp-gateway` blocked from `apisix:9080`; `tickets-mcp-server` blocked from `tickets-api:8001`, `postgres:5432`; `tickets-api` blocked from `tickets-mcp-server:8002`, `ai-agent:8004`, `web-bff:8005`; unauthenticated `ai-agent -> web-bff:8005`, `web-bff -> tickets-mcp-server:8002`, and `mcp-gateway -> tickets-api:8001` return `401` |
+| Static hygiene (`ruff check`, `secret_scan.py`, `generate_infra.py --check`) | **Passed (`0` findings)** | Clean |

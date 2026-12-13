@@ -82,6 +82,7 @@ def test_compose_12_networks_ports_tmpfs_and_ordering() -> None:
     # Exact network memberships per DESIGN §2.3
     expected_service_nets = {
         "postgres": {"data"},
+        "db-migrate": {"data"},
         "mailpit": {"edge", "smtp"},
         "openbao": {"data", "idp-edge", "idp-agent", "idp-mcp", "idp-backend"},
         "keycloak": {"edge", "data", "idp-edge", "idp-agent", "idp-mcp", "idp-backend", "smtp"},
@@ -155,6 +156,12 @@ def test_compose_12_networks_ports_tmpfs_and_ordering() -> None:
     assert init_svc["depends_on"]["secrets-holder"]["condition"] == "service_started"
     assert init_svc["depends_on"]["keycloak"]["condition"] == "service_healthy"
     assert init_svc["networks"] == ["idp-edge"]
+
+    migrate_svc = services["db-migrate"]
+    assert migrate_svc["image"] == "ztmcp-python:local"
+    assert migrate_svc["restart"] == "no"
+    assert migrate_svc["depends_on"]["postgres"]["condition"] == "service_healthy"
+    assert test_overlay["services"]["db-migrate"]["environment"]["APP_PROFILE"] == "test"
 
     # tester holds zero bootstrap superuser/root secrets and builds tester target separately
     tester_env = services["tester"]["environment"]

@@ -10,8 +10,16 @@ from typing import Any
 import httpx
 import pytest
 
+from bs4 import BeautifulSoup
+
 from src.shared.config import AppConfig, ConfidentialOidcClientConfig, load_config
-from tests.support.oidc_harness import KeycloakAdminClient, require_env
+from tests.support.oidc_harness import (
+    KeycloakAdminClient,
+    cookie_header,
+    headless_pkce_login,
+    merge_kc_cookies,
+    require_env,
+)
 
 
 @pytest.fixture(scope="session")
@@ -77,6 +85,94 @@ def kc_admin(app_cfg: AppConfig) -> KeycloakAdminClient:
 @pytest.fixture(scope="session")
 def apisix_base_url(app_cfg: AppConfig) -> str:
     return f"http://{app_cfg.services.apisix.host}:{app_cfg.services.apisix.port}"
+
+
+@pytest.fixture(scope="session")
+def bff_base_url() -> str:
+    return "http://localhost:3000"
+
+
+@pytest.fixture(scope="session")
+def agent_base_url(app_cfg: AppConfig) -> str:
+    return f"http://{app_cfg.services.ai_agent.host}:{app_cfg.services.ai_agent.port}"
+
+
+@pytest.fixture(scope="session")
+def mcp_gateway_base_url(app_cfg: AppConfig) -> str:
+    return f"http://{app_cfg.services.mcp_gateway.host}:{app_cfg.services.mcp_gateway.port}"
+
+
+@pytest.fixture(scope="session")
+def tickets_mcp_base_url(app_cfg: AppConfig) -> str:
+    return f"http://{app_cfg.services.tickets_mcp_server.host}:{app_cfg.services.tickets_mcp_server.port}"
+
+
+@pytest.fixture(scope="session")
+def tickets_api_base_url(app_cfg: AppConfig) -> str:
+    return f"http://{app_cfg.services.tickets_api.host}:{app_cfg.services.tickets_api.port}"
+
+
+@pytest.fixture
+def bff_login(
+    app_cfg: AppConfig, bff_base_url: str, client_secrets: dict[str, str]
+) -> Iterator[Callable[[str, str | None], httpx.Client]]:
+    clients: list[httpx.Client] = []
+
+    def _login(username: str, password: str | None = None) -> httpx.Client:
+        pw = password or client_secrets["user_password"]
+        c = httpx.Client(timeout=float(app_cfg.timeouts.http_seconds), follow_redirects=False)
+        clients.append(c)
+
+        init_r = c.get(f"{bff_base_url}/auth/login")
+        assert init_r.status_code in (302, 303), init_r.text
+        kc_jar: dict[str, str] = {}
+        auth_page = c.get(init_r.headers["location"])
+        assert auth_page.status_code == 200, auth_page.text[:300]
+        merge_kc_cookies(kc_jar, auth_page)
+        soup = BeautifulSoup(auth_page.text, "html.parser")
+        form = soup.find("form", id="kc-form-login")
+        assert form is not None, f"Login form not found: {auth_page.text[:300]}"
+
+        kc_submit = c.post(
+            form["action"],
+            data={"username": username, "password": pw},
+            headers=cookie_header(kc_jar),
+        )
+        assert kc_submit.status_code in (302, 303), kc_submit.text[:300]
+        cb_r = c.get(kc_submit.headers["location"])
+        assert cb_r.status_code == 200, cb_r.text
+        assert "zt_session" in c.cookies
+        return c
+
+    try:
+        yield _login
+    finally:
+        for c in clients:
+            c.close()
+
+
+@pytest.fixture
+def reset_lab(
+    app_cfg: AppConfig, apisix_base_url: str, client_secrets: dict[str, str]
+) -> Callable[[], dict[str, Any]]:
+    def _reset() -> dict[str, Any]:
+        tok = headless_pkce_login(
+            app_cfg,
+            client_secrets["lab-admin"],
+            "lab-admin",
+            client_secrets["user_password"],
+            scope="openid aud-tickets-api tickets:admin_reset",
+            client_id="lab-admin",
+        )["access_token"]
+        r = httpx.post(
+            f"{apisix_base_url}/api/v1/admin/reset",
+            headers={"Authorization": f"Bearer {tok}"},
+            timeout=float(app_cfg.timeouts.http_seconds),
+        )
+        assert r.status_code == 200, f"Lab reset failed: {r.status_code} {r.text}"
+        return r.json()
+
+    return _reset
 
 
 @pytest.fixture

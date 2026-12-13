@@ -89,6 +89,7 @@ class OidcScopeConfig(_StrictModel):
 
 
 class SeedUserConfig(_StrictModel):
+    sub: NonEmptyStr
     email: NonEmptyStr
     role: NonEmptyStr
     lab_only: bool
@@ -362,7 +363,11 @@ class AppConfig(_StrictModel):
                         f"Non-lab scope {scope_name!r} references lab-only roles: {sorted(leaked_roles)}"
                     )
 
+        seen_subs: set[str] = set()
         for uname, ucfg in self.oidc.seed_users.items():
+            if ucfg.sub in seen_subs:
+                raise ValueError(f"Duplicate seed user sub: {ucfg.sub!r}")
+            seen_subs.add(ucfg.sub)
             if ucfg.role not in valid_roles:
                 raise ValueError(f"Seed user {uname!r} references unknown role: {ucfg.role!r}")
             if not ucfg.lab_only and ucfg.role in lab_roles_set:

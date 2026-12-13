@@ -3,6 +3,8 @@ services:
   tickets-api:
     image: traefik/whoami:v1.10
     command: ["--port", "8001"]
+    healthcheck:
+      disable: true
     depends_on: !override
       openbao-init:
         condition: service_completed_successfully

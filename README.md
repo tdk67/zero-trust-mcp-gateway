@@ -3,7 +3,7 @@
 Enterprise AI agents connected via MCP inherit excessive human privileges, leak upstream tokens across hops, and fall victim to indirect prompt injection when perimeter auth is the only control. `ZeroTrustMCPGateway` is a 100% local, reproducible security engineering lab that enforces 4-hop OAuth 2.1 audience-bound token exchange, an Open-Closed MCP Governance Gateway, dynamic short-lived OpenBao secrets, and isolated PostgreSQL databases behind a thin Customer Support Desk.
 
 > [!NOTE]
-> **Current Milestone:** Phase 0 Spikes (`T-00a`–`T-00b`), Milestone A Infrastructure (`T-01`–`T-02c`), Shared Auth / OpenBao Adapters (`T-03a`), and Shared Audit Client / Alembic Migrations (`T-03b`) are complete. The `src/tickets_api`, `src/tickets_mcp_server`, `src/mcp_gateway`, `src/ai_agent`, and `src/web_bff` application modules are not implemented yet (`T-04`–`T-05b-2`), so running bare `docker compose up` starts those containers into immediate exit—use the [T-02c–T-03b conformance & contract gate](#t-02c-conformance-gate-shipping-realm--apisix) below until `T-05b-2` lands.
+> **Current Milestone:** Phase 0 Spikes (`T-00a`–`T-00b`) and **Milestone A (`T-01`–`T-08a`)** are complete: all five services (`tickets-api`, `tickets-mcp-server`, `mcp-gateway`, `ai-agent`, `web-bff`), 4-hop token exchange, `PolicyRule` gateway enforcement (`JwtAuthRule`, `AllowlistRule`, `PrivilegeCeilingRule`, `SchemaValidationRule`), `Deterministic`/`Adversarial` agent adapters, `db-migrate` + `reset_lab.py`, and `T-AUTH`/`T-CRUD`/`T-DISC`/`AT-1`–`AT-3` integration gates are verified on the live stack. Milestone B (`T-09a`–`T-11`: HITL step-up + Transit JWS, tool pinning, dual-channel PII scan) and Milestone C (`T-12`–`T-15`: telemetry, rate limiting, `LiveLLMAdapter`, full Web UI & NFR suite) are planned next.
 
 ## Current Milestone Status
 
@@ -15,7 +15,7 @@ Enterprise AI agents connected via MCP inherit excessive human privileges, leak 
 | `T-02c` | 12-network hardened Compose, `secrets-holder`, one-shot `openbao-init`, `tester` conformance gate | **Complete** |
 | `T-03a` | Shared async `JwtAuthAdapter` (JWKS TTL/rate-limit/outage backoff, `ClockPort`, `roles∩scopes`, exchange), `OpenBaoClient` & typed `ServiceError`s | **Complete** |
 | `T-03b` | Shared fail-closed `AuditClient` (`AuditRepositoryPort`, HMAC-SHA256, `lab_run_id`) & Alembic migrations (`tickets`, `gateway`, `audit` via `SET ROLE`) | **Complete** |
-| `T-04` – `T-08a` | 5 Python services (`tickets-api`, `tickets-mcp-server`, `mcp-gateway`, `ai-agent`, `web-bff`), Milestone A suite (`AT-1`–`AT-3`) | Planned |
+| `T-04` – `T-08a` | **Milestone A:** 5 Python services (`tickets-api`, `tickets-mcp-server`, `mcp-gateway`, `ai-agent`, `web-bff`), `PolicyRule` registry, `Deterministic`/`Adversarial` adapters, `reset_lab.py`, and `T-AUTH`/`T-CRUD`/`T-DISC`/`AT-1`–`AT-3` live suite (`110` unit + `28` integration + `AT-2.5` matrix) | **Complete** |
 | `T-09a` – `T-15` | HITL Transit assertions, tool pinning, PII scan, telemetry, Web UI & Inspector, NFRs (`AT-4`–`AT-7`) | Planned |
 
 ---
@@ -57,11 +57,15 @@ flowchart TD
 
 | Component | Source / Infra Path | Responsibility |
 |---|---|---|
-| Shared config, ports, auth & audit | `src/shared/` | Fail-fast `config.json` loader (`APP_PROFILE`), 10 hexagonal `Protocol` ports, DTOs, `JwtAuthAdapter`, `OpenBaoClient`, `AuditClient` |
+| Shared config, ports, auth & audit | `src/shared/` | Fail-fast `config.json` loader (`APP_PROFILE`), 10 hexagonal `Protocol` ports, DTOs, `JwtAuthAdapter`, `OpenBaoClient`, `AuditClient`, `HotSwappableAsyncpgPool`, `TokenExchangeCache` |
+| Tickets API | `src/tickets_api/` | Layered `API -> Service -> Repository`, 8 endpoints, `azp == "web-app"` delete gate, `T-001`–`T-005` separated fixtures, lab reset |
+| Tickets MCP server | `src/tickets_mcp_server/` | Low-level MCP Streamable HTTP (`2025-11-25`), Hop 3 exchange (`Token_B`), strict `additionalProperties: false` schemas, `--mode=mutable` fixture |
+| MCP Gateway | `src/mcp_gateway/` | Stateless MCP proxy, RFC 9728 PRM, Hop 2 exchange (`Token_G`), Open-Closed `PolicyRegistry` (`JwtAuth`, `Allowlist`, `PrivilegeCeiling`, `SchemaValidation`) |
+| AI Agent & Web BFF | `src/ai_agent/`, `src/web_bff/` | `ai-agent` Hop 1 exchange (`Token_A`) + `Deterministic`/`Adversarial` adapters; `web-bff` PKCE login, server-side sessions, manual API & `/api/chat` proxy |
 | Database migrations | `migrations/` | Alembic async migrations (`SET ROLE <db>_owner`) and unified `migrations.runner` for `tickets`, `gateway`, `audit` |
-| Infra generator & hygiene | `scripts/` | Single-source `generate_infra.py`, `openbao_init.py`, `secret_scan.py` |
+| Infra generator, bootstrap & reset | `scripts/` | Single-source `generate_infra.py`, `openbao_init.py`, `reset_lab.py`, `secret_scan.py` |
 | Container & DB definitions | `infra/`, `docker-compose.yml`, `docker-compose.test.yml` | 12-network Compose topology, `init-dbs.sql`, generated Keycloak & APISIX configs |
-| Test harness & conformance | `tests/support/`, `tests/unit/`, `tests/integration/` | Loopback TCP forwarder (`tester`), unit guards, live shipping-realm conformance suite |
+| Test harness & conformance | `tests/support/`, `tests/unit/`, `tests/integration/` | Loopback TCP forwarder (`tester`), TCP `probe.py`, unit guards (`110`), Milestone A live integration suite (`28`) |
 
 For full ADRs, threat model, and protocol contracts, see [DESIGN.md](./DESIGN.md).
 
@@ -133,7 +137,7 @@ If you edit `config.json`, regenerate the checked-in Keycloak and APISIX artifac
 uv run python scripts/generate_infra.py
 ```
 
-### 2. T-02c Conformance Gate (Shipping Realm + APISIX)
+### 2. Full Stack Startup & Milestone A Integration Suite (`T-04`–`T-08a`)
 
 On Windows, run `docker compose` inside your WSL2 Docker distro (e.g., `wsl -d <WSL_DISTRO> -- ...`). Verify fail-fast `.env` validation first:
 
@@ -142,12 +146,30 @@ docker compose config --quiet
 docker compose -f docker-compose.yml -f docker-compose.test.yml config --quiet
 ```
 
-Boot the 8 conformance services (`traefik/whoami` stands in for `tickets-api` via `compose.conformance.yml` until `T-04`), run Alembic migrations across all 3 databases, run the `tester` integration gate inside the isolated container networks, and tear down cleanly:
+Boot the full `test`-profile stack (includes `db-migrate`, `openbao-init`, `tickets-api`, `tickets-mcp-server`, `mcp-gateway`, `ai-agent`, and `web-bff`), run the Milestone A live integration suite inside `tester`, optionally run an `NFR-6` reset via `scripts/reset_lab.py`, and tear down cleanly:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.test.yml up -d --build --wait
+docker compose -f docker-compose.yml -f docker-compose.test.yml build tester
+docker compose -f docker-compose.yml -f docker-compose.test.yml run --rm -T tester uv run pytest \
+  tests/integration/test_harness_smoke.py \
+  tests/integration/test_realm_conformance.py \
+  tests/integration/test_shared_adapters_contract.py \
+  tests/integration/test_migrations_and_audit.py \
+  tests/integration/test_walking_skeleton.py \
+  tests/integration/test_auth_and_crud.py \
+  tests/integration/test_at1_privilege_ceiling.py \
+  tests/integration/test_at2_zero_passthrough.py \
+  tests/integration/test_at3_idor_injection.py -v
+docker compose -f docker-compose.yml -f docker-compose.test.yml run --rm -T tester uv run python scripts/reset_lab.py --profile test
+docker compose -f docker-compose.yml -f docker-compose.test.yml down -v
+```
+
+To verify the `T-02c` `whoami` header-stripping check specifically against `compose.conformance.yml`:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml up -d --build --wait postgres mailpit keycloak openbao secrets-holder openbao-init tickets-api apisix
-(set -a && source .env && set +a && docker compose -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml run --rm --no-deps --entrypoint= -e POSTGRES_PASSWORD -e APP_PROFILE=test tester uv run python -m migrations.runner)
-docker compose -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml run --rm tester uv run pytest tests/integration/test_harness_smoke.py tests/integration/test_realm_conformance.py tests/integration/test_shared_adapters_contract.py tests/integration/test_migrations_and_audit.py -v
+docker compose -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml run --rm -T tester uv run pytest tests/integration/test_realm_conformance.py -k whoami -v
 docker compose -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml down -v
 ```
 
@@ -175,7 +197,7 @@ docker compose --env-file .env -f tests/spikes/compose.spike.yml down -v
 
 ## TODO / Roadmap
 
-- [ ] **Milestone A (`T-03a`–`T-08a`):** Shared JWT/OpenBao/Audit clients, Alembic migrations, `tickets-api`, `tickets-mcp-server`, `mcp-gateway`, `ai-agent`, `web-bff` walking skeleton, and `AT-1`–`AT-3` suite
+- [x] **Milestone A (`T-03a`–`T-08a`):** Shared JWT/OpenBao/Audit clients, Alembic migrations, `tickets-api`, `tickets-mcp-server`, `mcp-gateway`, `ai-agent`, `web-bff` walking skeleton, and `AT-1`–`AT-3` suite
 - [ ] **Milestone B (`T-09a`–`T-11`):** Stored-parameter HITL state machine + Transit `ES256` assertions, full-descriptor tool pinning, field-aware dual-channel PII scanning, and `AT-4`–`AT-5` suite
 - [ ] **Milestone C (`T-12`–`T-15`):** Telemetry API, fixed-window rate limits, `LiveLLMAdapter`, full CSRF/XSS-hardened BFF + Live Security Inspector UI, `AT-6`–`AT-7`, and NFR benchmarks
 

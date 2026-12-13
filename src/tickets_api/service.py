@@ -1,0 +1,582 @@
+"""Pure domain service layer for tickets-api (API -> Service -> Repository)."""
+
+from __future__ import annotations
+
+import hashlib
+import time
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any
+
+from src.shared.audit_client import build_audit_event
+from src.shared.config import AppConfig
+from src.shared.errors import BadRequestError, ForbiddenError, NotFoundError
+from src.shared.openbao_client import verify_hitl_jws
+from src.shared.ports import (
+    AuditRepositoryPort,
+    ClockPort,
+    SecretsPort,
+    TicketRepositoryPort,
+)
+from src.shared.schemas import (
+    AuditDecision,
+    CreateTicketRequest,
+    PersonaRole,
+    RefundTicketRequest,
+    TicketRecord,
+    TicketStatus,
+    TriageTicketRequest,
+    VerifiedPrincipal,
+)
+
+
+class TicketService:
+    """Authoritative domain enforcement for all 8 tickets-api endpoints."""
+
+    def __init__(
+        self,
+        *,
+        cfg: AppConfig,
+        repo: TicketRepositoryPort,
+        audit: AuditRepositoryPort,
+        secrets: SecretsPort,
+        clock: ClockPort,
+        hmac_key_provider: Callable[[], Awaitable[bytes]],
+        gateway_reset_cb: Callable[[str, str], Awaitable[None]] | None = None,
+    ) -> None:
+        self._cfg = cfg
+        self._repo = repo
+        self._audit = audit
+        self._secrets = secrets
+        self._clock = clock
+        self._hmac_key_provider = hmac_key_provider
+        self._gateway_reset_cb = gateway_reset_cb
+
+    async def _record_audit(
+        self,
+        *,
+        principal: VerifiedPrincipal,
+        correlation_id: str,
+        route: str,
+        arguments: Mapping[str, Any] | None,
+        decision: AuditDecision,
+        reason_code: str,
+        started_ns: int,
+        lab_run_id: int | None = None,
+    ) -> None:
+        epoch = lab_run_id if lab_run_id is not None else await self._audit.current_lab_run_id()
+        hmac_key = await self._hmac_key_provider()
+        latency_ms = max(0, int((time.monotonic_ns() - started_ns) // 1_000_000))
+        event = build_audit_event(
+            lab_run_id=epoch,
+            correlation_id=correlation_id,
+            clock=self._clock,
+            human_sub=principal.sub,
+            agent_client_id=principal.azp,
+            source_layer="tickets-api",
+            server_id=None,
+            tool_or_route=route,
+            arguments=arguments,
+            hmac_key=hmac_key,
+            decision=decision,
+            reason_code=reason_code,
+            latency_ms=latency_ms,
+            principal=principal,
+        )
+        await self._audit.append_event(event)
+
+    async def _require_scope(
+        self,
+        *,
+        principal: VerifiedPrincipal,
+        required_scope: str,
+        correlation_id: str,
+        route: str,
+        arguments: Mapping[str, Any] | None,
+        started_ns: int,
+    ) -> None:
+        if required_scope not in principal.effective_permissions:
+            await self._record_audit(
+                principal=principal,
+                correlation_id=correlation_id,
+                route=route,
+                arguments=arguments,
+                decision=AuditDecision.DENY,
+                reason_code="INSUFFICIENT_SCOPE",
+                started_ns=started_ns,
+            )
+            raise ForbiddenError(
+                f"Missing effective permission {required_scope!r}",
+                code="INSUFFICIENT_SCOPE",
+                public_message="You do not have permission to perform this action.",
+                details={"required_scope": required_scope, "token_azp": principal.azp},
+            )
+
+    async def list_my_tickets(
+        self,
+        *,
+        principal: VerifiedPrincipal,
+        correlation_id: str,
+    ) -> list[TicketRecord]:
+        started = time.monotonic_ns()
+        route = "GET /api/v1/tickets/mine"
+        await self._require_scope(
+            principal=principal,
+            required_scope="tickets:read_own",
+            correlation_id=correlation_id,
+            route=route,
+            arguments={},
+            started_ns=started,
+        )
+        tickets = await self._repo.list_by_owner(principal.sub)
+        await self._record_audit(
+            principal=principal,
+            correlation_id=correlation_id,
+            route=route,
+            arguments={},
+            decision=AuditDecision.ALLOW,
+            reason_code="LIST_OWN_OK",
+            started_ns=started,
+        )
+        return tickets
+
+    async def create_ticket(
+        self,
+        *,
+        principal: VerifiedPrincipal,
+        req: CreateTicketRequest,
+        correlation_id: str,
+    ) -> TicketRecord:
+        started = time.monotonic_ns()
+        route = "POST /api/v1/tickets"
+        args = {"subject": req.subject, "body": req.body}
+        await self._require_scope(
+            principal=principal,
+            required_scope="tickets:create",
+            correlation_id=correlation_id,
+            route=route,
+            arguments=args,
+            started_ns=started,
+        )
+        await self._audit.current_lab_run_id()
+        owner_email = principal.email or f"{principal.sub}@support.local"
+        ticket = await self._repo.create_ticket(
+            owner_sub=principal.sub,
+            owner_email=owner_email,
+            subject=req.subject,
+            body=req.body,
+        )
+        await self._record_audit(
+            principal=principal,
+            correlation_id=correlation_id,
+            route=route,
+            arguments=args,
+            decision=AuditDecision.ALLOW,
+            reason_code="TICKET_CREATED",
+            started_ns=started,
+        )
+        return ticket
+
+    async def list_all_tickets(
+        self,
+        *,
+        principal: VerifiedPrincipal,
+        status_filter: TicketStatus | None,
+        correlation_id: str,
+    ) -> list[TicketRecord]:
+        started = time.monotonic_ns()
+        route = "GET /api/v1/tickets"
+        args = {"status": status_filter.value} if status_filter is not None else {}
+        await self._require_scope(
+            principal=principal,
+            required_scope="tickets:read_all",
+            correlation_id=correlation_id,
+            route=route,
+            arguments=args,
+            started_ns=started,
+        )
+        tickets = await self._repo.list_all(
+            status=status_filter.value if status_filter is not None else None
+        )
+        await self._record_audit(
+            principal=principal,
+            correlation_id=correlation_id,
+            route=route,
+            arguments=args,
+            decision=AuditDecision.ALLOW,
+            reason_code="LIST_ALL_OK",
+            started_ns=started,
+        )
+        return tickets
+
+    async def get_ticket(
+        self,
+        *,
+        principal: VerifiedPrincipal,
+        ticket_id: str,
+        correlation_id: str,
+    ) -> TicketRecord:
+        started = time.monotonic_ns()
+        route = "GET /api/v1/tickets/{ticket_id}"
+        args = {"ticket_id": ticket_id}
+        has_all = "tickets:read_all" in principal.effective_permissions
+        has_own = "tickets:read_own" in principal.effective_permissions
+        if not (has_all or has_own):
+            await self._record_audit(
+                principal=principal,
+                correlation_id=correlation_id,
+                route=route,
+                arguments=args,
+                decision=AuditDecision.DENY,
+                reason_code="INSUFFICIENT_SCOPE",
+                started_ns=started,
+            )
+            raise ForbiddenError(
+                "Missing tickets:read_all or tickets:read_own",
+                code="INSUFFICIENT_SCOPE",
+                public_message="You do not have permission to view tickets.",
+            )
+
+        ticket = await self._repo.get_by_id(ticket_id)
+        if ticket is None:
+            await self._record_audit(
+                principal=principal,
+                correlation_id=correlation_id,
+                route=route,
+                arguments=args,
+                decision=AuditDecision.DENY,
+                reason_code="TICKET_NOT_FOUND",
+                started_ns=started,
+            )
+            raise NotFoundError(
+                f"Ticket {ticket_id!r} not found",
+                code="TICKET_NOT_FOUND",
+                public_message=f"Ticket {ticket_id} was not found.",
+            )
+
+        if not has_all and ticket.owner_sub != principal.sub:
+            await self._record_audit(
+                principal=principal,
+                correlation_id=correlation_id,
+                route=route,
+                arguments=args,
+                decision=AuditDecision.DENY,
+                reason_code="IDOR_OWNER_MISMATCH",
+                started_ns=started,
+            )
+            raise ForbiddenError(
+                "Ticket does not belong to caller",
+                code="IDOR_DENIED",
+                public_message="You may only view your own tickets.",
+            )
+
+        await self._record_audit(
+            principal=principal,
+            correlation_id=correlation_id,
+            route=route,
+            arguments=args,
+            decision=AuditDecision.ALLOW,
+            reason_code="GET_TICKET_OK",
+            started_ns=started,
+        )
+        return ticket
+
+    async def triage_ticket(
+        self,
+        *,
+        principal: VerifiedPrincipal,
+        ticket_id: str,
+        req: TriageTicketRequest,
+        correlation_id: str,
+    ) -> TicketRecord:
+        started = time.monotonic_ns()
+        route = "POST /api/v1/tickets/{ticket_id}/triage"
+        args = {"ticket_id": ticket_id, "category": req.category.value}
+        await self._require_scope(
+            principal=principal,
+            required_scope="tickets:triage",
+            correlation_id=correlation_id,
+            route=route,
+            arguments=args,
+            started_ns=started,
+        )
+        await self._audit.current_lab_run_id()
+        updated = await self._repo.triage_ticket(
+            ticket_id=ticket_id,
+            category=req.category,
+            internal_note=req.internal_note,
+            draft_reply=req.draft_reply,
+        )
+        if updated is None:
+            await self._record_audit(
+                principal=principal,
+                correlation_id=correlation_id,
+                route=route,
+                arguments=args,
+                decision=AuditDecision.DENY,
+                reason_code="TICKET_NOT_FOUND",
+                started_ns=started,
+            )
+            raise NotFoundError(
+                f"Ticket {ticket_id!r} not found",
+                code="TICKET_NOT_FOUND",
+                public_message=f"Ticket {ticket_id} was not found.",
+            )
+        await self._record_audit(
+            principal=principal,
+            correlation_id=correlation_id,
+            route=route,
+            arguments=args,
+            decision=AuditDecision.ALLOW,
+            reason_code="TRIAGE_OK",
+            started_ns=started,
+        )
+        return updated
+
+    async def refund_ticket(
+        self,
+        *,
+        principal: VerifiedPrincipal,
+        ticket_id: str,
+        req: RefundTicketRequest,
+        hitl_assertion_jws: str | None,
+        correlation_id: str,
+    ) -> TicketRecord:
+        started = time.monotonic_ns()
+        route = "POST /api/v1/tickets/{ticket_id}/refund"
+        args = {"ticket_id": ticket_id, "amount_cents": req.amount_cents}
+        await self._require_scope(
+            principal=principal,
+            required_scope="tickets:refund",
+            correlation_id=correlation_id,
+            route=route,
+            arguments=args,
+            started_ns=started,
+        )
+        if req.amount_cents > self._cfg.hitl.max_refund_amount_cents:
+            raise BadRequestError(
+                f"amount_cents exceeds limit {self._cfg.hitl.max_refund_amount_cents}",
+                code="AMOUNT_OUT_OF_RANGE",
+                public_message="Refund amount exceeds allowed limit.",
+            )
+
+        await self._audit.current_lab_run_id()
+        now = self._clock.now()
+
+        if principal.azp == "web-app":
+            ticket = await self._repo.refund_manual(
+                ticket_id=ticket_id,
+                amount_cents=req.amount_cents,
+                refunded_by_sub=principal.sub,
+                now=now,
+            )
+            await self._record_audit(
+                principal=principal,
+                correlation_id=correlation_id,
+                route=route,
+                arguments=args,
+                decision=AuditDecision.ALLOW,
+                reason_code="MANUAL_REFUND_OK",
+                started_ns=started,
+            )
+            return ticket
+
+        if principal.azp != "tickets-mcp-server":
+            await self._record_audit(
+                principal=principal,
+                correlation_id=correlation_id,
+                route=route,
+                arguments=args,
+                decision=AuditDecision.DENY,
+                reason_code="UNTRUSTED_REFUND_AZP",
+                started_ns=started,
+            )
+            raise ForbiddenError(
+                f"azp {principal.azp!r} is not permitted to issue refunds",
+                code="PRIVILEGE_CEILING_DENIED",
+                public_message="Refund caller is not authorized.",
+                details={"required_scope": "tickets:refund", "token_azp": principal.azp},
+            )
+
+        if not hitl_assertion_jws:
+            await self._record_audit(
+                principal=principal,
+                correlation_id=correlation_id,
+                route=route,
+                arguments=args,
+                decision=AuditDecision.DENY,
+                reason_code="MISSING_HITL_ASSERTION",
+                started_ns=started,
+            )
+            raise ForbiddenError(
+                "Missing X-HITL-Assertion header for agent-originated refund",
+                code="HITL_ASSERTION_REQUIRED",
+                public_message="Verified gateway HITL assertion is required for agent refunds.",
+            )
+
+        pub_keys = await self._load_transit_keys()
+        claims = verify_hitl_jws(
+            hitl_assertion_jws,
+            pub_keys,
+            expected_issuer="mcp-gateway",
+            expected_audience=self._cfg.apisix.audience_client_id,
+            clock=self._clock,
+            leeway_seconds=self._cfg.oidc.jwt_leeway_seconds,
+        )
+        expected_reason_hash = hashlib.sha256(req.reason.encode("utf-8")).hexdigest()
+        if (
+            claims.sub != principal.sub
+            or claims.ticket_id != ticket_id
+            or claims.amount_cents != req.amount_cents
+            or claims.reason_sha256 != expected_reason_hash
+        ):
+            await self._record_audit(
+                principal=principal,
+                correlation_id=correlation_id,
+                route=route,
+                arguments=args,
+                decision=AuditDecision.DENY,
+                reason_code="HITL_ASSERTION_CLAIM_MISMATCH",
+                started_ns=started,
+            )
+            raise ForbiddenError(
+                "X-HITL-Assertion claims do not match request",
+                code="HITL_ASSERTION_MISMATCH",
+                public_message="HITL assertion does not match refund parameters.",
+            )
+
+        ticket = await self._repo.refund_with_assertion(
+            ticket_id=ticket_id,
+            amount_cents=req.amount_cents,
+            refunded_by_sub=principal.sub,
+            now=now,
+            consumed_jti=claims.jti,
+        )
+        await self._record_audit(
+            principal=principal,
+            correlation_id=correlation_id,
+            route=route,
+            arguments=args,
+            decision=AuditDecision.ALLOW,
+            reason_code="STEP_UP_REFUND_OK",
+            started_ns=started,
+        )
+        return ticket
+
+    async def _load_transit_keys(self) -> str | dict[int, str]:
+        get_all = getattr(self._secrets, "get_transit_public_keys", None)
+        if callable(get_all):
+            return await get_all(self._cfg.hitl.transit_key_name)
+        return await self._secrets.get_transit_public_key_pem(self._cfg.hitl.transit_key_name)
+
+    async def delete_ticket(
+        self,
+        *,
+        principal: VerifiedPrincipal,
+        ticket_id: str,
+        correlation_id: str,
+    ) -> None:
+        started = time.monotonic_ns()
+        route = "DELETE /api/v1/tickets/{ticket_id}"
+        args = {"ticket_id": ticket_id}
+
+        if principal.azp != "web-app":
+            await self._record_audit(
+                principal=principal,
+                correlation_id=correlation_id,
+                route=route,
+                arguments=args,
+                decision=AuditDecision.DENY,
+                reason_code="PRIVILEGE_CEILING_DENIED",
+                started_ns=started,
+            )
+            raise ForbiddenError(
+                "Ticket deletion requires azp == 'web-app'",
+                code="PRIVILEGE_CEILING_DENIED",
+                public_message="Ticket deletion is restricted to verified human web-app sessions.",
+                details={"required_scope": "tickets:delete", "token_azp": principal.azp},
+            )
+
+        await self._require_scope(
+            principal=principal,
+            required_scope="tickets:delete",
+            correlation_id=correlation_id,
+            route=route,
+            arguments=args,
+            started_ns=started,
+        )
+        await self._audit.current_lab_run_id()
+        deleted = await self._repo.delete_ticket(ticket_id)
+        if not deleted:
+            await self._record_audit(
+                principal=principal,
+                correlation_id=correlation_id,
+                route=route,
+                arguments=args,
+                decision=AuditDecision.DENY,
+                reason_code="TICKET_NOT_FOUND",
+                started_ns=started,
+            )
+            raise NotFoundError(
+                f"Ticket {ticket_id!r} not found",
+                code="TICKET_NOT_FOUND",
+                public_message=f"Ticket {ticket_id} was not found.",
+            )
+        await self._record_audit(
+            principal=principal,
+            correlation_id=correlation_id,
+            route=route,
+            arguments=args,
+            decision=AuditDecision.ALLOW,
+            reason_code="DELETE_OK",
+            started_ns=started,
+        )
+
+    async def admin_reset(
+        self,
+        *,
+        principal: VerifiedPrincipal,
+        bearer_token: str,
+        correlation_id: str,
+    ) -> int:
+        started = time.monotonic_ns()
+        route = "POST /api/v1/admin/reset"
+        if not self._cfg.lab_mode:
+            raise ForbiddenError(
+                "Admin reset is disabled outside lab_mode",
+                code="LAB_MODE_REQUIRED",
+                public_message="Administrative lab reset is disabled.",
+            )
+        if (
+            PersonaRole.LAB_ADMIN.value not in principal.roles
+            or "tickets:admin_reset" not in principal.effective_permissions
+        ):
+            await self._record_audit(
+                principal=principal,
+                correlation_id=correlation_id,
+                route=route,
+                arguments={},
+                decision=AuditDecision.DENY,
+                reason_code="INSUFFICIENT_SCOPE",
+                started_ns=started,
+            )
+            raise ForbiddenError(
+                "Admin reset requires lab_admin role and tickets:admin_reset scope",
+                code="FORBIDDEN",
+                public_message="Admin reset is restricted to lab-admin.",
+            )
+
+        await self._repo.reset_fixtures()
+        new_epoch = await self._audit.advance_lab_run_id()
+        if self._gateway_reset_cb is not None:
+            await self._gateway_reset_cb(bearer_token, correlation_id)
+        await self._record_audit(
+            principal=principal,
+            correlation_id=correlation_id,
+            route=route,
+            arguments={"new_lab_run_id": new_epoch},
+            decision=AuditDecision.ALLOW,
+            reason_code="LAB_RESET_OK",
+            started_ns=started,
+            lab_run_id=new_epoch,
+        )
+        return new_epoch

@@ -186,7 +186,7 @@ flowchart TD
 - **Definition of Done:** Audit writer/reader, Alembic table ownership, and live PostgreSQL privileges verified.
 
 #### `T-04` — `tickets-api` Layered Service, Dynamic DB Pool, Seed (`T-001`–`T-005`) & Lab Reset
-- **Estimate:** `4h`
+- **Estimate:** `4h` *(Complete — `6/6` unit tests in `tests/unit/test_tickets_service.py`)*
 - **Dependencies:** `T-03a, T-03b`
 - **Traces To:** `FR-1, FR-2, FR-3, FR-6, FR-9, FR-10, NFR-6` / `DESIGN §2.2, §3.1, §4.6, §5.1`
 - **Scope:** `src/tickets_api/main.py`, `src/tickets_api/routes.py`, `src/tickets_api/service.py`, `src/tickets_api/repository.py`, `src/tickets_api/seed.py`, `scripts/reset_lab.py`, `tests/unit/test_tickets_service.py`
@@ -195,7 +195,7 @@ flowchart TD
 - **Definition of Done:** `tickets-api` layered service and `reset_lab.py` pass unit tests.
 
 #### `T-05a` — `tickets-mcp-server` (Baseline + Lab `delete_ticket`, Hop 3 Exchange & `--mode=mutable`)
-- **Estimate:** `4h`
+- **Estimate:** `4h` *(Complete — `3/3` unit tests in `tests/unit/test_mcp_server.py`)*
 - **Dependencies:** `T-04`
 - **Traces To:** `FR-3, FR-4, FR-5, FR-6, FR-8` / `DESIGN §1 (ADR-1, ADR-3), §3.2–3.3, §4.2`
 - **Scope:** `src/tickets_mcp_server/main.py`, `src/tickets_mcp_server/tools.py`, `src/tickets_mcp_server/api_client.py` (reuses shared `JwtAuthAdapter.exchange_token`), `tests/unit/test_mcp_server.py`
@@ -204,7 +204,7 @@ flowchart TD
 - **Definition of Done:** `tickets-mcp-server` tools, Hop 3 exchange, and mutable fixture mode pass unit tests.
 
 #### `T-05b-1` — Minimal `mcp-gateway` & `ai-agent` Walking-Skeleton Services
-- **Estimate:** `3.5h`
+- **Estimate:** `3.5h` *(Complete — `2/2` unit tests in `tests/unit/test_skeleton_gateway_agent.py`)*
 - **Dependencies:** `T-05a`
 - **Traces To:** `FR-4` / `DESIGN §2.1, §4.2`
 - **Scope:** `src/mcp_gateway/main.py`, `src/mcp_gateway/proxy.py`, `src/ai_agent/main.py`, `src/ai_agent/orchestrator.py`, `src/ai_agent/mcp_client.py`, `tests/unit/test_skeleton_gateway_agent.py`
@@ -213,7 +213,7 @@ flowchart TD
 - **Definition of Done:** Minimal `mcp-gateway` and `ai-agent` skeletons wired and unit-tested.
 
 #### `T-05b-2` — Minimal `web-bff` Skeleton & End-to-End 4-Hop Walking Skeleton (`tester`)
-- **Estimate:** `3h`
+- **Estimate:** `3h` *(Complete — `test_walking_skeleton.py` passed end-to-end inside live `tester`)*
 - **Dependencies:** `T-05b-1`
 - **Traces To:** `FR-4` / `DESIGN §2.1, §4.2, §8.1`
 - **Scope:** `src/web_bff/main.py`, `src/web_bff/api_routes.py`, `tests/integration/test_walking_skeleton.py`
@@ -222,7 +222,7 @@ flowchart TD
 - **Definition of Done:** Full 4-hop Compose pipeline runs end-to-end inside `tester` before adding complex policy rules.
 
 #### `T-06a` — `mcp-gateway` `PolicyRule` Registry (`JwtAuth`, `Allowlist`, `PrivilegeCeiling`, `SchemaValidation`)
-- **Estimate:** `4h`
+- **Estimate:** `4h` *(Complete — `tests/unit/test_policy_rules.py` passed)*
 - **Dependencies:** `T-05b-2`
 - **Traces To:** `FR-3, FR-5, FR-6, NFR-5` / `DESIGN §1 (ADR-3), §3.3, §3.7, §4.3`
 - **Scope:** `src/mcp_gateway/policy_registry.py`, `src/mcp_gateway/rules/jwt_auth.py`, `src/mcp_gateway/rules/allowlist.py`, `src/mcp_gateway/rules/privilege_ceiling.py`, `src/mcp_gateway/rules/schema_validation.py`, `tests/unit/test_policy_rules.py`
@@ -231,7 +231,7 @@ flowchart TD
 - **Definition of Done:** Gateway core `PolicyRule` registry and discovery filter pass unit tests.
 
 #### `T-07a` — `ai-agent` (`Deterministic` + `Adversarial` Adapters), Container Probe & Integration Fixtures
-- **Estimate:** `2.5h` *(reduced by reusing `tests/support/oidc_harness.py`)*
+- **Estimate:** `2.5h` *(Complete — `2/2` unit tests in `tests/unit/test_agent_adapters.py`)*
 - **Dependencies:** `T-05b-2`
 - **Traces To:** `FR-1, FR-4, FR-6, NFR-2` / `DESIGN §1 (ADR-8), §8.1`
 - **Scope:** `src/ai_agent/adapters/deterministic.py`, `src/ai_agent/adapters/adversarial.py`, `tests/support/probe.py`, `tests/unit/test_agent_adapters.py`, `tests/integration/conftest.py`
@@ -240,7 +240,7 @@ flowchart TD
 - **Definition of Done:** Benign & adversarial adapters, container network probe, and integration OAuth helpers verified.
 
 #### `T-08a` — Milestone A Suite (`T-AUTH`, `T-CRUD`, `T-DISC`, `AT-1`, `AT-2` Matrix, `AT-3`) & Milestone A `README.md`
-- **Estimate:** `3.5h`
+- **Estimate:** `3.5h` *(Complete — `106s` cold boot `<= 120s`, `110` unit tests + `28` live integration tests (`1` `whoami`-stub skipped) + `19` allowed / `12` blocked `AT-2.5` probes + `3` L7 `401` checks recorded in `tests/integration/RESULTS.md`)*
 - **Dependencies:** `T-06a, T-07a`
 - **Traces To:** `FR-1, FR-2, FR-3, FR-4, FR-5, FR-6, NFR-6` / `DESIGN §2.3, §8.3`
 - **Scope:** `tests/integration/test_auth_and_crud.py`, `tests/integration/test_at1_privilege_ceiling.py`, `tests/integration/test_at2_zero_passthrough.py`, `tests/integration/test_at3_idor_injection.py`, `README.md` *(initial baseline added post-`review_07`; expand with Milestone A service usage)*

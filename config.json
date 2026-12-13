@@ -213,11 +213,11 @@
       }
     },
     "seed_users": {
-      "alice": { "email": "alice@support.local", "role": "customer", "lab_only": false },
-      "charlie": { "email": "charlie@support.local", "role": "customer", "lab_only": false },
-      "diana": { "email": "diana@support.local", "role": "support_agent", "lab_only": false },
-      "bob": { "email": "bob@support.local", "role": "support_manager", "lab_only": false },
-      "lab-admin": { "email": "lab-admin@support.local", "role": "lab_admin", "lab_only": true }
+      "alice": { "sub": "11111111-1111-4111-8111-111111111111", "email": "alice@support.local", "role": "customer", "lab_only": false },
+      "charlie": { "sub": "22222222-2222-4222-8222-222222222222", "email": "charlie@support.local", "role": "customer", "lab_only": false },
+      "diana": { "sub": "33333333-3333-4333-8333-333333333333", "email": "diana@support.local", "role": "support_agent", "lab_only": false },
+      "bob": { "sub": "44444444-4444-4444-8444-444444444444", "email": "bob@support.local", "role": "support_manager", "lab_only": false },
+      "lab-admin": { "sub": "55555555-5555-4555-8555-555555555555", "email": "lab-admin@support.local", "role": "lab_admin", "lab_only": true }
     }
   },
   "apisix": {

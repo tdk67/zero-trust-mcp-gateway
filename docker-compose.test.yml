@@ -11,6 +11,10 @@ services:
     environment:
       APP_PROFILE: test
 
+  db-migrate:
+    environment:
+      APP_PROFILE: test
+
   apisix:
     volumes: !override
       - ./infra/apisix/config.yaml:/usr/local/apisix/conf/config.yaml:ro

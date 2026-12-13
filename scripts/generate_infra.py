@@ -181,6 +181,7 @@ def build_realm_export(cfg: AppConfig) -> dict[str, Any]:
 
     users = [
         {
+            "id": ucfg.sub,
             "username": uname,
             "email": ucfg.email,
             "firstName": uname.replace("-", " ").title(),

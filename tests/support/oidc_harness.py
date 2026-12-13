@@ -420,22 +420,30 @@ class KeycloakAdminClient:
         return users[0]["id"] if users else None
 
     def create_ephemeral_user(
-        self, prefix: str, password: str, role: str | None = None
+        self,
+        prefix: str,
+        password: str,
+        role: str | None = None,
+        *,
+        email_verified: bool = True,
     ) -> tuple[str, str]:
         username = f"{prefix}_{secrets.token_hex(4)}"
         headers = self._headers()
+        user_payload: dict[str, Any] = {
+            "username": username,
+            "email": f"{username}@support.local",
+            "firstName": "Ephemeral",
+            "lastName": "Tester",
+            "enabled": True,
+            "emailVerified": email_verified,
+            "credentials": [{"type": "password", "value": password, "temporary": False}],
+        }
+        if not email_verified:
+            user_payload["requiredActions"] = []
         cr = httpx.post(
             f"{self.base}/admin/realms/{self.realm}/users",
             headers=headers,
-            json={
-                "username": username,
-                "email": f"{username}@support.local",
-                "firstName": "Ephemeral",
-                "lastName": "Tester",
-                "enabled": True,
-                "emailVerified": True,
-                "credentials": [{"type": "password", "value": password, "temporary": False}],
-            },
+            json=user_payload,
             timeout=self.timeout,
         )
         assert cr.status_code == 201, f"Failed to create ephemeral user: {cr.status_code} {cr.text}"
@@ -478,6 +486,26 @@ class KeycloakAdminClient:
                     )
                     dr.raise_for_status()
         return username, uid
+
+    def set_email_verified(self, user_id: str, verified: bool) -> None:
+        headers = self._headers()
+        get_r = httpx.get(
+            f"{self.base}/admin/realms/{self.realm}/users/{user_id}",
+            headers=headers,
+            timeout=self.timeout,
+        )
+        get_r.raise_for_status()
+        rep = dict(get_r.json())
+        rep["emailVerified"] = verified
+        if not verified:
+            rep["requiredActions"] = []
+        put_r = httpx.put(
+            f"{self.base}/admin/realms/{self.realm}/users/{user_id}",
+            headers=headers,
+            json=rep,
+            timeout=self.timeout,
+        )
+        put_r.raise_for_status()
 
     def delete_user(self, user_id: str) -> None:
         r = httpx.delete(

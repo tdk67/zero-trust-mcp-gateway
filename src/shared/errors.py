@@ -116,6 +116,46 @@ class AuditUnavailable(DependencyUnavailable):
     default_public_message = "Audit logging unavailable."
 
 
+class BadRequestError(ServiceError):
+    """Client input failed semantic or query validation (HTTP 400)."""
+
+    default_code = "BAD_REQUEST"
+    default_http_status = 400
+    default_public_message = "Invalid request."
+
+
+class ForbiddenError(ServiceError):
+    """Caller lacks required permission, role, or channel authorization (HTTP 403)."""
+
+    default_code = "FORBIDDEN"
+    default_http_status = 403
+    default_public_message = "Access denied."
+
+
+class NotFoundError(ServiceError):
+    """Requested domain entity does not exist (HTTP 404)."""
+
+    default_code = "NOT_FOUND"
+    default_http_status = 404
+    default_public_message = "Resource not found."
+
+
+class ConflictError(ServiceError):
+    """State transition or uniqueness invariant conflict (HTTP 409)."""
+
+    default_code = "CONFLICT"
+    default_http_status = 409
+    default_public_message = "Resource state conflict."
+
+
+class RateLimitExceededError(ServiceError):
+    """Fixed-window request quota exceeded (HTTP 429)."""
+
+    default_code = "RATE_LIMITED"
+    default_http_status = 429
+    default_public_message = "Rate limit exceeded."
+
+
 def service_error_to_http(err: ServiceError, correlation_id: str) -> tuple[int, dict[str, Any]]:
     """Map any ServiceError consistently to a client-safe (http_status, json_body) pair."""
     return err.http_status, err.to_envelope(correlation_id).model_dump()
