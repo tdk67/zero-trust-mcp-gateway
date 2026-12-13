@@ -9,3 +9,5 @@ __pycache__
 reviews
 idea.txt
 tests/spikes/.generated
+.vercel
+demo

@@ -23,3 +23,6 @@ __pycache__/
 
 # Generated spike artifacts (contain rendered local secrets)
 tests/spikes/.generated/
+
+# Vercel local CLI link metadata
+.vercel/
