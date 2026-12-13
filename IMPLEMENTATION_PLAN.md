@@ -1,7 +1,7 @@
 # Implementation Plan: ZeroTrustMCPGateway
 
 **Document Altitude:** `IN WHAT ORDER, VERIFIED HOW` only (P1, P3, P5). Product requirements live in `PRD.md`; architecture, contracts, and ADRs live in `DESIGN.md`; accepted local-lab trade-offs live in `LIMITATIONS.md`.  
-**Total Effort:** `26` focused half-day tasks (`<= 4h` each, `96.5h` nominal / ~`100–120h` realistic human-engineer baselines — task estimates intentionally predict human engineering time rather than AI-assisted run durations), organized into **Phase 0 Spikes** plus **Milestones A, B, and C** so each milestone ends in a runnable, showable lab.  
+**Total Effort:** `26` v1 tasks (`96.5h` nominal / ~`100–120h` realistic human-engineer baseline across **Phase 0 Spikes** and **Milestones A, B, and C** — task estimates predict human engineering time rather than AI-assisted runs), plus **Milestone D** appended as a post-v1 TODO/design roadmap (`12h–16h` design & spike phase + `~20h–28h` implementation estimate) after Milestone C so Milestones B and C stay unchanged.  
 **Execution Environment Note:** Python unit tests and Phase 0 spikes run from repository root via `uv run pytest` (`-m spike` for spikes). On a fresh clone, enable repo hooks once via `git config core.hooksPath .githooks` (runs `scripts/secret_scan.py` and `scripts/generate_infra.py --check` on commit). Tier 2 full-stack integration tests run inside the Compose `tester` container (`docker compose run --rm tester uv run pytest tests/integration`). Container commands run via `docker compose` natively on Linux/macOS or inside your WSL2 Docker distro (e.g., `wsl -d <WSL_DISTRO> -- ...`) on Windows without machine-specific paths.
 
 ---
@@ -89,6 +89,13 @@ flowchart TD
         T13a --> T13b["T-13b: Static UI & Inspector"]
         T13b --> T14["T-14: AT-6 & AT-7 Suite"]
         T14 --> T15["T-15: T-UI-1, NFRs & Final README"]
+    end
+
+    subgraph MD["Milestone D: Scheduled / Unattended Agent Actions (Post-v1 TODO)"]
+        T15 --> T16a["T-16a: Spike — Offline Delegation (4h)"]
+        T16a --> T16b["T-16b: Design — PRD FR-12 & ADRs (4-6h)"]
+        T16b --> T16c["T-16c: Design Review & AT-8 Spec (4h)"]
+        T16c --> T17["T-17..T-19: Impl & AT-8 Suite (TODO, ~20-28h)"]
     end
 
     T00a & T00b --> T01
@@ -240,7 +247,7 @@ flowchart TD
 - **Definition of Done:** Benign & adversarial adapters, container network probe, and integration OAuth helpers verified.
 
 #### `T-08a` — Milestone A Suite (`T-AUTH`, `T-CRUD`, `T-DISC`, `AT-1`, `AT-2` Matrix, `AT-3`) & Milestone A `README.md`
-- **Estimate:** `3.5h` *(Complete — `106s` cold boot `<= 120s`, `110` unit tests + `28` live integration tests (`1` `whoami`-stub skipped) + `19` allowed / `12` blocked `AT-2.5` probes + `3` L7 `401` checks recorded in `tests/integration/RESULTS.md`)*
+- **Estimate:** `3.5h` *(Complete & `review_11` remediated — `110s` cold boot `<= 120s`, `136` unit tests + `28` live integration tests in `60.18s` (`1` `whoami`-stub skipped) + `scripts/reset_lab.py --profile test` (`lab_run_id=7`, `0.05s`) + `20` allowed / `13` blocked `14`-network `AT-2.5` probes + `2` L7 `401` checks recorded in `tests/integration/RESULTS.md`)*
 - **Dependencies:** `T-06a, T-07a`
 - **Traces To:** `FR-1, FR-2, FR-3, FR-4, FR-5, FR-6, NFR-6` / `DESIGN §2.3, §8.3`
 - **Scope:** `tests/integration/test_auth_and_crud.py`, `tests/integration/test_at1_privilege_ceiling.py`, `tests/integration/test_at2_zero_passthrough.py`, `tests/integration/test_at3_idor_injection.py`, `README.md` *(initial baseline added post-`review_07`; expand with Milestone A service usage)*
@@ -345,6 +352,22 @@ flowchart TD
 - **Pre-Task Check (Fails Before):** `docker compose run --rm tester uv run pytest tests/integration/test_ui_inspector.py tests/integration/test_nfr_suite.py` fails (`exit != 0`).
 - **Post-Task Verification:** Measure cold boot once (`<= 120s`), then run `docker compose run --rm tester uv run pytest tests/integration/ -v` **3 consecutive times offline on the same stack with `NFR-6` reset between runs** -> all 3 runs pass (`exit 0`, `0%` flakiness): verifies `T-UI-1` (`<= 2s` inspector refresh), `T-NFR-3` (steady-state GW `<= 100ms` p95, HITL step-up `<= 400ms` p95, suite `<= 60s`), `T-NFR-4` (fail-fast config + `secret_scan.py`), `T-NFR-5` (`redirect_uri`, `state`, CSRF, `test-short-ttl` expired JWT, fail-closed `503`), and `T-NFR-6` (`<= 2s` reset).
 - **Definition of Done:** Full catalog passes 3 consecutive same-stack runs cleanly and final `README.md` is complete.
+
+---
+
+### Milestone D — Scheduled / Unattended Delegated Agent Actions (Post-v1 TODO — Design First)
+
+> [!NOTE]
+> **Placement Rationale:** Milestone D is intentionally scheduled **after Milestone C** rather than right after Milestone A so **Milestones B (`T-09a`–`T-11`) and C (`T-12`–`T-15`) remain untouched** and cleanly finish the v1 synchronous user-initiated lab. Unattended execution builds directly on Milestone B (HITL state machine, Transit JWS, tool pinning) and Milestone C (Web UI consent/revocation controls, telemetry, and live revocation tests).
+
+- **Phase 1 — Design & Spike Effort (`12h–16h` / ~`1.5–2` engineer-days before writing service code):**
+  - `T-16a` (`4h`) — **Keycloak `26.2.x` Offline Delegation Spike (`tests/spikes/`):** Verify how `offline_access` (narrowed to explicit delegation scopes) vs. persisted delegation grants vs. CIBA behave under Standard Token Exchange V2 without an active browser `sid`, verify subject-role changes on exchange, test token/session revocation propagation, and benchmark latency.
+  - `T-16b` (`4h–6h`) — **Requirements & Architecture Design (`PRD.md` `FR-12`, `DESIGN.md` `ADR-10`+):** Define explicit user consent, grant TTL/schedule bounds, narrower unattended privilege ceilings, encrypted grant storage (keyed via OpenBao), instant user kill-switch & offboarding cutoff, `sid`-decoupled async HITL (longer approval TTLs + pre-execution role/state re-validation), idempotency keys, circuit breakers, and `trigger_type`/`grant_id`/`schedule_id` audit extensions.
+  - `T-16c` (`4h`) — **Design & Threat-Model Review + `AT-8` Contract Freeze:** Freeze the `config.json` & Alembic schema contracts and specify deterministic attack tests (`AT-8`: revoked-grant replay, user role-downgrade drift, compromised scheduler credential, indirect prompt injection in unattended runs, and stale/race async HITL execution).
+- **Phase 2 — Post-Design Implementation & Verification Backlog (`TODO` — rough estimate `20h–28h`, to be decomposed into half-day `<= 4h` tasks after `T-16c`):**
+  - `T-17` (`~8h–12h`): Encrypted delegation grant repository, scheduler worker service/job runner, Keycloak offline token exchange integration, and revocation hooks.
+  - `T-18` (`~6h–8h`): Asynchronous `sid`-optional HITL extension + stale-state re-validation, unattended `PolicyRule` privilege ceiling, and unattended rate-limit/circuit breaker.
+  - `T-19` (`~6h–8h`): Web UI delegation/schedule consent & kill-switch screens, async HITL approval inbox, and live `AT-8` unattended attack suite.
 
 ---
 
