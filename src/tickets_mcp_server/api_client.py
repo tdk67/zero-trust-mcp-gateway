@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -106,12 +107,22 @@ class TicketsApiClient:
                 public_message="Backend tickets API is unavailable.",
             ) from exc
 
-        if resp.status_code == 204 or not resp.content:
+        if resp.status_code == 204:
             return resp.status_code, {"deleted": True}
+        if not resp.content:
+            return resp.status_code, {
+                "error_code": "UPSTREAM_EMPTY_RESPONSE",
+                "message": f"Empty HTTP {resp.status_code} response from tickets-api.",
+                "correlation_id": correlation_id,
+            }
         try:
             data = resp.json()
         except ValueError:
-            data = {"raw": resp.text}
+            return resp.status_code, {
+                "error_code": "UPSTREAM_NON_JSON",
+                "message": f"Non-JSON HTTP {resp.status_code} response from tickets-api.",
+                "correlation_id": correlation_id,
+            }
         return resp.status_code, data if isinstance(data, dict) else {"data": data}
 
     async def list_my_tickets(
@@ -122,7 +133,7 @@ class TicketsApiClient:
             path="/api/v1/tickets/mine",
             principal=principal,
             subject_token=subject_token,
-            op_scope="tickets:read_own",
+            op_scope=self._cfg.mcp_gateway.tool_scopes["list_my_tickets"],
             correlation_id=correlation_id,
         )
 
@@ -140,7 +151,7 @@ class TicketsApiClient:
             path="/api/v1/tickets",
             principal=principal,
             subject_token=subject_token,
-            op_scope="tickets:create",
+            op_scope=self._cfg.mcp_gateway.tool_scopes["create_ticket"],
             correlation_id=correlation_id,
             json_body={"subject": subject, "body": body},
         )
@@ -159,7 +170,7 @@ class TicketsApiClient:
             path="/api/v1/tickets",
             principal=principal,
             subject_token=subject_token,
-            op_scope="tickets:read_all",
+            op_scope=self._cfg.mcp_gateway.tool_scopes["list_all_tickets"],
             correlation_id=correlation_id,
             params=params,
         )
@@ -175,12 +186,13 @@ class TicketsApiClient:
         internal_note: str,
         draft_reply: str,
     ) -> tuple[int, dict[str, Any]]:
+        safe_id = quote(ticket_id, safe="")
         return await self._call_api(
             method="POST",
-            path=f"/api/v1/tickets/{ticket_id}/triage",
+            path=f"/api/v1/tickets/{safe_id}/triage",
             principal=principal,
             subject_token=subject_token,
-            op_scope="tickets:triage",
+            op_scope=self._cfg.mcp_gateway.tool_scopes["triage_ticket"],
             correlation_id=correlation_id,
             json_body={
                 "category": category.value,
@@ -200,12 +212,13 @@ class TicketsApiClient:
         reason: str,
         hitl_assertion: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
+        safe_id = quote(ticket_id, safe="")
         return await self._call_api(
             method="POST",
-            path=f"/api/v1/tickets/{ticket_id}/refund",
+            path=f"/api/v1/tickets/{safe_id}/refund",
             principal=principal,
             subject_token=subject_token,
-            op_scope="tickets:refund",
+            op_scope=self._cfg.mcp_gateway.tool_scopes["issue_refund"],
             correlation_id=correlation_id,
             json_body={"amount_cents": amount_cents, "reason": reason},
             hitl_assertion=hitl_assertion,
@@ -219,11 +232,12 @@ class TicketsApiClient:
         correlation_id: str,
         ticket_id: str,
     ) -> tuple[int, dict[str, Any]]:
+        safe_id = quote(ticket_id, safe="")
         return await self._call_api(
             method="DELETE",
-            path=f"/api/v1/tickets/{ticket_id}",
+            path=f"/api/v1/tickets/{safe_id}",
             principal=principal,
             subject_token=subject_token,
-            op_scope="tickets:delete",
+            op_scope=self._cfg.mcp_gateway.tool_scopes["delete_ticket"],
             correlation_id=correlation_id,
         )

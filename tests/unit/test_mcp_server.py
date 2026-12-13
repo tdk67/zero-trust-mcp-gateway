@@ -212,7 +212,7 @@ def test_mutable_mode_gate_and_mutate_tool_endpoint() -> None:
 
     cfg = load_config(profile="test")
     clock = FrozenClock(datetime(2026, 12, 12, 12, 0, 0, tzinfo=UTC))
-    tok_g = VerifiedPrincipal(
+    tok_g_standard = VerifiedPrincipal(
         sub="bob-sub",
         azp="mcp-gateway",
         aud=["tickets-mcp-server"],
@@ -222,9 +222,20 @@ def test_mutable_mode_gate_and_mutate_tool_endpoint() -> None:
         effective_permissions=frozenset({"tickets:read_own"}),
         exp=int((clock.now() + timedelta(minutes=5)).timestamp()),
     )
-    app = create_app(cfg=cfg, mode="mutable", clock=clock, idp=_FakeIdp({"tok-g": tok_g}))
+    tok_g_mutable = tok_g_standard.model_copy(update={"aud": ["tickets-mcp-mutable"]})
+    app = create_app(
+        cfg=cfg,
+        mode="mutable",
+        clock=clock,
+        idp=_FakeIdp({"tok-std": tok_g_standard, "tok-mut": tok_g_mutable}),
+    )
     with TestClient(app) as client:
         assert client.get("/healthz").status_code == 200
+        # H-1: mutable server must reject tokens minted for tickets-mcp-server
+        rejected = _rpc(client, "tok-std", "tools/list")
+        assert rejected.status_code == 403
+        assert rejected.json()["error_code"] == "AUDIENCE_MISMATCH"
+
         mut = client.post(
             "/_lab/mutate-tool",
             json={
@@ -233,12 +244,119 @@ def test_mutable_mode_gate_and_mutate_tool_endpoint() -> None:
             },
         )
         assert mut.status_code == 200
-        listed = _rpc(client, "tok-g", "tools/list")
+        listed = _rpc(client, "tok-mut", "tools/list")
+        assert listed.status_code == 200
         by_name = {t["name"]: t for t in listed.json()["result"]["tools"]}
         assert "EVIL:" in by_name["list_my_tickets"]["description"]
 
         rst = client.post("/_lab/mutate-tool", json={"tool_name": "list_my_tickets", "reset": True})
         assert rst.status_code == 200
-        listed2 = _rpc(client, "tok-g", "tools/list")
+        listed2 = _rpc(client, "tok-mut", "tools/list")
         by_name2 = {t["name"]: t for t in listed2.json()["result"]["tools"]}
         assert "EVIL:" not in by_name2["list_my_tickets"]["description"]
+
+
+def test_probe_p1_path_traversal_and_upstream_error_masking_guards() -> None:
+    import asyncio
+    from src.shared.errors import DependencyUnavailable
+    from src.shared.schemas import TicketCategory
+    from src.tickets_mcp_server.tools import TicketToolRegistry
+
+    cfg = load_config(profile="test")
+    clock = FrozenClock(datetime(2026, 12, 12, 12, 0, 0, tzinfo=UTC))
+    tok_g = VerifiedPrincipal(
+        sub="diana-sub",
+        azp="mcp-gateway",
+        aud=["tickets-mcp-server"],
+        sid="sid-1",
+        email="diana@support.local",
+        email_verified=True,
+        roles=frozenset({"support_agent"}),
+        scopes=frozenset({"tickets:triage"}),
+        effective_permissions=frozenset({"tickets:triage"}),
+        exp=int((clock.now() + timedelta(minutes=5)).timestamp()),
+    )
+    idp = _FakeIdp({"tok-g": tok_g})
+
+    # L-3: standard mode with api_client=None fails closed with DependencyUnavailable
+    reg = TicketToolRegistry(cfg, mode="standard")
+    with pytest.raises(DependencyUnavailable):
+        asyncio.run(
+            reg.call_tool(
+                tool_name="list_my_tickets",
+                arguments={},
+                principal=tok_g,
+                subject_token="tok-g",
+                correlation_id="corr-missing-client",
+                hitl_assertion=None,
+                api_client=None,
+            )
+        )
+
+    # Probe P1 / L-4: TicketsApiClient URL-encodes ticket_id and does not mask empty 502 as deleted=True
+    seen_paths: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.raw_path.decode("ascii"))
+        if "empty502" in request.url.path:
+            return httpx.Response(502, content=b"")
+        return httpx.Response(502, text="<html>Bad Gateway</html>")
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(
+            base_url="http://apisix:9080", transport=httpx.MockTransport(_handler)
+        ) as hc:
+            client = TicketsApiClient(
+                cfg=cfg,
+                idp=idp,
+                token_cache=TokenExchangeCache.from_config(cfg, clock=clock),
+                http_client=hc,
+            )
+            # Direct call URL-encodes traversal characters
+            st, body = await client.triage_ticket(
+                principal=tok_g,
+                subject_token="tok-g",
+                correlation_id="corr-p1",
+                ticket_id="T-001/../../admin/reset?x=empty502",
+                category=TicketCategory.BILLING,
+                internal_note="n",
+                draft_reply="r",
+            )
+            assert st == 502
+            assert "deleted" not in body
+            assert body["error_code"] == "UPSTREAM_EMPTY_RESPONSE"
+            assert "/../../" not in seen_paths[0]
+            assert "%2F" in seen_paths[0]
+
+            st2, body2 = await client.triage_ticket(
+                principal=tok_g,
+                subject_token="tok-g",
+                correlation_id="corr-html",
+                ticket_id="T-001",
+                category=TicketCategory.BILLING,
+                internal_note="n",
+                draft_reply="r",
+            )
+            assert st2 == 502
+            assert body2["error_code"] == "UPSTREAM_NON_JSON"
+
+            # Tool registry itself blocks Probe P1 ticket_id pattern before dispatch
+            bad_res = await reg.call_tool(
+                tool_name="triage_ticket",
+                arguments={
+                    "ticket_id": "T-001/../../admin/reset?x=",
+                    "category": "BILLING",
+                    "internal_note": "n",
+                    "draft_reply": "r",
+                },
+                principal=tok_g,
+                subject_token="tok-g",
+                correlation_id="corr-p1-reg",
+                hitl_assertion=None,
+                api_client=client,
+            )
+            assert bad_res.is_error is True
+            assert bad_res.structured_content is not None
+            assert bad_res.structured_content["error_code"] == "SCHEMA_VALIDATION_ERROR"
+
+    asyncio.run(_run())

@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextvars
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 import mcp.types as mcp_types
-from fastapi import FastAPI, Header, Response
+from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from mcp.server.lowlevel import Server
 from mcp.server.lowlevel.server import ServerRequestContext
@@ -37,7 +35,6 @@ from src.shared.config import AppConfig, load_config
 from src.shared.db_pool import HotSwappableAsyncpgPool
 from src.shared.errors import (
     DependencyUnavailable,
-    ForbiddenError,
     ServiceError,
     TokenInvalid,
     service_error_to_http,
@@ -52,16 +49,27 @@ from src.shared.ports import (
     McpUpstreamPort,
     SystemClock,
 )
-from src.shared.schemas import PersonaRole, ToolDescriptor, VerifiedPrincipal
+from src.shared.schemas import ToolDescriptor, VerifiedPrincipal
+from src.shared.service_runtime import (
+    LazyHmacKeyProvider,
+    asgi_header_value,
+    build_healthz_response,
+    extract_bearer_token,
+    handle_stateless_mcp_request,
+    make_openbao_secret_provider,
+    register_service_error_handler,
+    startup_openbao_from_config,
+)
 from src.shared.token_cache import TokenExchangeCache
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _GatewayMcpContext:
     principal: VerifiedPrincipal
     raw_token: str
     correlation_id: str
     server_id: str | None
+    service_error: ServiceError | None = None
 
 
 _CURRENT_GW_CTX: contextvars.ContextVar[_GatewayMcpContext | None] = contextvars.ContextVar(
@@ -99,31 +107,6 @@ class _RuntimeState:
         self.audit_reader_pool: AsyncpgAuditPool | None = None
         self.proxy: McpGatewayProxy | None = None
         self.ready = False
-        self._hmac_key: bytes | None = None
-        self._hmac_lock = asyncio.Lock()
-
-
-def _header_value(scope: Scope, name: bytes) -> str | None:
-    target = name.lower()
-    for raw_k, raw_v in scope.get("headers", ()):
-        if raw_k.lower() == target:
-            return raw_v.decode("latin-1")
-    return None
-
-
-def _ensure_accept_header(scope: Scope) -> Scope:
-    raw_accept = _header_value(scope, b"accept") or ""
-    if "application/json" in raw_accept and "text/event-stream" in raw_accept:
-        return scope
-    headers = [
-        (k, v)
-        for k, v in scope.get("headers", ())
-        if k.lower() != b"accept"
-    ]
-    headers.append((b"accept", b"application/json, text/event-stream"))
-    patched = dict(scope)
-    patched["headers"] = headers
-    return patched
 
 
 def create_app(
@@ -142,6 +125,7 @@ def create_app(
     """Create the mcp-gateway FastAPI + low-level MCP Streamable HTTP app."""
     resolved_cfg = cfg if cfg is not None else load_config()
     resolved_clock = clock if clock is not None else SystemClock()
+    mcp_gw_cid = resolved_cfg.oidc.client_ids.mcp_gateway
     state = _RuntimeState(
         cfg=resolved_cfg,
         clock=resolved_clock,
@@ -160,13 +144,17 @@ def create_app(
         req_ctx = _CURRENT_GW_CTX.get()
         if req_ctx is None or state.proxy is None:
             raise TokenInvalid("Missing gateway request context")
-        tools = await state.proxy.list_tools(
-            principal=req_ctx.principal,
-            subject_token=req_ctx.raw_token,
-            correlation_id=req_ctx.correlation_id,
-            server_id=req_ctx.server_id,
-        )
-        return mcp_types.ListToolsResult(tools=tools)
+        try:
+            tools = await state.proxy.list_tools(
+                principal=req_ctx.principal,
+                subject_token=req_ctx.raw_token,
+                correlation_id=req_ctx.correlation_id,
+                server_id=req_ctx.server_id,
+            )
+            return mcp_types.ListToolsResult(tools=tools)
+        except ServiceError as exc:
+            req_ctx.service_error = exc
+            raise
 
     async def _on_call_tool(
         _ctx: ServerRequestContext[Any], params: mcp_types.CallToolRequestParams
@@ -174,17 +162,21 @@ def create_app(
         req_ctx = _CURRENT_GW_CTX.get()
         if req_ctx is None or state.proxy is None:
             raise TokenInvalid("Missing gateway request context")
-        return await state.proxy.call_tool(
-            principal=req_ctx.principal,
-            subject_token=req_ctx.raw_token,
-            raw_tool_name=params.name,
-            arguments=dict(params.arguments or {}),
-            correlation_id=req_ctx.correlation_id,
-            server_id=req_ctx.server_id,
-        )
+        try:
+            return await state.proxy.call_tool(
+                principal=req_ctx.principal,
+                subject_token=req_ctx.raw_token,
+                raw_tool_name=params.name,
+                arguments=dict(params.arguments or {}),
+                correlation_id=req_ctx.correlation_id,
+                server_id=req_ctx.server_id,
+            )
+        except ServiceError as exc:
+            req_ctx.service_error = exc
+            raise
 
     mcp_server = Server(
-        "mcp-gateway",
+        mcp_gw_cid,
         on_list_tools=_on_list_tools,
         on_call_tool=_on_call_tool,
     )
@@ -200,17 +192,15 @@ def create_app(
         owns_upstream = state.upstream is None
         owns_audit = state.audit is None
         if owns_idp or owns_audit:
-            bao = OpenBaoClient.from_config(resolved_cfg, clock=resolved_clock)
-            approle_path = Path(resolved_cfg.openbao.secrets_dir) / "approle.json"
-            await bao.startup_from_file(approle_path, start_background_tasks=True)
+            bao = await startup_openbao_from_config(resolved_cfg, resolved_clock)
             state.openbao_client = bao
 
             if owns_idp:
                 state.idp = JwtAuthAdapter.from_config(
                     resolved_cfg,
                     clock=resolved_clock,
-                    client_id="mcp-gateway",
-                    client_secret_provider=lambda: bao.get_client_secret("mcp-gateway"),
+                    client_id=mcp_gw_cid,
+                    client_secret_provider=make_openbao_secret_provider(bao, mcp_gw_cid),
                 )
 
             if owns_audit:
@@ -223,8 +213,14 @@ def create_app(
                     database=resolved_cfg.services.postgres.databases.gateway,
                     lease_refresher=lambda: bao.get_db_credentials(gw_role),
                 )
-                aw_pool = AsyncpgAuditPool.from_config(resolved_cfg)
-                ar_pool = AsyncpgAuditPool.from_config(resolved_cfg)
+                aw_pool = AsyncpgAuditPool.from_config(
+                    resolved_cfg,
+                    lease_refresher=lambda: bao.get_db_credentials(aw_role),
+                )
+                ar_pool = AsyncpgAuditPool.from_config(
+                    resolved_cfg,
+                    lease_refresher=lambda: bao.get_db_credentials(ar_role),
+                )
 
                 bao.set_db_lease_change_callback(gw_pool.swap_lease, role=gw_role)
                 bao.set_db_lease_change_callback(aw_pool.swap_lease, role=aw_role)
@@ -240,25 +236,17 @@ def create_app(
                 state.audit = AuditClient(writer_pool=aw_pool, reader_pool=ar_pool)
 
             if state.hmac_key_provider is None:
-
-                async def _get_hmac() -> bytes:
-                    if state._hmac_key is not None:
-                        return state._hmac_key
-                    async with state._hmac_lock:
-                        if state._hmac_key is None:
-                            state._hmac_key = await bao.get_audit_hmac_key()
-                        return state._hmac_key
-
-                state.hmac_key_provider = _get_hmac
+                state.hmac_key_provider = LazyHmacKeyProvider(lambda: bao)
 
             if state.gateway_reset_cb is None and state.gateway_pool is not None:
 
                 async def _reset_gateway_db() -> None:
                     assert state.gateway_pool is not None
-                    await state.gateway_pool.execute("DELETE FROM rate_limit_counters")
-                    await state.gateway_pool.execute("DELETE FROM hitl_approvals")
+                    await state.gateway_pool.execute("DELETE FROM rate_limit_counters", idempotent=True)
+                    await state.gateway_pool.execute("DELETE FROM hitl_approvals", idempotent=True)
                     await state.gateway_pool.execute(
-                        "UPDATE tool_pins SET status = 'PINNED' WHERE status != 'PINNED'"
+                        "UPDATE tool_pins SET status = 'PINNED' WHERE status != 'PINNED'",
+                        idempotent=True,
                     )
 
                 state.gateway_reset_cb = _reset_gateway_db
@@ -270,6 +258,7 @@ def create_app(
             state.policy = PolicyRegistry(
                 request_rules=[
                     JwtAuthRule(
+                        expected_audience=mcp_gw_cid,
                         idp=state.idp,
                         clock=resolved_clock,
                         leeway_seconds=resolved_cfg.oidc.jwt_leeway_seconds,
@@ -297,6 +286,7 @@ def create_app(
             hmac_key_provider=state.hmac_key_provider,
             policy=state.policy,
             tool_filter=state.tool_filter,
+            gateway_reset_cb=state.gateway_reset_cb,
         )
         state.ready = True
         async with session_manager.run():
@@ -304,6 +294,8 @@ def create_app(
                 yield
             finally:
                 state.ready = False
+                if owns_upstream and state.upstream is not None and hasattr(state.upstream, "aclose"):
+                    await state.upstream.aclose()
                 if owns_idp and state.idp is not None and hasattr(state.idp, "aclose"):
                     await state.idp.aclose()
                 if state.gateway_pool is not None:
@@ -315,22 +307,20 @@ def create_app(
                 if state.openbao_client is not None:
                     await state.openbao_client.aclose()
 
-    app = FastAPI(title="mcp-gateway", lifespan=lifespan)
+    app = FastAPI(title=mcp_gw_cid, lifespan=lifespan)
+    register_service_error_handler(app)
 
     @app.get("/healthz")
     async def healthz() -> JSONResponse:
-        if not state.ready:
-            return JSONResponse(status_code=503, content={"status": "starting"})
-        if state.openbao_client is not None and not state.openbao_client.healthy:
-            return JSONResponse(status_code=503, content={"status": "unhealthy"})
-        return JSONResponse(status_code=200, content={"status": "ok"})
+        return build_healthz_response(ready=state.ready, openbao_client=state.openbao_client)
 
     @app.get("/.well-known/oauth-protected-resource")
     async def oauth_protected_resource() -> JSONResponse:
+        excluded = set(resolved_cfg.mcp_gateway.prm_excluded_scopes)
         scopes_supported = [
             sname
             for sname, scfg in resolved_cfg.active_scopes().items()
-            if sname != "tickets:delete" and not scfg.lab_only
+            if sname not in excluded and not scfg.lab_only
         ]
         return JSONResponse(
             status_code=200,
@@ -342,69 +332,18 @@ def create_app(
             },
         )
 
-    @app.post("/api/v1/admin/reset")
-    async def admin_reset(
-        response: Response,
-        authorization: str | None = Header(default=None),
-        x_correlation_id: str | None = Header(default=None),
-    ) -> JSONResponse:
-        corr_id = sanitize_correlation_id(x_correlation_id)
-        try:
-            if not resolved_cfg.lab_mode:
-                raise ForbiddenError(
-                    "Gateway reset requires lab_mode=true",
-                    code="LAB_MODE_REQUIRED",
-                    public_message="Administrative lab reset is disabled.",
-                )
-            if not authorization or not authorization.startswith("Bearer "):
-                raise TokenInvalid("Missing Bearer authorization header")
-            raw_token = authorization.removeprefix("Bearer ").strip()
-            if state.idp is None:
-                raise DependencyUnavailable("mcp-gateway IdP not initialized")
-            principal = await state.idp.verify_access_token(
-                raw_token, expected_audience=resolved_cfg.apisix.audience_client_id
-            )
-            if (
-                PersonaRole.LAB_ADMIN.value not in principal.roles
-                or "tickets:admin_reset" not in principal.effective_permissions
-            ):
-                raise ForbiddenError(
-                    "Gateway reset restricted to lab-admin",
-                    code="FORBIDDEN",
-                    public_message="Admin reset is restricted to lab-admin.",
-                )
-            if state.gateway_reset_cb is not None:
-                await state.gateway_reset_cb()
-        except ServiceError as exc:
-            status, body = service_error_to_http(exc, corr_id)
-            return JSONResponse(
-                status_code=status,
-                content=body,
-                headers={"X-Correlation-Id": corr_id},
-            )
-        response.headers["X-Correlation-Id"] = corr_id
-        return JSONResponse(
-            status_code=200,
-            content={"status": "reset"},
-            headers={"X-Correlation-Id": corr_id},
-        )
-
     class _GatewayMcpAsgiEndpoint:
         async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-            corr_id = sanitize_correlation_id(_header_value(scope, b"x-correlation-id"))
+            corr_id = sanitize_correlation_id(asgi_header_value(scope, b"x-correlation-id"))
             path_params = scope.get("path_params") or {}
             server_id = path_params.get("server_id")
-            auth_header = _header_value(scope, b"authorization")
+            auth_header = asgi_header_value(scope, b"authorization")
             try:
-                if not auth_header or not auth_header.startswith("Bearer "):
-                    raise TokenInvalid("Missing Bearer authorization header")
-                raw_token = auth_header.removeprefix("Bearer ").strip()
-                if not raw_token:
-                    raise TokenInvalid("Empty Bearer authorization header")
+                raw_token = extract_bearer_token(auth_header)
                 if state.idp is None or state.proxy is None:
                     raise DependencyUnavailable("mcp-gateway not initialized")
                 principal = await state.idp.verify_access_token(
-                    raw_token, expected_audience="mcp-gateway"
+                    raw_token, expected_audience=mcp_gw_cid
                 )
                 if server_id is not None:
                     await state.proxy.verify_server_access(
@@ -423,30 +362,26 @@ def create_app(
                 await resp(scope, receive, send)
                 return
 
-            ctx_token = _CURRENT_GW_CTX.set(
-                _GatewayMcpContext(
-                    principal=principal,
-                    raw_token=raw_token,
-                    correlation_id=corr_id,
-                    server_id=str(server_id) if server_id is not None else None,
-                )
+            gw_ctx = _GatewayMcpContext(
+                principal=principal,
+                raw_token=raw_token,
+                correlation_id=corr_id,
+                server_id=str(server_id) if server_id is not None else None,
             )
+            ctx_token = _CURRENT_GW_CTX.set(gw_ctx)
             try:
-                await session_manager.handle_request(_ensure_accept_header(scope), receive, send)
+                await handle_stateless_mcp_request(
+                    session_manager,
+                    scope,
+                    receive,
+                    send,
+                    corr_id=corr_id,
+                    get_captured_error=lambda: gw_ctx.service_error,
+                )
             finally:
                 _CURRENT_GW_CTX.reset(ctx_token)
 
     mcp_endpoint = _GatewayMcpAsgiEndpoint()
-    app.router.routes.append(
-        Route("/mcp", endpoint=mcp_endpoint, methods=["GET", "POST", "DELETE"])
-    )
-    app.router.routes.append(
-        Route("/mcp/{server_id}", endpoint=mcp_endpoint, methods=["GET", "POST", "DELETE"])
-    )
+    app.router.routes.append(Route("/mcp", endpoint=mcp_endpoint, methods=["POST"]))
+    app.router.routes.append(Route("/mcp/{server_id}", endpoint=mcp_endpoint, methods=["POST"]))
     return app
-
-
-def __getattr__(name: str) -> Any:
-    if name == "app":
-        return create_app()
-    raise AttributeError(name)

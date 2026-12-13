@@ -6,7 +6,6 @@ import contextvars
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Literal
 
 import httpx
@@ -27,17 +26,26 @@ from src.shared.jwt_auth import JwtAuthAdapter
 from src.shared.openbao_client import OpenBaoClient
 from src.shared.ports import ClockPort, IdentityProviderPort, SystemClock
 from src.shared.schemas import VerifiedPrincipal
+from src.shared.service_runtime import (
+    asgi_header_value,
+    build_healthz_response,
+    extract_bearer_token,
+    handle_stateless_mcp_request,
+    make_openbao_secret_provider,
+    startup_openbao_from_config,
+)
 from src.shared.token_cache import TokenExchangeCache
 from src.tickets_mcp_server.api_client import TicketsApiClient
 from src.tickets_mcp_server.tools import TicketToolRegistry
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _McpRequestContext:
     principal: VerifiedPrincipal
     raw_token: str
     correlation_id: str
     hitl_assertion: str | None
+    service_error: ServiceError | None = None
 
 
 _CURRENT_CTX: contextvars.ContextVar[_McpRequestContext | None] = contextvars.ContextVar(
@@ -77,29 +85,6 @@ class _RuntimeState:
         self.ready = False
 
 
-def _header_value(scope: Scope, name: bytes) -> str | None:
-    target = name.lower()
-    for raw_k, raw_v in scope.get("headers", ()):
-        if raw_k.lower() == target:
-            return raw_v.decode("latin-1")
-    return None
-
-
-def _ensure_accept_header(scope: Scope) -> Scope:
-    raw_accept = _header_value(scope, b"accept") or ""
-    if "application/json" in raw_accept and "text/event-stream" in raw_accept:
-        return scope
-    headers = [
-        (k, v)
-        for k, v in scope.get("headers", ())
-        if k.lower() != b"accept"
-    ]
-    headers.append((b"accept", b"application/json, text/event-stream"))
-    patched = dict(scope)
-    patched["headers"] = headers
-    return patched
-
-
 def create_app(
     *,
     cfg: AppConfig | None = None,
@@ -124,6 +109,10 @@ def create_app(
         http_client=http_client,
     )
 
+    cids = resolved_cfg.oidc.client_ids
+    server_id = cids.tickets_mcp_mutable if mode == "mutable" else cids.tickets_mcp_server
+    expected_aud = resolved_cfg.mcp_gateway.servers[server_id].audience
+
     async def _on_list_tools(
         _ctx: ServerRequestContext[Any], _params: mcp_types.PaginatedRequestParams | None
     ) -> mcp_types.ListToolsResult:
@@ -135,19 +124,22 @@ def create_app(
         req_ctx = _CURRENT_CTX.get()
         if req_ctx is None:
             raise TokenInvalid("Missing authenticated MCP request context")
-        return await state.registry.call_tool(
-            tool_name=params.name,
-            arguments=dict(params.arguments or {}),
-            principal=req_ctx.principal,
-            subject_token=req_ctx.raw_token,
-            correlation_id=req_ctx.correlation_id,
-            hitl_assertion=req_ctx.hitl_assertion,
-            api_client=state.api_client,
-        )
+        try:
+            return await state.registry.call_tool(
+                tool_name=params.name,
+                arguments=dict(params.arguments or {}),
+                principal=req_ctx.principal,
+                subject_token=req_ctx.raw_token,
+                correlation_id=req_ctx.correlation_id,
+                hitl_assertion=req_ctx.hitl_assertion,
+                api_client=state.api_client,
+            )
+        except ServiceError as exc:
+            req_ctx.service_error = exc
+            raise
 
-    server_name = "tickets-mcp-mutable" if mode == "mutable" else "tickets-mcp-server"
     mcp_server = Server(
-        server_name,
+        server_id,
         on_list_tools=_on_list_tools,
         on_call_tool=_on_call_tool,
     )
@@ -163,15 +155,14 @@ def create_app(
         owns_api = state.api_client is None and mode == "standard"
         if owns_idp:
             if mode == "standard":
-                bao = OpenBaoClient.from_config(resolved_cfg, clock=resolved_clock)
-                approle_path = Path(resolved_cfg.openbao.secrets_dir) / "approle.json"
-                await bao.startup_from_file(approle_path, start_background_tasks=True)
+                bao = await startup_openbao_from_config(resolved_cfg, resolved_clock)
                 state.openbao_client = bao
+                tmcp_cid = cids.tickets_mcp_server
                 state.idp = JwtAuthAdapter.from_config(
                     resolved_cfg,
                     clock=resolved_clock,
-                    client_id="tickets-mcp-server",
-                    client_secret_provider=lambda: bao.get_client_secret("tickets-mcp-server"),
+                    client_id=tmcp_cid,
+                    client_secret_provider=make_openbao_secret_provider(bao, tmcp_cid),
                 )
             else:
                 # Mutable AT-5b fixture mounts no AppRole volume and performs JWKS-only verification.
@@ -200,15 +191,15 @@ def create_app(
                 if state.openbao_client is not None:
                     await state.openbao_client.aclose()
 
-    app = FastAPI(title=server_name, lifespan=lifespan)
+    app = FastAPI(title=server_id, lifespan=lifespan)
 
     @app.get("/healthz")
     async def healthz() -> JSONResponse:
-        if not state.ready:
-            return JSONResponse(status_code=503, content={"status": "starting"})
-        if state.openbao_client is not None and not state.openbao_client.healthy:
-            return JSONResponse(status_code=503, content={"status": "unhealthy"})
-        return JSONResponse(status_code=200, content={"status": "ok", "mode": mode})
+        return build_healthz_response(
+            ready=state.ready,
+            openbao_client=state.openbao_client,
+            extra_ok={"mode": mode},
+        )
 
     if mode == "mutable":
 
@@ -234,18 +225,12 @@ def create_app(
                 content={"status": "mutated", "tool": mutated.model_dump(by_alias=True, exclude_none=True)},
             )
 
-    expected_aud = "tickets-mcp-server"
-
     class _McpAsgiEndpoint:
         async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-            corr_id = sanitize_correlation_id(_header_value(scope, b"x-correlation-id"))
-            auth_header = _header_value(scope, b"authorization")
+            corr_id = sanitize_correlation_id(asgi_header_value(scope, b"x-correlation-id"))
+            auth_header = asgi_header_value(scope, b"authorization")
             try:
-                if not auth_header or not auth_header.startswith("Bearer "):
-                    raise TokenInvalid("Missing Bearer authorization header")
-                raw_token = auth_header.removeprefix("Bearer ").strip()
-                if not raw_token:
-                    raise TokenInvalid("Empty Bearer authorization header")
+                raw_token = extract_bearer_token(auth_header)
                 if state.idp is None:
                     raise DependencyUnavailable("tickets-mcp-server IdP not initialized")
                 principal = await state.idp.verify_access_token(
@@ -261,22 +246,28 @@ def create_app(
                 await resp(scope, receive, send)
                 return
 
-            hitl_assertion = _header_value(scope, b"x-hitl-assertion")
-            ctx_token = _CURRENT_CTX.set(
-                _McpRequestContext(
-                    principal=principal,
-                    raw_token=raw_token,
-                    correlation_id=corr_id,
-                    hitl_assertion=hitl_assertion,
-                )
+            hitl_assertion = asgi_header_value(scope, b"x-hitl-assertion")
+            req_ctx = _McpRequestContext(
+                principal=principal,
+                raw_token=raw_token,
+                correlation_id=corr_id,
+                hitl_assertion=hitl_assertion,
             )
+            ctx_token = _CURRENT_CTX.set(req_ctx)
             try:
-                await session_manager.handle_request(_ensure_accept_header(scope), receive, send)
+                await handle_stateless_mcp_request(
+                    session_manager,
+                    scope,
+                    receive,
+                    send,
+                    corr_id=corr_id,
+                    get_captured_error=lambda: req_ctx.service_error,
+                )
             finally:
                 _CURRENT_CTX.reset(ctx_token)
 
     app.router.routes.append(
-        Route("/mcp", endpoint=_McpAsgiEndpoint(), methods=["GET", "POST", "DELETE"])
+        Route("/mcp", endpoint=_McpAsgiEndpoint(), methods=["POST"])
     )
     return app
 
@@ -284,9 +275,3 @@ def create_app(
 def create_mutable_app() -> FastAPI:
     """Factory entrypoint for `tickets-mcp-mutable` container (`--mode=mutable`)."""
     return create_app(mode="mutable")
-
-
-def __getattr__(name: str) -> Any:
-    if name == "app":
-        return create_app(mode="standard")
-    raise AttributeError(name)

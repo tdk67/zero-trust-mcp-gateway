@@ -13,6 +13,7 @@ from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from src.shared.config import AppConfig, load_config, validate_required_env
+from src.shared.db_pool import SSLMODE_TO_ASYNCPG
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,16 +43,6 @@ MIGRATION_TARGETS: dict[str, MigrationTarget] = {
     ),
 }
 
-_SSLMODE_TO_ASYNCPG: dict[str, bool | str] = {
-    "disable": False,
-    "allow": "allow",
-    "prefer": "prefer",
-    "require": "require",
-    "verify-ca": "verify-ca",
-    "verify-full": "verify-full",
-}
-
-
 def resolve_db_name(cfg: AppConfig, db_key: str) -> str:
     """Resolve physical database name from AppConfig.services.postgres.databases."""
     db_map = {
@@ -79,9 +70,9 @@ def build_async_migration_url(cfg: AppConfig, db_key: str, postgres_password: st
 
 def build_asyncpg_connect_args(sslmode: str) -> dict[str, Any]:
     """Map PostgreSQL sslmode config string to asyncpg `connect_args`."""
-    if sslmode not in _SSLMODE_TO_ASYNCPG:
+    if sslmode not in SSLMODE_TO_ASYNCPG:
         raise ValueError(f"Unsupported PostgreSQL sslmode: {sslmode!r}")
-    return {"ssl": _SSLMODE_TO_ASYNCPG[sslmode]}
+    return {"ssl": SSLMODE_TO_ASYNCPG[sslmode]}
 
 
 def _run_sync_migrations(connection: Connection) -> None:

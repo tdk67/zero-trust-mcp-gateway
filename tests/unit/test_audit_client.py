@@ -258,6 +258,19 @@ class TestAuditClient:
             # Original epoch events remain intact on disk
             assert len(await client.query_events(epoch1)) == 2
 
+            # Empty lab_epochs fails closed with AuditUnavailable rather than defaulting to 1
+            store.epochs.clear()
+            store.epochs.append(0)  # placeholder replaced below
+            orig_fetchval = client._reader_pool.fetchval  # type: ignore[union-attr]
+
+            async def _none_fetchval(_q: str, *_a: Any) -> Any:
+                return None
+
+            client._reader_pool.fetchval = _none_fetchval  # type: ignore[method-assign,union-attr]
+            with pytest.raises(AuditUnavailable, match="uninitialized"):
+                await client.current_lab_run_id()
+            client._reader_pool.fetchval = orig_fetchval  # type: ignore[method-assign,union-attr]
+
         asyncio.run(_run())
 
     def test_fail_closed_503_and_redacted_error_envelope(self) -> None:

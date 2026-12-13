@@ -4,19 +4,21 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from pathlib import Path
-from typing import Any
 
 import httpx
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI
 
-from src.shared.audit_client import sanitize_correlation_id
 from src.shared.config import AppConfig, load_config, validate_required_env
-from src.shared.errors import DependencyUnavailable, ServiceError, service_error_to_http
+from src.shared.errors import DependencyUnavailable
 from src.shared.jwt_auth import JwtAuthAdapter
 from src.shared.openbao_client import OpenBaoClient
 from src.shared.ports import ClockPort, IdentityProviderPort, SystemClock
+from src.shared.service_runtime import (
+    make_openbao_secret_provider,
+    register_service_error_handler,
+    startup_openbao_from_config,
+)
+from src.shared.token_cache import TokenExchangeCache
 from src.web_bff.api_routes import InMemorySessionStore, build_bff_router
 
 
@@ -36,11 +38,8 @@ class _RuntimeState:
         self.client_secret_provider = client_secret_provider
         self.http_client = http_client
         self.openbao_client: OpenBaoClient | None = None
-        self.session_store = InMemorySessionStore(
-            idle_ttl_seconds=cfg.session.idle_ttl_seconds,
-            max_ttl_seconds=cfg.session.max_ttl_seconds,
-            clock=clock,
-        )
+        self.session_store = InMemorySessionStore.from_config(cfg, clock=clock)
+        self.token_cache = TokenExchangeCache.from_config(cfg, clock=clock)
         self.ready = False
 
 
@@ -58,6 +57,7 @@ def create_app(
     if session_secret is None:
         validate_required_env(["BFF_SESSION_SECRET"])
     resolved_clock = clock if clock is not None else SystemClock()
+    web_app_cid = resolved_cfg.oidc.client_ids.web_app
     state = _RuntimeState(
         cfg=resolved_cfg,
         clock=resolved_clock,
@@ -71,16 +71,14 @@ def create_app(
         owns_idp = state.idp is None
         owns_http = state.http_client is None
         if owns_idp:
-            bao = OpenBaoClient.from_config(resolved_cfg, clock=resolved_clock)
-            approle_path = Path(resolved_cfg.openbao.secrets_dir) / "approle.json"
-            await bao.startup_from_file(approle_path, start_background_tasks=True)
+            bao = await startup_openbao_from_config(resolved_cfg, resolved_clock)
             state.openbao_client = bao
             if state.client_secret_provider is None:
-                state.client_secret_provider = lambda: bao.get_client_secret("web-app")
+                state.client_secret_provider = make_openbao_secret_provider(bao, web_app_cid)
             state.idp = JwtAuthAdapter.from_config(
                 resolved_cfg,
                 clock=resolved_clock,
-                client_id="web-app",
+                client_id=web_app_cid,
                 client_secret_provider=state.client_secret_provider,
             )
 
@@ -101,17 +99,8 @@ def create_app(
             if state.openbao_client is not None:
                 await state.openbao_client.aclose()
 
-    app = FastAPI(title="web-bff", lifespan=lifespan)
-
-    @app.exception_handler(ServiceError)
-    async def _handle_service_error(request: Request, exc: ServiceError) -> JSONResponse:
-        corr_id = sanitize_correlation_id(request.headers.get("X-Correlation-Id"))
-        status, body = service_error_to_http(exc, corr_id)
-        return JSONResponse(
-            status_code=status,
-            content=body,
-            headers={"X-Correlation-Id": corr_id},
-        )
+    app = FastAPI(title=web_app_cid, lifespan=lifespan)
+    register_service_error_handler(app)
 
     def _get_idp() -> IdentityProviderPort:
         if state.idp is None:
@@ -143,12 +132,7 @@ def create_app(
             get_client_secret=_get_secret,
             get_http=_get_http,
             is_healthy=_is_healthy,
+            token_cache=state.token_cache,
         )
     )
     return app
-
-
-def __getattr__(name: str) -> Any:
-    if name == "app":
-        return create_app()
-    raise AttributeError(name)

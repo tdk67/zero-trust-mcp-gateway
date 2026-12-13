@@ -202,7 +202,11 @@ def test_shipping_realm_structural_parity_with_verified_spike_realm(
             "optionalClientScopes",
             "attributes",
         ):
-            assert sh.get(field) == sc.get(field), f"Client {cid} mismatch on {field}"
+            if cid == "mcp-gateway" and field == "optionalClientScopes":
+                assert "aud-tickets-mcp-mutable" in (sh.get(field) or [])
+                assert [s for s in (sh.get(field) or []) if s != "aud-tickets-mcp-mutable"] == sc.get(field)
+            else:
+                assert sh.get(field) == sc.get(field), f"Client {cid} mismatch on {field}"
 
     spike_scope_maps = {
         m["clientScope"]: set(m["roles"])
@@ -238,8 +242,13 @@ def test_default_realm_matches_test_realm_minus_lab_only_entities() -> None:
     default_realm = build_realm_export(load_config(profile="default"))
     test_realm = build_realm_export(load_config(profile="test"))
 
-    lab_cids = {"lab-admin", "test-short-ttl"}
-    lab_scopes = {"tickets:admin_reset", "aud-lab-admin", "aud-test-short-ttl"}
+    lab_cids = {"lab-admin", "test-short-ttl", "tickets-mcp-mutable"}
+    lab_scopes = {
+        "tickets:admin_reset",
+        "aud-lab-admin",
+        "aud-test-short-ttl",
+        "aud-tickets-mcp-mutable",
+    }
     lab_roles = {"lab_admin"}
     lab_users = {"lab-admin"}
 
@@ -251,7 +260,16 @@ def test_default_realm_matches_test_realm_minus_lab_only_entities() -> None:
     filtered_test["clientScopes"] = [
         cs for cs in test_realm["clientScopes"] if cs["name"] not in lab_scopes
     ]
-    filtered_test["clients"] = [c for c in test_realm["clients"] if c["clientId"] not in lab_cids]
+    filtered_clients = []
+    for c in test_realm["clients"]:
+        if c["clientId"] in lab_cids:
+            continue
+        c_copy = dict(c)
+        c_copy["optionalClientScopes"] = [
+            s for s in c["optionalClientScopes"] if s not in lab_scopes
+        ]
+        filtered_clients.append(c_copy)
+    filtered_test["clients"] = filtered_clients
     filtered_test["scopeMappings"] = [
         m
         for m in test_realm["scopeMappings"]

@@ -252,6 +252,25 @@
       ]
     },
     {
+      "name": "aud-tickets-mcp-mutable",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "aud-mapper-tickets-mcp-mutable",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.client.audience": "tickets-mcp-mutable",
+            "id.token.claim": "false",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
       "name": "aud-mcp-gateway-hitl",
       "protocol": "openid-connect",
       "attributes": {
@@ -502,7 +521,8 @@
         "tickets:read_all",
         "tickets:triage",
         "tickets:refund",
-        "aud-tickets-mcp-server"
+        "aud-tickets-mcp-server",
+        "aud-tickets-mcp-mutable"
       ],
       "attributes": {
         "access.token.lifespan": "60",
@@ -536,6 +556,20 @@
         "standard.token.exchange.enabled": "true",
         "standard.token.exchange.enableRefreshRequestedTokenType": "SAME_SESSION"
       }
+    },
+    {
+      "clientId": "tickets-mcp-mutable",
+      "enabled": true,
+      "bearerOnly": true,
+      "publicClient": false,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "fullScopeAllowed": false,
+      "redirectUris": [],
+      "defaultClientScopes": [],
+      "optionalClientScopes": [],
+      "attributes": {}
     },
     {
       "clientId": "mcp-gateway-hitl",

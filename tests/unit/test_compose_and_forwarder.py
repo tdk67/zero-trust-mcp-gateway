@@ -56,6 +56,8 @@ def test_compose_12_networks_ports_tmpfs_and_ordering() -> None:
         "api": True,
         "backend": True,
         "data": True,
+        "data-tickets": True,
+        "data-gateway": True,
         "idp-edge": True,
         "idp-agent": True,
         "idp-mcp": True,
@@ -81,16 +83,16 @@ def test_compose_12_networks_ports_tmpfs_and_ordering() -> None:
 
     # Exact network memberships per DESIGN §2.3
     expected_service_nets = {
-        "postgres": {"data"},
+        "postgres": {"data", "data-tickets", "data-gateway"},
         "db-migrate": {"data"},
         "mailpit": {"edge", "smtp"},
         "openbao": {"data", "idp-edge", "idp-agent", "idp-mcp", "idp-backend"},
         "keycloak": {"edge", "data", "idp-edge", "idp-agent", "idp-mcp", "idp-backend", "smtp"},
         "apisix": {"api", "backend", "idp-backend"},
-        "tickets-api": {"backend", "data", "idp-backend"},
+        "tickets-api": {"backend", "data-tickets", "idp-backend"},
         "tickets-mcp-server": {"mcp", "api", "idp-mcp"},
         "tickets-mcp-mutable": {"mcp", "idp-mcp"},
-        "mcp-gateway": {"agent", "mcp", "data", "idp-mcp"},
+        "mcp-gateway": {"agent", "mcp", "data-gateway", "idp-mcp"},
         "ai-agent": {"agent", "idp-agent", "llm-egress"},
         "web-bff": {"edge", "agent", "api", "idp-edge"},
         "tester": {"edge", "agent", "mcp", "api", "backend", "data"},
@@ -169,6 +171,7 @@ def test_compose_12_networks_ports_tmpfs_and_ordering() -> None:
     assert "OPENBAO_ROOT_TOKEN" not in tester_env
     assert "test" in services["tester"]["profiles"]
     assert "test" in services["tickets-mcp-mutable"]["profiles"]
+    assert test_overlay["services"]["tickets-mcp-mutable"]["profiles"] == []
     assert services["tester"]["image"] == "ztmcp-python-tester:local"
     assert services["tester"]["build"]["target"] == "tester"
 
@@ -184,6 +187,7 @@ def test_compose_12_networks_ports_tmpfs_and_ordering() -> None:
         assert services[svc_name]["image"] == "ztmcp-python:local"
         assert "build" not in services[svc_name]
         assert services[svc_name]["environment"]["APP_PROFILE"] == "default"
+        assert "--factory" in services[svc_name]["command"]
     for svc_name in (*runtime_services, "tester"):
         assert services[svc_name]["depends_on"]["openbao-init"]["condition"] == "service_completed_successfully"
 

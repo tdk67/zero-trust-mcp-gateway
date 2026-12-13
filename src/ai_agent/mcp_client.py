@@ -4,22 +4,40 @@ from __future__ import annotations
 
 from typing import Any
 
-from mcp import ClientSession
-from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+import httpx
 
-from src.mcp_gateway.proxy import _mcp_tool_to_descriptor
 from src.shared.config import AppConfig
 from src.shared.errors import DependencyUnavailable, ServiceError
+from src.shared.mcp_session import StreamableHttpMcpClient
 from src.shared.schemas import ToolDescriptor
 
 
 class GatewayMcpClient:
-    """Connects to mcp-gateway `/mcp` using Token_A (never bypassing the gateway)."""
+    """Connects to mcp-gateway `/mcp` using Token_A with pooled keep-alive HTTP client."""
 
-    def __init__(self, cfg: AppConfig) -> None:
+    def __init__(
+        self,
+        cfg: AppConfig,
+        *,
+        mcp_client: StreamableHttpMcpClient | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
         self._cfg = cfg
         gw = cfg.services.mcp_gateway
         self._mcp_url = f"http://{gw.host}:{gw.port}/mcp"
+        self._owns_client = mcp_client is None
+        self._mcp = (
+            mcp_client
+            if mcp_client is not None
+            else StreamableHttpMcpClient(
+                timeout_seconds=float(cfg.timeouts.http_seconds),
+                http_client=http_client,
+            )
+        )
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._mcp.aclose()
 
     async def list_tools(
         self, token_a: str, correlation_id: str
@@ -29,18 +47,12 @@ class GatewayMcpClient:
             "X-Correlation-Id": correlation_id,
         }
         try:
-            async with create_mcp_http_client(headers=headers) as http_client:
-                async with streamable_http_client(
-                    self._mcp_url, http_client=http_client, terminate_on_close=False
-                ) as (read_stream, write_stream):
-                    async with ClientSession(read_stream, write_stream) as session:
-                        await session.initialize()
-                        res = await session.list_tools()
-                        descriptors: list[ToolDescriptor] = []
-                        for tool in res.tools:
-                            sid = tool.name.split(".", 1)[0] if "." in tool.name else "mcp-gateway"
-                            descriptors.append(_mcp_tool_to_descriptor(sid, tool))
-                        return descriptors
+            return await self._mcp.list_tools(
+                self._mcp_url,
+                self._cfg.oidc.client_ids.mcp_gateway,
+                headers,
+                namespace_from_tool_name=True,
+            )
         except ServiceError:
             raise
         except Exception as exc:
@@ -62,22 +74,7 @@ class GatewayMcpClient:
             "X-Correlation-Id": correlation_id,
         }
         try:
-            async with create_mcp_http_client(headers=headers) as http_client:
-                async with streamable_http_client(
-                    self._mcp_url, http_client=http_client, terminate_on_close=False
-                ) as (read_stream, write_stream):
-                    async with ClientSession(read_stream, write_stream) as session:
-                        await session.initialize()
-                        res = await session.call_tool(tool_name, arguments=arguments)
-                        content_items = [
-                            item.model_dump(by_alias=True, exclude_none=True)
-                            for item in res.content
-                        ]
-                        return {
-                            "content": content_items,
-                            "structuredContent": res.structured_content,
-                            "isError": bool(res.is_error),
-                        }
+            return await self._mcp.call_tool(self._mcp_url, tool_name, arguments, headers)
         except ServiceError:
             raise
         except Exception as exc:

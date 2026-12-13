@@ -247,7 +247,7 @@ class PostgresTicketRepository:
                     t.created_at,
                 )
 
-        await self._pool.run_in_transaction(_reset)
+        await self._pool.run_in_transaction(_reset, idempotent=True)
 
     async def seed_if_empty(self) -> None:
         fixtures = build_seed_tickets(self._cfg)
@@ -270,4 +270,4 @@ class PostgresTicketRepository:
                     t.created_at,
                 )
 
-        await self._pool.run_in_transaction(_seed)
+        await self._pool.run_in_transaction(_seed, idempotent=True)

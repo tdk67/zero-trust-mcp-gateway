@@ -77,17 +77,18 @@ docker compose -p ztt03b -f docker-compose.yml -f docker-compose.test.yml -f tes
 
 ---
 
-## Milestone A Full-Stack Verification (`T-04`–`T-08a`)
+## Milestone A Full-Stack Verification & `review_11` Remediation (`T-04`–`T-08a`)
 
 **Recorded:** 2026-12-13
-**Environment:** Windows 11 + WSL2 (`Ubuntu-24.04`), full `test`-profile Compose stack (`postgres`, `mailpit`, `openbao`, `keycloak`, `secrets-holder`, `db-migrate`, `openbao-init`, `apisix`, `tickets-api`, `tickets-mcp-server`, `mcp-gateway`, `ai-agent`, `web-bff`, `tester`)
+**Environment:** Windows 11 + WSL2 (`Ubuntu-24.04`), full `test`-profile Compose stack (`postgres`, `mailpit`, `openbao`, `keycloak`, `secrets-holder`, `db-migrate`, `openbao-init`, `apisix`, `tickets-api`, `tickets-mcp-server`, `tickets-mcp-mutable`, `mcp-gateway`, `ai-agent`, `web-bff`, `tester`) over `14` Compose networks (`data-tickets` / `data-gateway` split)
 
 ### Summary
 
 | Check | Result | Timing / Evidence |
 |---|---|---|
-| Full-stack cold boot (`up -d --wait` with parallel Python service startup + `/healthz`) | **Passed (`<= 120s` `NFR-3` budget)** | **`106s`** |
-| Unit tests (`uv run pytest -v`) | **110 passed, 0 failed** | `12.59s` |
-| Live Integration Suite (`tester` across 9 integration files) | **28 passed, 1 skipped** (`CONFORMANCE_WHOAMI_STUB` skipped against real `tickets-api`) | `106.63s` (`T-AUTH-1..2`, `T-CRUD-1`, `T-DISC-1`, `AT-1.1..1.3`, `AT-2.1..2.4`, `AT-3.1..3.4`, `T-02c`/`T-03a`/`T-03b` regressions) |
-| `AT-2.5` Container Reachability Matrix (`tests.support.probe`) | **19 allowed `REACHABLE` (`exit 0`), 12 forbidden `BLOCKED_OK` (`exit 1`), 3 L7 `401` blocks** | `ai-agent` blocked from `apisix:9080`, `tickets-api:8001`, `tickets-mcp-server:8002`, `postgres:5432`; `web-bff` blocked from `tickets-api:8001`, `postgres:5432`; `mcp-gateway` blocked from `apisix:9080`; `tickets-mcp-server` blocked from `tickets-api:8001`, `postgres:5432`; `tickets-api` blocked from `tickets-mcp-server:8002`, `ai-agent:8004`, `web-bff:8005`; unauthenticated `ai-agent -> web-bff:8005`, `web-bff -> tickets-mcp-server:8002`, and `mcp-gateway -> tickets-api:8001` return `401` |
+| Full-stack cold boot (`up -d --wait` with parallel Python service startup + `/healthz`) | **Passed (`<= 120s` `NFR-3` budget)** | **`110s`** |
+| Unit tests (`uv run pytest -v`) | **136 passed, 0 failed** | Covers `review_11` remediations (`H-1`–`H-2`, `M-1`–`M-5`, `L-1`–`L-8`, `N-1`–`N-7`), 14-network Compose topology, and split test suites |
+| Live Integration Suite (`tester` across 9 integration files) | **28 passed, 1 skipped** (`CONFORMANCE_WHOAMI_STUB` skipped against real `tickets-api`) | `60.18s` (`T-AUTH-1..2`, `T-CRUD-1`, `T-DISC-1`, `AT-1.1..1.3`, `AT-2.1..2.4` + live `H-1` cross-audience rejection between `tickets-mcp-server` & `tickets-mcp-mutable`, `AT-3.1..3.4`, `T-02c`/`T-03a`/`T-03b` regressions) |
+| Lab Reset CLI (`scripts/reset_lab.py --profile test`) | **Passed (`exit 0`)** | `Lab reset complete: lab_run_id=7 in 0.05s` |
+| `AT-2.5` Container Reachability Matrix (`tests.support.probe`) | **20 allowed `REACHABLE` (`exit 0`), 13 forbidden `BLOCKED_OK` (`exit 1`), 2 L7 `401` blocks** | `ai-agent` blocked from `apisix:9080`, `tickets-api:8001`, `tickets-mcp-server:8002`, `postgres:5432`; `web-bff` blocked from `tickets-api:8001`, `postgres:5432`; `mcp-gateway` blocked from `apisix:9080` and `tickets-api:8001` at L4; `tickets-mcp-server` blocked from `tickets-api:8001`, `postgres:5432`; `tickets-api` blocked from `tickets-mcp-server:8002`, `ai-agent:8004`, `web-bff:8005`; unauthenticated `ai-agent -> web-bff:8005` and `web-bff -> tickets-mcp-server:8002` return `401` |
 | Static hygiene (`ruff check`, `secret_scan.py`, `generate_infra.py --check`) | **Passed (`0` findings)** | Clean |

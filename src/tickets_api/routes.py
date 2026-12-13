@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 
 from src.shared.audit_client import sanitize_correlation_id
 from src.shared.config import AppConfig
-from src.shared.errors import BadRequestError, TokenInvalid
+from src.shared.errors import BadRequestError
 from src.shared.ports import IdentityProviderPort
 from src.shared.schemas import (
     CreateTicketRequest,
@@ -19,18 +19,8 @@ from src.shared.schemas import (
     TriageTicketRequest,
     VerifiedPrincipal,
 )
+from src.shared.service_runtime import extract_bearer_token
 from src.tickets_api.service import TicketService
-
-router = APIRouter()
-
-
-def _extract_bearer_token(authorization: str | None) -> str:
-    if not authorization or not authorization.startswith("Bearer "):
-        raise TokenInvalid("Missing Bearer authorization header")
-    token = authorization.removeprefix("Bearer ").strip()
-    if not token:
-        raise TokenInvalid("Empty Bearer authorization header")
-    return token
 
 
 def build_tickets_router(
@@ -46,7 +36,7 @@ def build_tickets_router(
     async def _require_principal(
         authorization: str | None = Header(default=None),
     ) -> tuple[VerifiedPrincipal, str]:
-        token = _extract_bearer_token(authorization)
+        token = extract_bearer_token(authorization)
         principal = await get_idp().verify_access_token(
             token, expected_audience=cfg.apisix.audience_client_id
         )
@@ -182,9 +172,9 @@ def build_tickets_router(
     ) -> dict[str, Any]:
         corr_id = sanitize_correlation_id(x_correlation_id)
         response.headers["X-Correlation-Id"] = corr_id
-        principal, raw_token = auth
+        principal, _ = auth
         new_epoch = await get_service().admin_reset(
-            principal=principal, bearer_token=raw_token, correlation_id=corr_id
+            principal=principal, correlation_id=corr_id
         )
         return {"lab_run_id": new_epoch}
 

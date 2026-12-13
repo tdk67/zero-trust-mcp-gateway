@@ -69,6 +69,19 @@ class ConfidentialOidcClientConfig(_StrictModel):
     redirect_uris: list[str]
     default_scopes: list[str]
     optional_scopes: list[str]
+    lab_optional_scopes: list[str]
+
+
+class OidcClientIdsConfig(_StrictModel):
+    web_app: NonEmptyStr
+    ai_agent: NonEmptyStr
+    mcp_gateway: NonEmptyStr
+    tickets_mcp_server: NonEmptyStr
+    tickets_mcp_mutable: NonEmptyStr
+    tickets_api: NonEmptyStr
+    mcp_gateway_hitl: NonEmptyStr
+    mcp_gateway_telemetry: NonEmptyStr
+    lab_admin: NonEmptyStr
 
 
 class BearerOnlyOidcClientConfig(_StrictModel):
@@ -114,6 +127,8 @@ class OidcConfig(_StrictModel):
     roles: list[NonEmptyStr]
     lab_roles: list[NonEmptyStr]
     cache_safety_margin_seconds: int = Field(ge=0, le=120)
+    token_cache_max_entries: int = Field(ge=16, le=100000)
+    client_ids: OidcClientIdsConfig
     clients: dict[NonEmptyStr, OidcClientConfig]
     scopes: dict[NonEmptyStr, OidcScopeConfig]
     seed_users: dict[NonEmptyStr, SeedUserConfig]
@@ -137,6 +152,7 @@ class ApisixConfig(_StrictModel):
 
 class McpServerConfig(_StrictModel):
     base_url: NonEmptyStr
+    audience: NonEmptyStr
     allowlisted: bool
     lab_only: bool
 
@@ -152,6 +168,11 @@ class McpGatewayConfig(_StrictModel):
     prm_resource_uri: NonEmptyStr
     prm_metadata_url: NonEmptyStr
     servers: dict[NonEmptyStr, McpServerConfig]
+    tool_scopes: dict[NonEmptyStr, NonEmptyStr]
+    hitl_tools: list[NonEmptyStr]
+    discovery_scopes: list[NonEmptyStr] = Field(min_length=1)
+    prm_excluded_scopes: list[NonEmptyStr]
+    descriptor_cache_ttl_seconds: int = Field(ge=0, le=3600)
     tool_pins: dict[str, str]
     privilege_ceiling_blocked_tools: list[NonEmptyStr]
     pii_scan_fields: list[NonEmptyStr]
@@ -160,6 +181,7 @@ class McpGatewayConfig(_StrictModel):
 
 
 class HitlConfig(_StrictModel):
+    assertion_issuer: NonEmptyStr
     approval_ttl_seconds: int = Field(ge=1, le=300)
     assertion_ttl_seconds: int = Field(ge=1, le=300)
     transit_key_name: NonEmptyStr
@@ -185,6 +207,9 @@ class RateLimitsConfig(_StrictModel):
 class SessionConfig(_StrictModel):
     idle_ttl_seconds: int = Field(ge=60)
     max_ttl_seconds: int = Field(ge=60)
+    pkce_state_ttl_seconds: int = Field(ge=30, le=3600)
+    max_pkce_states: int = Field(ge=10, le=100000)
+    max_sessions: int = Field(ge=10, le=100000)
     hitl_token_max_age_seconds: int = Field(ge=10, le=300)
     telemetry_token_max_age_seconds: int = Field(ge=10, le=300)
     csrf_header_name: NonEmptyStr
@@ -218,6 +243,10 @@ class OpenBaoConfig(_StrictModel):
     db_default_ttl_seconds: int = Field(ge=10, le=300)
     db_max_ttl_seconds: int = Field(ge=10, le=300)
     db_pool_max_lifetime_seconds: int = Field(ge=10, le=300)
+    db_pool_min_size: int = Field(ge=1, le=50)
+    db_pool_max_size: int = Field(ge=1, le=100)
+    db_pool_audit_max_size: int = Field(ge=1, le=50)
+    db_pool_close_timeout_seconds: float = Field(gt=0.0, le=60.0)
     db_roles: OpenBaoDbRolesConfig
 
 
@@ -375,34 +404,97 @@ class AppConfig(_StrictModel):
 
         valid_clients = set(self.oidc.clients.keys())
         valid_scopes = set(self.oidc.scopes.keys())
+
+        for role_key, cid in self.oidc.client_ids.model_dump().items():
+            if cid not in valid_clients:
+                raise ValueError(
+                    f"oidc.client_ids.{role_key}={cid!r} is not declared in oidc.clients"
+                )
+
+        if self.hitl.assertion_issuer not in valid_clients:
+            raise ValueError(
+                f"hitl.assertion_issuer={self.hitl.assertion_issuer!r} is not declared in oidc.clients"
+            )
+        if not (
+            self.openbao.db_pool_min_size
+            <= self.openbao.db_pool_audit_max_size
+            <= self.openbao.db_pool_max_size
+        ):
+            raise ValueError(
+                "openbao DB pool invariant violated: db_pool_min_size <= db_pool_audit_max_size <= db_pool_max_size"
+            )
+
         client_all_scopes: dict[str, set[str]] = {}
+        client_lab_scopes: dict[str, set[str]] = {}
         for cid, ccfg in self.oidc.clients.items():
             if isinstance(ccfg, BearerOnlyOidcClientConfig):
                 client_all_scopes[cid] = set()
+                client_lab_scopes[cid] = set()
                 continue
-            scopes_for_client = set(ccfg.default_scopes) | set(ccfg.optional_scopes)
-            client_all_scopes[cid] = scopes_for_client
-            for scope_name in scopes_for_client:
-                if scope_name == self.oidc.claims_scope_name:
-                    continue
-                if scope_name.startswith("aud-"):
-                    target = scope_name.removeprefix("aud-")
-                    if target not in valid_clients:
+            base_scopes = set(ccfg.default_scopes) | set(ccfg.optional_scopes)
+            lab_scopes = set(ccfg.lab_optional_scopes)
+            client_all_scopes[cid] = base_scopes
+            client_lab_scopes[cid] = lab_scopes
+
+            for is_lab_bucket, scope_bucket in ((False, base_scopes), (True, lab_scopes)):
+                for scope_name in scope_bucket:
+                    if scope_name == self.oidc.claims_scope_name:
+                        continue
+                    if scope_name.startswith("aud-"):
+                        target = scope_name.removeprefix("aud-")
+                        if target not in valid_clients:
+                            raise ValueError(
+                                f"Client {cid!r} references unknown audience client {target!r} in {scope_name!r}"
+                            )
+                        if (not is_lab_bucket and not ccfg.lab_only) and self.oidc.clients[target].lab_only:
+                            raise ValueError(
+                                f"Non-lab client {cid!r} references lab-only audience target {target!r}"
+                            )
+                    elif scope_name not in valid_scopes:
                         raise ValueError(
-                            f"Client {cid!r} references unknown audience client {target!r} in {scope_name!r}"
+                            f"Client {cid!r} references undeclared scope {scope_name!r}"
                         )
-                    if not ccfg.lab_only and self.oidc.clients[target].lab_only:
+                    elif (not is_lab_bucket and not ccfg.lab_only) and self.oidc.scopes[scope_name].lab_only:
                         raise ValueError(
-                            f"Non-lab client {cid!r} references lab-only audience target {target!r}"
+                            f"Non-lab client {cid!r} references lab-only scope {scope_name!r}"
                         )
-                elif scope_name not in valid_scopes:
+
+        gw_cid = self.oidc.client_ids.mcp_gateway
+        for sid, scfg in self.mcp_gateway.servers.items():
+            if scfg.audience not in valid_clients:
+                raise ValueError(
+                    f"mcp_gateway.servers[{sid!r}].audience={scfg.audience!r} not in oidc.clients"
+                )
+            if not scfg.lab_only and self.oidc.clients[scfg.audience].lab_only:
+                raise ValueError(
+                    f"Non-lab MCP server {sid!r} references lab-only audience {scfg.audience!r}"
+                )
+            needed_aud_scope = f"aud-{scfg.audience}"
+            if scfg.lab_only:
+                if needed_aud_scope not in (client_all_scopes[gw_cid] | client_lab_scopes[gw_cid]):
                     raise ValueError(
-                        f"Client {cid!r} references undeclared scope {scope_name!r}"
+                        f"mcp-gateway missing {needed_aud_scope!r} for server {sid!r}"
                     )
-                elif not ccfg.lab_only and self.oidc.scopes[scope_name].lab_only:
-                    raise ValueError(
-                        f"Non-lab client {cid!r} references lab-only scope {scope_name!r}"
-                    )
+            elif needed_aud_scope not in client_all_scopes[gw_cid]:
+                raise ValueError(
+                    f"mcp-gateway non-lab scopes missing {needed_aud_scope!r} for server {sid!r}"
+                )
+
+        for tname, sname in self.mcp_gateway.tool_scopes.items():
+            if sname not in valid_scopes:
+                raise ValueError(
+                    f"mcp_gateway.tool_scopes[{tname!r}] references unknown scope {sname!r}"
+                )
+        for tname in self.mcp_gateway.hitl_tools:
+            if tname not in self.mcp_gateway.tool_scopes:
+                raise ValueError(
+                    f"mcp_gateway.hitl_tools references undeclared tool {tname!r}"
+                )
+        for sname in (*self.mcp_gateway.discovery_scopes, *self.mcp_gateway.prm_excluded_scopes):
+            if sname not in valid_scopes:
+                raise ValueError(
+                    f"mcp_gateway references undeclared scope {sname!r}"
+                )
 
         # APISIX route & router validation (H-1, H-3, H-8)
         if self.apisix.audience_client_id not in valid_clients:

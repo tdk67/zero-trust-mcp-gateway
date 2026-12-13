@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from typing import Any
+from typing import Any, NoReturn
 
 import jwt as pyjwt
 import mcp.types as mcp_types
-from mcp import ClientSession
-from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 
 from src.shared.audit_client import build_audit_event, build_token_summary
-from src.shared.config import AppConfig
+from src.shared.config import AppConfig, McpServerConfig
 from src.shared.errors import (
     BadRequestError,
     DependencyUnavailable,
@@ -21,6 +20,7 @@ from src.shared.errors import (
     RateLimitExceededError,
     ServiceError,
 )
+from src.shared.mcp_session import StreamableHttpMcpClient, descriptor_to_mcp_tool
 from src.shared.ports import (
     AuditRepositoryPort,
     ClockPort,
@@ -38,15 +38,6 @@ from src.shared.schemas import (
 )
 from src.shared.token_cache import TokenExchangeCache
 
-TOOL_SCOPE_MAP: dict[str, str] = {
-    "list_my_tickets": "tickets:read_own",
-    "create_ticket": "tickets:create",
-    "list_all_tickets": "tickets:read_all",
-    "triage_ticket": "tickets:triage",
-    "issue_refund": "tickets:refund",
-    "delete_ticket": "tickets:delete",
-}
-
 
 def parse_namespaced_tool(
     raw_name: str, default_server_id: str | None = None
@@ -62,48 +53,6 @@ def parse_namespaced_tool(
         f"Tool name {raw_name!r} must be namespaced as <server_id>.<tool_name>",
         code="INVALID_TOOL_NAME",
         public_message="Tool name must use <server_id>.<tool_name> format.",
-    )
-
-
-def _mcp_tool_to_descriptor(server_id: str, tool: mcp_types.Tool) -> ToolDescriptor:
-    annotations: dict[str, Any] = {}
-    if tool.annotations is not None:
-        annotations.update(tool.annotations.model_dump(by_alias=True, exclude_none=True))
-    if tool.meta:
-        annotations.update(dict(tool.meta))
-    return ToolDescriptor(
-        server_id=server_id,
-        name=tool.name,
-        title=tool.title,
-        description=tool.description or "",
-        input_schema=dict(tool.input_schema),
-        output_schema=dict(tool.output_schema) if tool.output_schema is not None else None,
-        annotations=annotations,
-    )
-
-
-def descriptor_to_mcp_tool(descriptor: ToolDescriptor, *, namespaced: bool) -> mcp_types.Tool:
-    """Convert internal ToolDescriptor back to MCP SDK Tool for tools/list output."""
-    public_name = (
-        f"{descriptor.server_id}.{descriptor.name}" if namespaced else descriptor.name
-    )
-    std_ann_keys = {
-        "title",
-        "readOnlyHint",
-        "destructiveHint",
-        "idempotentHint",
-        "openWorldHint",
-    }
-    std_ann = {k: v for k, v in descriptor.annotations.items() if k in std_ann_keys}
-    extra_meta = {k: v for k, v in descriptor.annotations.items() if k not in std_ann_keys}
-    return mcp_types.Tool(
-        name=public_name,
-        title=descriptor.title,
-        description=descriptor.description,
-        inputSchema=descriptor.input_schema,
-        outputSchema=descriptor.output_schema,
-        annotations=mcp_types.ToolAnnotations.model_validate(std_ann) if std_ann else None,
-        _meta=extra_meta or None,
     )
 
 
@@ -128,10 +77,25 @@ def _extract_token_summary_from_jwt(token: str) -> TokenSummary | None:
 
 
 class HttpMcpUpstreamClient:
-    """Production McpUpstreamPort adapter speaking Streamable HTTP over MCP ClientSession."""
+    """Production McpUpstreamPort adapter speaking Streamable HTTP with pooled keep-alive."""
 
-    def __init__(self, cfg: AppConfig) -> None:
+    def __init__(
+        self,
+        cfg: AppConfig,
+        *,
+        mcp_client: StreamableHttpMcpClient | None = None,
+    ) -> None:
         self._cfg = cfg
+        self._owns_client = mcp_client is None
+        self._mcp = (
+            mcp_client
+            if mcp_client is not None
+            else StreamableHttpMcpClient(timeout_seconds=float(cfg.timeouts.http_seconds))
+        )
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._mcp.aclose()
 
     def _server_url(self, server_id: str) -> str:
         servers = self._cfg.active_servers()
@@ -146,16 +110,12 @@ class HttpMcpUpstreamClient:
 
     async def list_tools(self, server_id: str, bearer_token: str) -> list[ToolDescriptor]:
         url = self._server_url(server_id)
-        headers = {"Authorization": f"Bearer {bearer_token}"}
         try:
-            async with create_mcp_http_client(headers=headers) as http_client:
-                async with streamable_http_client(
-                    url, http_client=http_client, terminate_on_close=False
-                ) as (read_stream, write_stream):
-                    async with ClientSession(read_stream, write_stream) as session:
-                        await session.initialize()
-                        res = await session.list_tools()
-                        return [_mcp_tool_to_descriptor(server_id, t) for t in res.tools]
+            return await self._mcp.list_tools(
+                url,
+                server_id,
+                {"Authorization": f"Bearer {bearer_token}"},
+            )
         except ServiceError:
             raise
         except Exception as exc:
@@ -183,23 +143,7 @@ class HttpMcpUpstreamClient:
             headers["X-HITL-Assertion"] = hitl_assertion
 
         try:
-            async with create_mcp_http_client(headers=headers) as http_client:
-                async with streamable_http_client(
-                    url, http_client=http_client, terminate_on_close=False
-                ) as (read_stream, write_stream):
-                    async with ClientSession(read_stream, write_stream) as session:
-                        await session.initialize()
-                        res = await session.call_tool(tool_name, arguments=arguments)
-                        content_items: list[dict[str, Any]] = []
-                        for item in res.content:
-                            content_items.append(
-                                item.model_dump(by_alias=True, exclude_none=True)
-                            )
-                        return {
-                            "content": content_items,
-                            "structuredContent": res.structured_content,
-                            "isError": bool(res.is_error),
-                        }
+            return await self._mcp.call_tool(url, tool_name, arguments, headers)
         except ServiceError:
             raise
         except Exception as exc:
@@ -211,7 +155,7 @@ class HttpMcpUpstreamClient:
 
 
 class McpGatewayProxy:
-    """Coordinates discovery, policy rules, Hop 2 exchange, upstream forwarding, and audit."""
+    """Coordinates discovery, policy rules, per-server Hop 2 exchange, caching, and audit."""
 
     def __init__(
         self,
@@ -226,6 +170,7 @@ class McpGatewayProxy:
         policy: GatewayPolicyPort | None = None,
         tool_filter: Callable[[VerifiedPrincipal, Sequence[ToolDescriptor]], list[ToolDescriptor]]
         | None = None,
+        gateway_reset_cb: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._cfg = cfg
         self._idp = idp
@@ -236,15 +181,56 @@ class McpGatewayProxy:
         self._hmac_key_provider = hmac_key_provider
         self._policy = policy
         self._tool_filter = tool_filter
+        self._gateway_reset_cb = gateway_reset_cb
+        self._descriptor_ttl = float(cfg.mcp_gateway.descriptor_cache_ttl_seconds)
+        self._descriptor_cache: dict[str, tuple[list[ToolDescriptor], float]] = {}
+        self._epoch_lock = asyncio.Lock()
+        self._observed_epoch: int | None = None
+
+    def _require_allowlisted_server(self, server_id: str) -> McpServerConfig:
+        scfg = self._cfg.active_servers().get(server_id)
+        if scfg is None or not scfg.allowlisted:
+            raise ForbiddenError(
+                f"Server {server_id!r} is not allowlisted",
+                code="UNAPPROVED_SERVER",
+                public_message=f"MCP server {server_id!r} is not allowlisted.",
+            )
+        return scfg
+
+    async def sync_lab_epoch(self) -> int | None:
+        """Pull current lab epoch from `audit.lab_epochs` and reset gateway state on epoch bump."""
+        if self._audit is None:
+            return None
+        async with self._epoch_lock:
+            current_epoch = await self._audit.current_lab_run_id()
+            if self._observed_epoch is None:
+                self._observed_epoch = current_epoch
+                return current_epoch
+            if current_epoch != self._observed_epoch:
+                self._cache.clear()
+                self._descriptor_cache.clear()
+                if self._gateway_reset_cb is not None:
+                    await self._gateway_reset_cb()
+                self._observed_epoch = current_epoch
+            return current_epoch
+
+    def _discovery_scope(self, principal: VerifiedPrincipal) -> str:
+        discovery_scopes = self._cfg.mcp_gateway.discovery_scopes
+        return next(
+            (sc for sc in discovery_scopes if sc in principal.effective_permissions),
+            discovery_scopes[0],
+        )
 
     async def _exchange_hop2(
         self,
         *,
         principal: VerifiedPrincipal,
         subject_token: str,
+        server_id: str,
         op_scope: str,
     ) -> str:
-        target_aud = "tickets-mcp-server"
+        scfg = self._require_allowlisted_server(server_id)
+        target_aud = scfg.audience
         full_scope = f"aud-{target_aud} {op_scope}"
         exchanged = await self._cache.get_or_exchange(
             sub=principal.sub,
@@ -272,13 +258,14 @@ class McpGatewayProxy:
         decision: AuditDecision,
         reason_code: str,
         started_ns: int,
+        lab_run_id: int | None = None,
         token_summary_override: TokenSummary | None = None,
         injection_flags: Sequence[str] = (),
         pii_redacted_count: int = 0,
     ) -> None:
         if self._audit is None or self._hmac_key_provider is None:
             return
-        epoch = await self._audit.current_lab_run_id()
+        epoch = lab_run_id if lab_run_id is not None else await self._audit.current_lab_run_id()
         hmac_key = await self._hmac_key_provider()
         latency_ms = max(0, int((time.monotonic_ns() - started_ns) // 1_000_000))
         event = build_audit_event(
@@ -303,14 +290,14 @@ class McpGatewayProxy:
             event = event.model_copy(update={"token_summary": token_summary_override})
         await self._audit.append_event(event)
 
-    async def _raise_http_decision(
+    def _raise_http_decision(
         self,
         *,
         decision_reason: str,
         http_status: int,
         message: str,
         details: dict[str, Any],
-    ) -> None:
+    ) -> NoReturn:
         if http_status == 429:
             raise RateLimitExceededError(
                 message,
@@ -331,9 +318,11 @@ class McpGatewayProxy:
         principal: VerifiedPrincipal,
         server_id: str,
         correlation_id: str,
+        lab_run_id: int | None = None,
     ) -> None:
         """Validate server allowlist before opening upstream sockets or running MCP session."""
         started = time.monotonic_ns()
+        epoch = lab_run_id if lab_run_id is not None else await self.sync_lab_epoch()
         if self._policy is not None:
             ctx = PolicyContext(
                 correlation_id=correlation_id,
@@ -354,16 +343,18 @@ class McpGatewayProxy:
                     decision=decision.decision,
                     reason_code=decision.reason_code,
                     started_ns=started,
+                    lab_run_id=epoch,
                 )
-                await self._raise_http_decision(
+                self._raise_http_decision(
                     decision_reason=decision.reason_code,
                     http_status=decision.http_status or 403,
                     message=decision.message or "Server is not allowlisted.",
                     details=decision.details,
                 )
         else:
-            scfg = self._cfg.active_servers().get(server_id)
-            if scfg is None or not scfg.allowlisted:
+            try:
+                self._require_allowlisted_server(server_id)
+            except ForbiddenError:
                 await self._record_audit(
                     principal=principal,
                     correlation_id=correlation_id,
@@ -373,12 +364,48 @@ class McpGatewayProxy:
                     decision=AuditDecision.DENY,
                     reason_code="UNAPPROVED_SERVER",
                     started_ns=started,
+                    lab_run_id=epoch,
                 )
-                raise ForbiddenError(
-                    f"Server {server_id!r} is not allowlisted",
-                    code="UNAPPROVED_SERVER",
-                    public_message=f"MCP server {server_id!r} is not allowlisted.",
-                )
+                raise
+
+    async def _fetch_and_cache_descriptors(
+        self,
+        *,
+        server_id: str,
+        principal: VerifiedPrincipal,
+        subject_token: str,
+    ) -> list[ToolDescriptor]:
+        discovery_scope = self._discovery_scope(principal)
+        token_g = await self._exchange_hop2(
+            principal=principal,
+            subject_token=subject_token,
+            server_id=server_id,
+            op_scope=discovery_scope,
+        )
+        descriptors = await self._upstream.list_tools(server_id, token_g)
+        self._descriptor_cache[server_id] = (descriptors, self._clock.now().timestamp())
+        return descriptors
+
+    async def _get_descriptor(
+        self,
+        *,
+        server_id: str,
+        tool_name: str,
+        principal: VerifiedPrincipal,
+        subject_token: str,
+    ) -> ToolDescriptor | None:
+        if self._descriptor_ttl > 0:
+            cached = self._descriptor_cache.get(server_id)
+            if cached is not None:
+                descriptors, cached_at = cached
+                if (self._clock.now().timestamp() - cached_at) < self._descriptor_ttl:
+                    return next((t for t in descriptors if t.name == tool_name), None)
+        descriptors = await self._fetch_and_cache_descriptors(
+            server_id=server_id,
+            principal=principal,
+            subject_token=subject_token,
+        )
+        return next((t for t in descriptors if t.name == tool_name), None)
 
     async def list_tools(
         self,
@@ -388,9 +415,13 @@ class McpGatewayProxy:
         correlation_id: str,
         server_id: str | None = None,
     ) -> list[mcp_types.Tool]:
+        epoch = await self.sync_lab_epoch()
         if server_id is not None:
             await self.verify_server_access(
-                principal=principal, server_id=server_id, correlation_id=correlation_id
+                principal=principal,
+                server_id=server_id,
+                correlation_id=correlation_id,
+                lab_run_id=epoch,
             )
             target_servers = [server_id]
             namespaced = False
@@ -402,23 +433,13 @@ class McpGatewayProxy:
             ]
             namespaced = True
 
-        discovery_scope = next(
-            (
-                sc
-                for sc in ("tickets:read_own", "tickets:create", "tickets:read_all", "tickets:triage")
-                if sc in principal.effective_permissions
-            ),
-            "tickets:read_own",
-        )
-        token_g = await self._exchange_hop2(
-            principal=principal,
-            subject_token=subject_token,
-            op_scope=discovery_scope,
-        )
-
         all_descriptors: list[ToolDescriptor] = []
         for sid in target_servers:
-            descriptors = await self._upstream.list_tools(sid, token_g)
+            descriptors = await self._fetch_and_cache_descriptors(
+                server_id=sid,
+                principal=principal,
+                subject_token=subject_token,
+            )
             all_descriptors.extend(descriptors)
 
         if self._tool_filter is not None:
@@ -437,6 +458,7 @@ class McpGatewayProxy:
         server_id: str | None = None,
     ) -> mcp_types.CallToolResult:
         started = time.monotonic_ns()
+        epoch = await self.sync_lab_epoch()
         target_server, bare_tool = parse_namespaced_tool(
             raw_tool_name, default_server_id=server_id
         )
@@ -445,23 +467,17 @@ class McpGatewayProxy:
         descriptor: ToolDescriptor | None = None
         if self._policy is not None:
             await self.verify_server_access(
-                principal=principal, server_id=target_server, correlation_id=correlation_id
+                principal=principal,
+                server_id=target_server,
+                correlation_id=correlation_id,
+                lab_run_id=epoch,
             )
-            probe_scope = next(
-                (
-                    sc
-                    for sc in ("tickets:read_own", "tickets:create", "tickets:read_all", "tickets:triage")
-                    if sc in principal.effective_permissions
-                ),
-                "tickets:read_own",
-            )
-            probe_tok_g = await self._exchange_hop2(
+            descriptor = await self._get_descriptor(
+                server_id=target_server,
+                tool_name=bare_tool,
                 principal=principal,
                 subject_token=subject_token,
-                op_scope=probe_scope,
             )
-            upstream_tools = await self._upstream.list_tools(target_server, probe_tok_g)
-            descriptor = next((t for t in upstream_tools if t.name == bare_tool), None)
 
             ctx = PolicyContext(
                 correlation_id=correlation_id,
@@ -483,9 +499,10 @@ class McpGatewayProxy:
                     decision=decision.decision,
                     reason_code=decision.reason_code,
                     started_ns=started,
+                    lab_run_id=epoch,
                 )
                 if decision.http_status is not None:
-                    await self._raise_http_decision(
+                    self._raise_http_decision(
                         decision_reason=decision.reason_code,
                         http_status=decision.http_status,
                         message=decision.message,
@@ -503,7 +520,7 @@ class McpGatewayProxy:
                     isError=True,
                 )
 
-        op_scope = TOOL_SCOPE_MAP.get(bare_tool)
+        op_scope = self._cfg.mcp_gateway.tool_scopes.get(bare_tool)
         if op_scope is None:
             err_payload = {
                 "error_code": "UNKNOWN_TOOL",
@@ -519,6 +536,7 @@ class McpGatewayProxy:
                 decision=AuditDecision.DENY,
                 reason_code="UNKNOWN_TOOL",
                 started_ns=started,
+                lab_run_id=epoch,
             )
             return mcp_types.CallToolResult(
                 content=[mcp_types.TextContent(type="text", text=json.dumps(err_payload))],
@@ -529,16 +547,32 @@ class McpGatewayProxy:
         token_g = await self._exchange_hop2(
             principal=principal,
             subject_token=subject_token,
+            server_id=target_server,
             op_scope=op_scope,
         )
-        raw_result = await self._upstream.call_tool(
-            target_server,
-            bare_tool,
-            arguments,
-            token_g,
-            correlation_id,
-        )
         token_g_summary = _extract_token_summary_from_jwt(token_g) or build_token_summary(principal)
+        try:
+            raw_result = await self._upstream.call_tool(
+                target_server,
+                bare_tool,
+                arguments,
+                token_g,
+                correlation_id,
+            )
+        except DependencyUnavailable:
+            await self._record_audit(
+                principal=principal,
+                correlation_id=correlation_id,
+                server_id=target_server,
+                tool_or_route=namespaced_name,
+                arguments=arguments,
+                decision=AuditDecision.DENY,
+                reason_code="UPSTREAM_MCP_UNAVAILABLE",
+                started_ns=started,
+                lab_run_id=epoch,
+                token_summary_override=token_g_summary,
+            )
+            raise
 
         is_err = bool(raw_result.get("isError", False))
         await self._record_audit(
@@ -550,6 +584,7 @@ class McpGatewayProxy:
             decision=AuditDecision.DENY if is_err else AuditDecision.ALLOW,
             reason_code="UPSTREAM_ERROR" if is_err else "TOOL_CALL_OK",
             started_ns=started,
+            lab_run_id=epoch,
             token_summary_override=token_g_summary,
         )
         content_blocks = [

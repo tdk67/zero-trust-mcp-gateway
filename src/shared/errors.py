@@ -159,6 +159,3 @@ class RateLimitExceededError(ServiceError):
 def service_error_to_http(err: ServiceError, correlation_id: str) -> tuple[int, dict[str, Any]]:
     """Map any ServiceError consistently to a client-safe (http_status, json_body) pair."""
     return err.http_status, err.to_envelope(correlation_id).model_dump()
-
-
-auth_error_to_http = service_error_to_http

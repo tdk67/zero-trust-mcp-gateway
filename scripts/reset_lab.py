@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import json
+import asyncio
 import sys
 import time
 from pathlib import Path
@@ -16,33 +16,20 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from src.shared.config import AppConfig, load_config, validate_required_env  # noqa: E402
-from tests.support.oidc_harness import headless_pkce_login  # noqa: E402
+from src.shared.oidc_pkce import headless_pkce_login_from_config  # noqa: E402
+from src.shared.openbao_client import OpenBaoClient  # noqa: E402
+from src.shared.ports import SystemClock  # noqa: E402
+
+
+async def _fetch_lab_admin_secret_from_openbao(cfg: AppConfig) -> str:
+    approle_path = Path(cfg.openbao.secrets_dir) / "approle.json"
+    async with OpenBaoClient.from_config(cfg, clock=SystemClock()) as bao:
+        await bao.startup_from_file(approle_path, start_background_tasks=False)
+        return await bao.get_client_secret(cfg.oidc.client_ids.lab_admin)
 
 
 def _read_lab_admin_secret_from_openbao(cfg: AppConfig) -> str:
-    approle_path = Path(cfg.openbao.secrets_dir) / "approle.json"
-    creds = json.loads(approle_path.read_text(encoding="utf-8"))
-    ar_mount = cfg.openbao.approle_mount.strip("/")
-    kv_mount = cfg.openbao.kv_mount.strip("/")
-    kc_prefix = cfg.openbao.keycloak_clients_kv_prefix.strip("/")
-    timeout = float(cfg.timeouts.http_seconds)
-
-    with httpx.Client(base_url=cfg.openbao.url.rstrip("/"), timeout=timeout) as bao:
-        login = bao.post(
-            f"/v1/auth/{ar_mount}/login",
-            json={"role_id": creds["role_id"], "secret_id": creds["secret_id"]},
-        )
-        login.raise_for_status()
-        bao_token = login.json()["auth"]["client_token"]
-        secret_resp = bao.get(
-            f"/v1/{kv_mount}/data/{kc_prefix}/lab-admin",
-            headers={"X-Vault-Token": bao_token},
-        )
-        secret_resp.raise_for_status()
-        secret = secret_resp.json()["data"]["data"]["client_secret"]
-        if not isinstance(secret, str) or not secret:
-            raise RuntimeError("Missing lab-admin client_secret in OpenBao KV")
-        return secret
+    return asyncio.run(_fetch_lab_admin_secret_from_openbao(cfg))
 
 
 def reset_lab_via_api(
@@ -57,14 +44,16 @@ def reset_lab_via_api(
         raise RuntimeError(f"reset_lab requires lab_mode=true (got profile={cfg.profile!r})")
 
     pw = demo_password or validate_required_env(["LAB_DEMO_USER_PASSWORD"])["LAB_DEMO_USER_PASSWORD"]
+    lab_admin_cid = cfg.oidc.client_ids.lab_admin
+    tickets_api_aud = cfg.apisix.audience_client_id
     client_secret = lab_admin_secret or _read_lab_admin_secret_from_openbao(cfg)
-    tok = headless_pkce_login(
+    tok = headless_pkce_login_from_config(
         cfg,
-        client_secret,
-        "lab-admin",
-        pw,
-        scope="openid aud-tickets-api tickets:admin_reset",
-        client_id="lab-admin",
+        client_secret=client_secret,
+        username=lab_admin_cid,
+        password=pw,
+        scope=f"openid aud-{tickets_api_aud} tickets:admin_reset",
+        client_id=lab_admin_cid,
     )["access_token"]
 
     base = (apisix_base_url or f"http://{cfg.services.apisix.host}:{cfg.services.apisix.port}").rstrip("/")

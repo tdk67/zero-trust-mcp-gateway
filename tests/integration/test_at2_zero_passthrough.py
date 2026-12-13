@@ -13,7 +13,7 @@ from src.shared.audit_client import AsyncpgAuditPool, AuditClient
 from src.shared.config import AppConfig
 from src.shared.openbao_client import OpenBaoClient
 from src.shared.schemas import AuditEventRecord
-from tests.support.oidc_harness import mint_chain
+from tests.support.oidc_harness import REFRESH_TOKEN_TYPE, mint_chain, token_exchange
 
 pytestmark = pytest.mark.integration
 
@@ -73,6 +73,46 @@ def test_at_2_1_2_2_2_4_cross_hop_audience_replay_rejected(
     )
     assert r_tmcp.status_code == 403
     assert r_tmcp.json()["error_code"] == "AUDIENCE_MISMATCH"
+
+    # H-1 live check: Token_G for tickets-mcp-server is rejected 403 by tickets-mcp-mutable and vice versa
+    mutable_url = app_cfg.mcp_gateway.servers[app_cfg.oidc.client_ids.tickets_mcp_mutable].base_url
+    r_cross_mut = httpx.post(
+        mutable_url,
+        headers={**mcp_headers_base, "Authorization": f"Bearer {toks['tok_g']}"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        timeout=timeout,
+    )
+    assert r_cross_mut.status_code == 403
+    assert r_cross_mut.json()["error_code"] == "AUDIENCE_MISMATCH"
+
+    ex_mut = token_exchange(
+        app_cfg,
+        app_cfg.oidc.client_ids.mcp_gateway,
+        client_secrets[app_cfg.oidc.client_ids.mcp_gateway],
+        toks["tok_a"],
+        app_cfg.oidc.client_ids.tickets_mcp_mutable,
+        f"aud-{app_cfg.oidc.client_ids.tickets_mcp_mutable} tickets:read_all",
+        REFRESH_TOKEN_TYPE,
+    )
+    assert ex_mut.status_code == 200, ex_mut.text
+    tok_g_mut = ex_mut.json()["access_token"]
+
+    r_mut_ok = httpx.post(
+        mutable_url,
+        headers={**mcp_headers_base, "Authorization": f"Bearer {tok_g_mut}"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        timeout=timeout,
+    )
+    assert r_mut_ok.status_code == 200
+
+    r_cross_std = httpx.post(
+        f"{tickets_mcp_base_url}/mcp",
+        headers={**mcp_headers_base, "Authorization": f"Bearer {tok_g_mut}"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        timeout=timeout,
+    )
+    assert r_cross_std.status_code == 403
+    assert r_cross_std.json()["error_code"] == "AUDIENCE_MISMATCH"
 
 
 def test_at_2_3_downstream_token_summaries_differ_across_hops(

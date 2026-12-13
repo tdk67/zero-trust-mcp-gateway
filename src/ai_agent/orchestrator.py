@@ -65,13 +65,15 @@ class AgentOrchestrator:
         )
 
     def _baseline_gateway_scope(self, principal: VerifiedPrincipal) -> str:
-        agent_cfg = self._cfg.oidc.clients["ai-agent"]
+        agent_cid = self._cfg.oidc.client_ids.ai_agent
+        gw_cid = self._cfg.oidc.client_ids.mcp_gateway
+        agent_cfg = self._cfg.oidc.clients[agent_cid]
         assert isinstance(agent_cfg, ConfidentialOidcClientConfig)
         allowed_by_client = {
             s for s in agent_cfg.optional_scopes if not s.startswith("aud-")
         }
         granted = sorted(principal.effective_permissions & allowed_by_client)
-        parts = ["aud-mcp-gateway", *granted]
+        parts = [f"aud-{gw_cid}", *granted]
         return " ".join(parts)
 
     async def exchange_hop1(
@@ -80,16 +82,17 @@ class AgentOrchestrator:
         principal: VerifiedPrincipal,
         subject_token: str,
     ) -> str:
+        gw_cid = self._cfg.oidc.client_ids.mcp_gateway
         scope = self._baseline_gateway_scope(principal)
         exchanged = await self._cache.get_or_exchange(
             sub=principal.sub,
             sid=principal.sid,
             azp=principal.azp,
-            audience="mcp-gateway",
+            audience=gw_cid,
             scope=scope,
             fetcher=lambda: self._idp.exchange_token(
                 subject_token=subject_token,
-                audience="mcp-gateway",
+                audience=gw_cid,
                 scope=scope,
                 requested_token_type=RequestedTokenType.REFRESH_TOKEN,
             ),
@@ -113,11 +116,12 @@ class AgentOrchestrator:
                 public_message=f"Agent mode {mode.value!r} is not available.",
             )
 
+        gw_cid = self._cfg.oidc.client_ids.mcp_gateway
         token_a = await self.exchange_hop1(
             principal=principal, subject_token=subject_token
         )
         token_a_principal = await self._idp.verify_access_token(
-            token_a, expected_audience="mcp-gateway"
+            token_a, expected_audience=gw_cid
         )
         tools = await self._mcp.list_tools(token_a, correlation_id)
 

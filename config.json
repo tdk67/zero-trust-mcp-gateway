@@ -51,6 +51,18 @@
     "roles": ["customer", "support_agent", "support_manager"],
     "lab_roles": ["lab_admin"],
     "cache_safety_margin_seconds": 10,
+    "token_cache_max_entries": 1024,
+    "client_ids": {
+      "web_app": "web-app",
+      "ai_agent": "ai-agent",
+      "mcp_gateway": "mcp-gateway",
+      "tickets_mcp_server": "tickets-mcp-server",
+      "tickets_mcp_mutable": "tickets-mcp-mutable",
+      "tickets_api": "tickets-api",
+      "mcp_gateway_hitl": "mcp-gateway-hitl",
+      "mcp_gateway_telemetry": "mcp-gateway-telemetry",
+      "lab_admin": "lab-admin"
+    },
     "clients": {
       "web-app": {
         "client_type": "confidential",
@@ -74,7 +86,8 @@
           "tickets:delete",
           "hitl:decide",
           "audit:read"
-        ]
+        ],
+        "lab_optional_scopes": []
       },
       "ai-agent": {
         "client_type": "confidential",
@@ -90,7 +103,8 @@
           "tickets:read_all",
           "tickets:triage",
           "aud-mcp-gateway"
-        ]
+        ],
+        "lab_optional_scopes": []
       },
       "mcp-gateway": {
         "client_type": "confidential",
@@ -107,7 +121,8 @@
           "tickets:triage",
           "tickets:refund",
           "aud-tickets-mcp-server"
-        ]
+        ],
+        "lab_optional_scopes": ["aud-tickets-mcp-mutable"]
       },
       "tickets-mcp-server": {
         "client_type": "confidential",
@@ -124,7 +139,12 @@
           "tickets:triage",
           "tickets:refund",
           "aud-tickets-api"
-        ]
+        ],
+        "lab_optional_scopes": []
+      },
+      "tickets-mcp-mutable": {
+        "client_type": "bearer_only",
+        "lab_only": true
       },
       "mcp-gateway-hitl": {
         "client_type": "bearer_only",
@@ -146,7 +166,8 @@
         "lab_only": true,
         "redirect_uris": ["http://localhost:3000/auth/callback"],
         "default_scopes": ["lab-claims"],
-        "optional_scopes": ["aud-tickets-api", "tickets:admin_reset"]
+        "optional_scopes": ["aud-tickets-api", "tickets:admin_reset"],
+        "lab_optional_scopes": []
       },
       "test-short-ttl": {
         "client_type": "confidential",
@@ -162,7 +183,8 @@
           "aud-mcp-gateway",
           "tickets:read_own",
           "tickets:read_all"
-        ]
+        ],
+        "lab_optional_scopes": []
       }
     },
     "scopes": {
@@ -305,15 +327,34 @@
     "servers": {
       "tickets-mcp-server": {
         "base_url": "http://tickets-mcp-server:8002/mcp",
+        "audience": "tickets-mcp-server",
         "allowlisted": true,
         "lab_only": false
       },
       "tickets-mcp-mutable": {
         "base_url": "http://tickets-mcp-mutable:8003/mcp",
+        "audience": "tickets-mcp-mutable",
         "allowlisted": true,
         "lab_only": true
       }
     },
+    "tool_scopes": {
+      "list_my_tickets": "tickets:read_own",
+      "create_ticket": "tickets:create",
+      "list_all_tickets": "tickets:read_all",
+      "triage_ticket": "tickets:triage",
+      "issue_refund": "tickets:refund",
+      "delete_ticket": "tickets:delete"
+    },
+    "hitl_tools": ["issue_refund"],
+    "discovery_scopes": [
+      "tickets:read_own",
+      "tickets:create",
+      "tickets:read_all",
+      "tickets:triage"
+    ],
+    "prm_excluded_scopes": ["tickets:delete"],
+    "descriptor_cache_ttl_seconds": 30,
     "tool_pins": {},
     "privilege_ceiling_blocked_tools": ["delete_ticket"],
     "pii_scan_fields": ["subject", "body"],
@@ -332,6 +373,7 @@
     ]
   },
   "hitl": {
+    "assertion_issuer": "mcp-gateway",
     "approval_ttl_seconds": 300,
     "assertion_ttl_seconds": 60,
     "transit_key_name": "hitl-assertion",
@@ -346,6 +388,9 @@
   "session": {
     "idle_ttl_seconds": 900,
     "max_ttl_seconds": 3600,
+    "pkce_state_ttl_seconds": 600,
+    "max_pkce_states": 1000,
+    "max_sessions": 1000,
     "hitl_token_max_age_seconds": 120,
     "telemetry_token_max_age_seconds": 120,
     "csrf_header_name": "X-Requested-With",
@@ -370,6 +415,10 @@
     "db_default_ttl_seconds": 180,
     "db_max_ttl_seconds": 300,
     "db_pool_max_lifetime_seconds": 120,
+    "db_pool_min_size": 1,
+    "db_pool_max_size": 10,
+    "db_pool_audit_max_size": 5,
+    "db_pool_close_timeout_seconds": 5.0,
     "db_roles": {
       "tickets_api": "tickets-api-role",
       "gateway": "gateway-role",

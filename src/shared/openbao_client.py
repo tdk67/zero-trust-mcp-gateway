@@ -13,17 +13,14 @@ import asyncio
 import base64
 import json
 import logging
-import re
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any
 
-import httpx
-import jwt as pyjwt
-from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
+from pydantic import ValidationError
 
-from src.shared.config import AppConfig, NonEmptyStr
-from src.shared.errors import AudienceMismatch, SecretsUnavailable, TokenInvalid
+from src.shared.config import AppConfig
+from src.shared.errors import SecretsUnavailable
 from src.shared.openbao_shapes import (
     extract_approle_auth,
     extract_db_lease,
@@ -33,140 +30,27 @@ from src.shared.openbao_shapes import (
     extract_transit_signature,
     extract_unwrap_secret_id,
 )
+from src.shared.openbao_transport import (
+    AppRoleCredentials,
+    HttpOpenBaoTransport,
+    OpenBaoTransportPort,
+    b64url_encode,
+    load_approle_credentials,
+    verify_hitl_jws,
+)
 from src.shared.ports import ClockPort, SystemClock
 from src.shared.schemas import DbLease, HitlAssertionClaims
 
 log = logging.getLogger(__name__)
 
-_KID_VERSION_RE = re.compile(r"-v([1-9]\d*)$")
-
-
-class AppRoleCredentials(BaseModel):
-    """Strict schema for per-service `approle.json` files written by openbao-init."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    role_name: NonEmptyStr
-    role_id: NonEmptyStr
-    wrapped: bool
-    secret_id: NonEmptyStr | None = None
-    wrapped_secret_id: NonEmptyStr | None = None
-
-    @model_validator(mode="after")
-    def _validate_wrapping_invariant(self) -> AppRoleCredentials:
-        if self.wrapped:
-            if not self.wrapped_secret_id or self.secret_id is not None:
-                raise ValueError(
-                    "Wrapped AppRole credentials require 'wrapped_secret_id' and forbid 'secret_id'"
-                )
-        else:
-            if not self.secret_id or self.wrapped_secret_id is not None:
-                raise ValueError(
-                    "Unwrapped AppRole credentials require 'secret_id' and forbid 'wrapped_secret_id'"
-                )
-        return self
-
-
-def load_approle_credentials(approle_path: str | Path) -> AppRoleCredentials:
-    """Load and strictly validate a per-service `approle.json` file."""
-    path = Path(approle_path)
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        raise ValueError(f"Invalid approle.json shape at {path}: expected JSON object")
-    return AppRoleCredentials.model_validate(payload)
-
-
-@runtime_checkable
-class OpenBaoTransportPort(Protocol):
-    """Async HTTP transport boundary for OpenBao `/v1/...` API requests."""
-
-    async def request(
-        self,
-        method: str,
-        path: str,
-        *,
-        token: str | None = None,
-        json_body: dict[str, Any] | None = None,
-    ) -> tuple[int, dict[str, Any] | None]: ...
-
-    async def aclose(self) -> None: ...
-
-
-class HttpOpenBaoTransport:
-    """Production async httpx transport implementing OpenBaoTransportPort."""
-
-    def __init__(
-        self,
-        *,
-        base_url: str,
-        timeout_seconds: float,
-        client: httpx.AsyncClient | None = None,
-    ) -> None:
-        cleaned_url = base_url.strip().rstrip("/")
-        if not cleaned_url:
-            raise ValueError("base_url must be non-empty")
-        if timeout_seconds <= 0:
-            raise ValueError("timeout_seconds must be > 0")
-        self._base_url = cleaned_url
-        self._owns_client = client is None
-        self._client = client if client is not None else httpx.AsyncClient(timeout=timeout_seconds)
-
-    async def request(
-        self,
-        method: str,
-        path: str,
-        *,
-        token: str | None = None,
-        json_body: dict[str, Any] | None = None,
-    ) -> tuple[int, dict[str, Any] | None]:
-        url = f"{self._base_url}/v1/{path.lstrip('/')}"
-        headers: dict[str, str] = {}
-        if token is not None:
-            headers["X-Vault-Token"] = token
-        try:
-            resp = await self._client.request(
-                method.upper(),
-                url,
-                headers=headers,
-                json=json_body,
-            )
-        except httpx.HTTPError as exc:
-            raise SecretsUnavailable(
-                f"OpenBao HTTP request failed ({method} {path})",
-                log_context={"method": method, "path": path, "error": str(exc)},
-            ) from exc
-
-        if resp.status_code == 204 or not resp.content:
-            return resp.status_code, None
-
-        try:
-            body = resp.json()
-        except ValueError as exc:
-            raise SecretsUnavailable(
-                f"OpenBao returned non-JSON response ({resp.status_code} for {method} {path})",
-                log_context={"method": method, "path": path, "status_code": resp.status_code},
-            ) from exc
-
-        if not isinstance(body, dict):
-            raise SecretsUnavailable(
-                f"OpenBao response root must be a JSON object ({method} {path})",
-                log_context={"method": method, "path": path},
-            )
-        return resp.status_code, body
-
-    async def aclose(self) -> None:
-        if self._owns_client:
-            await self._client.aclose()
-
-    async def __aenter__(self) -> HttpOpenBaoTransport:
-        return self
-
-    async def __aexit__(self, *_: object) -> None:
-        await self.aclose()
-
-
-def _b64url_encode(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+__all__ = [
+    "AppRoleCredentials",
+    "HttpOpenBaoTransport",
+    "OpenBaoClient",
+    "OpenBaoTransportPort",
+    "load_approle_credentials",
+    "verify_hitl_jws",
+]
 
 
 class OpenBaoClient:
@@ -231,7 +115,7 @@ class OpenBaoClient:
         self._token_refreshed_at: float = 0.0
         self._revoked: bool = False
         self._last_token_error: str | None = None
-        self._last_callback_error: str | None = None
+        self._db_rotation_errors: dict[str, str] = {}
         self._maintenance_error: str | None = None
         self._last_renew_attempt_at: float | None = None
         self._maintenance_failed: bool = False
@@ -288,12 +172,21 @@ class OpenBaoClient:
     @property
     def last_error(self) -> str | None:
         """Return the most recent transient/terminal error message for diagnostics."""
-        return self._maintenance_error or self._last_token_error or self._last_callback_error
+        if self._maintenance_error is not None:
+            return self._maintenance_error
+        if self._last_token_error is not None:
+            return self._last_token_error
+        return next(iter(self._db_rotation_errors.values()), None)
 
     @property
     def healthy(self) -> bool:
-        """Readiness signal for service `/healthz`: authenticated, non-revoked, unexpired, loop alive."""
-        if self._revoked or self._token is None or self._maintenance_failed:
+        """Readiness signal for service `/healthz`: authenticated, non-revoked, unexpired, DB rotation healthy."""
+        if (
+            self._revoked
+            or self._token is None
+            or self._maintenance_failed
+            or bool(self._db_rotation_errors)
+        ):
             return False
         age = self._clock.now().timestamp() - self._token_refreshed_at
         return age < float(self._token_ttl_seconds)
@@ -363,7 +256,7 @@ class OpenBaoClient:
         self._token_refreshed_at = self._clock.now().timestamp()
         self._revoked = False
         self._last_token_error = None
-        self._last_callback_error = None
+        self._db_rotation_errors.clear()
         self._maintenance_error = None
         self._last_renew_attempt_at = None
         self._maintenance_failed = False
@@ -553,7 +446,7 @@ class OpenBaoClient:
                 except SecretsUnavailable as exc:
                     if self._revoked:
                         raise
-                    self._last_token_error = exc.message
+                    self._db_rotation_errors[role] = exc.message
                     log.warning(
                         "OpenBao DB lease rotation transient error for role=%s: %s",
                         role,
@@ -566,9 +459,10 @@ class OpenBaoClient:
             max(self._maintenance_min_interval_seconds, self._db_pool_max_lifetime_seconds / 2.0),
         )
         while True:
+            has_transient_error = self._last_token_error is not None or bool(self._db_rotation_errors)
             sleep_for = (
                 min(base_interval, float(self._renew_retry_seconds))
-                if (self._last_token_error is not None and not self._revoked)
+                if (has_transient_error and not self._revoked)
                 else base_interval
             )
             await self._sleep_fn(sleep_for)
@@ -599,24 +493,24 @@ class OpenBaoClient:
             self._role_lease_callbacks[role] = cb
 
     async def _invoke_db_lease_callbacks(self, role: str, lease: DbLease) -> None:
-        had_error = False
+        errors: list[str] = []
         role_cb = self._role_lease_callbacks.get(role)
         if role_cb is not None:
             try:
                 await role_cb(lease)
             except Exception as exc:
-                had_error = True
-                self._last_callback_error = f"DB lease callback failed for {role}: {exc}"
+                errors.append(f"DB lease callback failed for {role}: {exc}")
                 log.exception("OpenBao DB lease callback failed for role=%s", role)
         if self._db_lease_change_cb is not None and self._db_lease_change_cb is not role_cb:
             try:
                 await self._db_lease_change_cb(lease)
             except Exception as exc:
-                had_error = True
-                self._last_callback_error = f"Global DB lease callback failed for {role}: {exc}"
+                errors.append(f"Global DB lease callback failed for {role}: {exc}")
                 log.exception("OpenBao global DB lease callback failed for role=%s", role)
-        if not had_error:
-            self._last_callback_error = None
+        if errors:
+            self._db_rotation_errors[role] = errors[-1]
+        else:
+            self._db_rotation_errors.pop(role, None)
 
     # ------------------------------------------------------------------
     #  SecretsPort implementation
@@ -717,7 +611,7 @@ class OpenBaoClient:
         payload_bytes = json.dumps(
             claims.model_dump(mode="json"), separators=(",", ":"), sort_keys=True
         ).encode("utf-8")
-        signing_input = f"{_b64url_encode(header_bytes)}.{_b64url_encode(payload_bytes)}"
+        signing_input = f"{b64url_encode(header_bytes)}.{b64url_encode(payload_bytes)}"
         b64_input = base64.b64encode(signing_input.encode("ascii")).decode("ascii")
 
         sign_path = f"{self._transit}/sign/{self._hitl_key_name}"
@@ -801,96 +695,3 @@ class OpenBaoClient:
                 f"OpenBao lease revocation failed (HTTP {status})",
                 log_context={"lease_id": lease_id, "status_code": status},
             )
-
-
-def _select_hitl_pem(header: dict[str, Any], public_key_pem: str | Mapping[int, str]) -> str:
-    if isinstance(public_key_pem, str):
-        return public_key_pem
-    kid = header.get("kid")
-    if not isinstance(kid, str) or not kid:
-        raise TokenInvalid("Missing HITL JWS kid header")
-    match = _KID_VERSION_RE.search(kid)
-    if match is None:
-        raise TokenInvalid("Malformed HITL JWS kid header", details={"kid": kid})
-    ver = int(match.group(1))
-    selected = public_key_pem.get(ver)
-    if selected is None:
-        raise TokenInvalid("Unknown HITL JWS key version", details={"kid": kid})
-    return selected
-
-
-def verify_hitl_jws(
-    jws_token: str,
-    public_key_pem: str | Mapping[int, str],
-    *,
-    expected_issuer: str,
-    expected_audience: str,
-    clock: ClockPort,
-    leeway_seconds: int,
-) -> HitlAssertionClaims:
-    """Verify a gateway-signed ES256 X-HITL-Assertion compact JWS locally via Transit public key(s)."""
-    if leeway_seconds < 0:
-        raise ValueError("leeway_seconds must be >= 0")
-
-    try:
-        header = pyjwt.get_unverified_header(jws_token)
-    except pyjwt.DecodeError as exc:
-        raise TokenInvalid("Malformed HITL JWS header", log_context={"error": str(exc)}) from exc
-    if not isinstance(header, dict) or header.get("alg") != "ES256" or header.get("typ") != "JWT":
-        raise TokenInvalid("Invalid HITL JWS header: expected alg=ES256 and typ=JWT")
-
-    selected_pem = _select_hitl_pem(header, public_key_pem)
-
-    try:
-        payload = pyjwt.decode(
-            jws_token,
-            selected_pem,
-            algorithms=["ES256"],
-            issuer=expected_issuer,
-            options={
-                "verify_signature": True,
-                "verify_iss": True,
-                "verify_aud": False,
-                "verify_exp": False,
-                "verify_iat": False,
-                "verify_nbf": False,
-                "require": [
-                    "iss",
-                    "aud",
-                    "jti",
-                    "sub",
-                    "ticket_id",
-                    "amount_cents",
-                    "reason_sha256",
-                    "iat",
-                    "exp",
-                ],
-            },
-        )
-    except pyjwt.PyJWTError as exc:
-        raise TokenInvalid("HITL JWS verification failed", log_context={"error": str(exc)}) from exc
-
-    if payload.get("aud") != expected_audience:
-        raise AudienceMismatch(
-            "HITL JWS audience mismatch",
-            details={"expected_audience": expected_audience},
-            log_context={"aud": payload.get("aud"), "expected_audience": expected_audience},
-        )
-
-    exp_raw = payload.get("exp")
-    iat_raw = payload.get("iat")
-    if isinstance(exp_raw, bool) or not isinstance(exp_raw, (int, float)):
-        raise TokenInvalid("Invalid HITL JWS 'exp' claim")
-    if isinstance(iat_raw, bool) or not isinstance(iat_raw, (int, float)):
-        raise TokenInvalid("Invalid HITL JWS 'iat' claim")
-
-    now_ts = clock.now().timestamp()
-    if float(exp_raw) + float(leeway_seconds) <= now_ts:
-        raise TokenInvalid("HITL assertion expired")
-    if float(iat_raw) - float(leeway_seconds) > now_ts:
-        raise TokenInvalid("HITL assertion issued in the future")
-
-    try:
-        return HitlAssertionClaims.model_validate(payload)
-    except ValidationError as exc:
-        raise TokenInvalid("Invalid HITL assertion claims", log_context={"error": str(exc)}) from exc

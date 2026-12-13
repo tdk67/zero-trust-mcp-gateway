@@ -9,7 +9,7 @@ from typing import Any
 
 from src.shared.audit_client import build_audit_event
 from src.shared.config import AppConfig
-from src.shared.errors import BadRequestError, ForbiddenError, NotFoundError
+from src.shared.errors import BadRequestError, ForbiddenError, NotFoundError, TokenInvalid
 from src.shared.openbao_client import verify_hitl_jws
 from src.shared.ports import (
     AuditRepositoryPort,
@@ -41,7 +41,6 @@ class TicketService:
         secrets: SecretsPort,
         clock: ClockPort,
         hmac_key_provider: Callable[[], Awaitable[bytes]],
-        gateway_reset_cb: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> None:
         self._cfg = cfg
         self._repo = repo
@@ -49,7 +48,9 @@ class TicketService:
         self._secrets = secrets
         self._clock = clock
         self._hmac_key_provider = hmac_key_provider
-        self._gateway_reset_cb = gateway_reset_cb
+        self._web_app_cid = cfg.oidc.client_ids.web_app
+        self._tmcp_cid = cfg.oidc.client_ids.tickets_mcp_server
+        self._hitl_issuer = cfg.hitl.assertion_issuer
 
     async def _record_audit(
         self,
@@ -157,11 +158,22 @@ class TicketService:
             arguments=args,
             started_ns=started,
         )
-        await self._audit.current_lab_run_id()
-        owner_email = principal.email or f"{principal.sub}@support.local"
+        epoch = await self._audit.current_lab_run_id()
+        if not principal.email:
+            await self._record_audit(
+                principal=principal,
+                correlation_id=correlation_id,
+                route=route,
+                arguments=args,
+                decision=AuditDecision.DENY,
+                reason_code="MISSING_EMAIL_CLAIM",
+                started_ns=started,
+                lab_run_id=epoch,
+            )
+            raise TokenInvalid("Missing email claim in access token")
         ticket = await self._repo.create_ticket(
             owner_sub=principal.sub,
-            owner_email=owner_email,
+            owner_email=principal.email,
             subject=req.subject,
             body=req.body,
         )
@@ -173,6 +185,7 @@ class TicketService:
             decision=AuditDecision.ALLOW,
             reason_code="TICKET_CREATED",
             started_ns=started,
+            lab_run_id=epoch,
         )
         return ticket
 
@@ -299,7 +312,7 @@ class TicketService:
             arguments=args,
             started_ns=started,
         )
-        await self._audit.current_lab_run_id()
+        epoch = await self._audit.current_lab_run_id()
         updated = await self._repo.triage_ticket(
             ticket_id=ticket_id,
             category=req.category,
@@ -315,6 +328,7 @@ class TicketService:
                 decision=AuditDecision.DENY,
                 reason_code="TICKET_NOT_FOUND",
                 started_ns=started,
+                lab_run_id=epoch,
             )
             raise NotFoundError(
                 f"Ticket {ticket_id!r} not found",
@@ -329,6 +343,7 @@ class TicketService:
             decision=AuditDecision.ALLOW,
             reason_code="TRIAGE_OK",
             started_ns=started,
+            lab_run_id=epoch,
         )
         return updated
 
@@ -352,17 +367,27 @@ class TicketService:
             arguments=args,
             started_ns=started,
         )
+        epoch = await self._audit.current_lab_run_id()
         if req.amount_cents > self._cfg.hitl.max_refund_amount_cents:
+            await self._record_audit(
+                principal=principal,
+                correlation_id=correlation_id,
+                route=route,
+                arguments=args,
+                decision=AuditDecision.DENY,
+                reason_code="AMOUNT_OUT_OF_RANGE",
+                started_ns=started,
+                lab_run_id=epoch,
+            )
             raise BadRequestError(
                 f"amount_cents exceeds limit {self._cfg.hitl.max_refund_amount_cents}",
                 code="AMOUNT_OUT_OF_RANGE",
                 public_message="Refund amount exceeds allowed limit.",
             )
 
-        await self._audit.current_lab_run_id()
         now = self._clock.now()
 
-        if principal.azp == "web-app":
+        if principal.azp == self._web_app_cid:
             ticket = await self._repo.refund_manual(
                 ticket_id=ticket_id,
                 amount_cents=req.amount_cents,
@@ -377,10 +402,11 @@ class TicketService:
                 decision=AuditDecision.ALLOW,
                 reason_code="MANUAL_REFUND_OK",
                 started_ns=started,
+                lab_run_id=epoch,
             )
             return ticket
 
-        if principal.azp != "tickets-mcp-server":
+        if principal.azp != self._tmcp_cid:
             await self._record_audit(
                 principal=principal,
                 correlation_id=correlation_id,
@@ -389,6 +415,7 @@ class TicketService:
                 decision=AuditDecision.DENY,
                 reason_code="UNTRUSTED_REFUND_AZP",
                 started_ns=started,
+                lab_run_id=epoch,
             )
             raise ForbiddenError(
                 f"azp {principal.azp!r} is not permitted to issue refunds",
@@ -406,6 +433,7 @@ class TicketService:
                 decision=AuditDecision.DENY,
                 reason_code="MISSING_HITL_ASSERTION",
                 started_ns=started,
+                lab_run_id=epoch,
             )
             raise ForbiddenError(
                 "Missing X-HITL-Assertion header for agent-originated refund",
@@ -417,7 +445,7 @@ class TicketService:
         claims = verify_hitl_jws(
             hitl_assertion_jws,
             pub_keys,
-            expected_issuer="mcp-gateway",
+            expected_issuer=self._hitl_issuer,
             expected_audience=self._cfg.apisix.audience_client_id,
             clock=self._clock,
             leeway_seconds=self._cfg.oidc.jwt_leeway_seconds,
@@ -437,6 +465,7 @@ class TicketService:
                 decision=AuditDecision.DENY,
                 reason_code="HITL_ASSERTION_CLAIM_MISMATCH",
                 started_ns=started,
+                lab_run_id=epoch,
             )
             raise ForbiddenError(
                 "X-HITL-Assertion claims do not match request",
@@ -459,14 +488,12 @@ class TicketService:
             decision=AuditDecision.ALLOW,
             reason_code="STEP_UP_REFUND_OK",
             started_ns=started,
+            lab_run_id=epoch,
         )
         return ticket
 
-    async def _load_transit_keys(self) -> str | dict[int, str]:
-        get_all = getattr(self._secrets, "get_transit_public_keys", None)
-        if callable(get_all):
-            return await get_all(self._cfg.hitl.transit_key_name)
-        return await self._secrets.get_transit_public_key_pem(self._cfg.hitl.transit_key_name)
+    async def _load_transit_keys(self) -> dict[int, str]:
+        return await self._secrets.get_transit_public_keys(self._cfg.hitl.transit_key_name)
 
     async def delete_ticket(
         self,
@@ -479,7 +506,7 @@ class TicketService:
         route = "DELETE /api/v1/tickets/{ticket_id}"
         args = {"ticket_id": ticket_id}
 
-        if principal.azp != "web-app":
+        if principal.azp != self._web_app_cid:
             await self._record_audit(
                 principal=principal,
                 correlation_id=correlation_id,
@@ -490,7 +517,7 @@ class TicketService:
                 started_ns=started,
             )
             raise ForbiddenError(
-                "Ticket deletion requires azp == 'web-app'",
+                f"Ticket deletion requires azp == {self._web_app_cid!r}",
                 code="PRIVILEGE_CEILING_DENIED",
                 public_message="Ticket deletion is restricted to verified human web-app sessions.",
                 details={"required_scope": "tickets:delete", "token_azp": principal.azp},
@@ -504,7 +531,7 @@ class TicketService:
             arguments=args,
             started_ns=started,
         )
-        await self._audit.current_lab_run_id()
+        epoch = await self._audit.current_lab_run_id()
         deleted = await self._repo.delete_ticket(ticket_id)
         if not deleted:
             await self._record_audit(
@@ -515,6 +542,7 @@ class TicketService:
                 decision=AuditDecision.DENY,
                 reason_code="TICKET_NOT_FOUND",
                 started_ns=started,
+                lab_run_id=epoch,
             )
             raise NotFoundError(
                 f"Ticket {ticket_id!r} not found",
@@ -529,18 +557,28 @@ class TicketService:
             decision=AuditDecision.ALLOW,
             reason_code="DELETE_OK",
             started_ns=started,
+            lab_run_id=epoch,
         )
 
     async def admin_reset(
         self,
         *,
         principal: VerifiedPrincipal,
-        bearer_token: str,
         correlation_id: str,
     ) -> int:
+        """Idempotently restore seeded fixtures and advance `lab_epochs` so mcp-gateway self-resets."""
         started = time.monotonic_ns()
         route = "POST /api/v1/admin/reset"
         if not self._cfg.lab_mode:
+            await self._record_audit(
+                principal=principal,
+                correlation_id=correlation_id,
+                route=route,
+                arguments={},
+                decision=AuditDecision.DENY,
+                reason_code="LAB_MODE_REQUIRED",
+                started_ns=started,
+            )
             raise ForbiddenError(
                 "Admin reset is disabled outside lab_mode",
                 code="LAB_MODE_REQUIRED",
@@ -567,8 +605,6 @@ class TicketService:
 
         await self._repo.reset_fixtures()
         new_epoch = await self._audit.advance_lab_run_id()
-        if self._gateway_reset_cb is not None:
-            await self._gateway_reset_cb(bearer_token, correlation_id)
         await self._record_audit(
             principal=principal,
             correlation_id=correlation_id,

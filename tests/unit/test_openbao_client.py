@@ -593,23 +593,30 @@ class TestDbLeasesAndMaintenanceHealth:
         tr = FakeOpenBaoTransport(hitl_ec_key)
         tr.valid_secret_ids.add("sid-cb-err")
 
-        async def _broken_cb(_lease: DbLease) -> None:
-            raise RuntimeError("asyncpg pool closed")
+        async def _flaky_cb(_lease: DbLease) -> None:
+            if state["fail"]:
+                raise RuntimeError("asyncpg pool closed")
+
+        state = {"fail": True}
 
         async def _run() -> None:
             done = asyncio.Event()
+            recovered = asyncio.Event()
             ticks = 0
 
             async def _fake_sleep(_secs: float) -> None:
                 nonlocal ticks
                 ticks += 1
-                frozen.advance(95)
-                if ticks >= 3:
+                if ticks <= 3:
+                    frozen.advance(95)
+                if ticks == 3:
                     done.set()
+                elif not state["fail"] and ticks > 4:
+                    recovered.set()
                 await asyncio.sleep(0)
 
             client = _make_bao(app_cfg, tr, frozen, sleep_fn=_fake_sleep)
-            client.set_db_lease_change_callback(_broken_cb, role="tickets-api-role")
+            client.set_db_lease_change_callback(_flaky_cb, role="tickets-api-role")
             await client.startup(
                 AppRoleCredentials(
                     role_name="tickets-api-role",
@@ -620,10 +627,19 @@ class TestDbLeasesAndMaintenanceHealth:
                 start_background_tasks=True,
             )
             await client.get_db_credentials("tickets-api-role")
+            assert client.healthy is False
+            assert client.last_error is not None and "asyncpg pool closed" in client.last_error
+
             await asyncio.wait_for(done.wait(), timeout=2.0)
             await asyncio.sleep(0)
+            assert client.healthy is False
+            assert client._last_token_error is None
+
+            state["fail"] = False
+            await asyncio.wait_for(recovered.wait(), timeout=2.0)
+            await client.get_db_credentials("tickets-api-role")
             assert client.healthy is True
-            assert client.last_error is not None and "asyncpg pool closed" in client.last_error
+            assert client.last_error is None
             await client.aclose()
 
         with caplog.at_level("ERROR"):

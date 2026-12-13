@@ -25,7 +25,6 @@ from src.shared.errors import (
     SecretsUnavailable,
     TokenExchangeError,
     TokenInvalid,
-    auth_error_to_http,
     service_error_to_http,
 )
 from src.shared.jwt_auth import HttpOidcTransport, JwtAuthAdapter
@@ -660,11 +659,6 @@ class TestTokenExchangeAndErrorHygiene:
             assert "secret-lease-123" not in serialized
             assert "postgres" not in serialized
             assert "Signature verification failed" not in serialized
-
-        # Backward-compatible alias remains usable
-        st_alias, body_alias = auth_error_to_http(tok_err, "corr-alias")
-        assert st_alias == 401
-        assert body_alias["details"] == {"kid": "k1"}
 
     def test_http_oidc_transport_maps_errors_into_log_context(self) -> None:
         def _handler(request: httpx.Request) -> httpx.Response:

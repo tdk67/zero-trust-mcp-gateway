@@ -29,6 +29,7 @@ services:
       APP_PROFILE: test
 
   tickets-mcp-mutable:
+    profiles: !reset []
     environment:
       APP_PROFILE: test
 

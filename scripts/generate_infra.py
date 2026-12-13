@@ -124,7 +124,9 @@ def _claims_scope(claims_scope_name: str) -> dict[str, Any]:
     }
 
 
-def _confidential_client(cid: str, ccfg: ConfidentialOidcClientConfig) -> dict[str, Any]:
+def _confidential_client(
+    cid: str, ccfg: ConfidentialOidcClientConfig, *, lab_mode: bool
+) -> dict[str, Any]:
     attrs: dict[str, str] = {
         "access.token.lifespan": str(ccfg.access_token_lifespan_seconds),
     }
@@ -133,6 +135,11 @@ def _confidential_client(cid: str, ccfg: ConfidentialOidcClientConfig) -> dict[s
         attrs["standard.token.exchange.enableRefreshRequestedTokenType"] = "SAME_SESSION"
     if ccfg.standard_flow:
         attrs["pkce.code.challenge.method"] = "S256"
+    optional_scopes = list(ccfg.optional_scopes)
+    if lab_mode:
+        for sc in ccfg.lab_optional_scopes:
+            if sc not in optional_scopes:
+                optional_scopes.append(sc)
     return {
         "clientId": cid,
         "enabled": True,
@@ -144,7 +151,7 @@ def _confidential_client(cid: str, ccfg: ConfidentialOidcClientConfig) -> dict[s
         "fullScopeAllowed": False,
         "redirectUris": list(ccfg.redirect_uris),
         "defaultClientScopes": list(ccfg.default_scopes),
-        "optionalClientScopes": list(ccfg.optional_scopes),
+        "optionalClientScopes": optional_scopes,
         "attributes": attrs,
     }
 
@@ -197,7 +204,7 @@ def build_realm_export(cfg: AppConfig) -> dict[str, Any]:
     confidential_cids: list[str] = []
     for cid, ccfg in active_clients.items():
         if isinstance(ccfg, ConfidentialOidcClientConfig):
-            clients.append(_confidential_client(cid, ccfg))
+            clients.append(_confidential_client(cid, ccfg, lab_mode=cfg.lab_mode))
             confidential_cids.append(cid)
         elif isinstance(ccfg, BearerOnlyOidcClientConfig):
             clients.append(_resource_only_client(cid))
@@ -226,6 +233,8 @@ def build_realm_export(cfg: AppConfig) -> dict[str, Any]:
         if not isinstance(ccfg, ConfidentialOidcClientConfig):
             raise ValueError(f"Expected confidential OIDC client config for {cid!r}")
         configured_scopes = set(ccfg.default_scopes) | set(ccfg.optional_scopes)
+        if cfg.lab_mode:
+            configured_scopes |= set(ccfg.lab_optional_scopes)
         needed_roles = {
             role
             for sname in configured_scopes

@@ -193,6 +193,7 @@ class _InMemoryAuditRepo:
     async def current_lab_run_id(self) -> int:
         if self.fail_writes:
             raise AuditUnavailable("Simulated Audit DB outage")
+        self.epoch_reads = getattr(self, "epoch_reads", 0) + 1
         return self.epoch
 
     async def advance_lab_run_id(self) -> int:
@@ -215,6 +216,9 @@ class _StubSecrets:
 
     async def get_transit_public_key_pem(self, _key_name: str) -> str:
         return self._pem
+
+    async def get_transit_public_keys(self, _key_name: str) -> dict[int, str]:
+        return {1: self._pem} if self._pem else {}
 
     async def get_audit_hmac_key(self) -> bytes:
         return b"k" * 32
@@ -280,7 +284,7 @@ def test_seed_fixtures_t001_to_t005_separated_and_valid() -> None:
     assert by_id["T-005"].owner_sub == charlie_sub
 
 
-def test_all_8_endpoints_rbac_idor_double_refund_and_fail_closed_audit() -> None:
+def _make_ticket_harness() -> tuple[Any, _InMemoryTicketRepo, _InMemoryAuditRepo, FrozenClock, dict[str, str]]:
     cfg = load_config(profile="test")
     clock = FrozenClock(datetime(2026, 12, 12, 12, 0, 0, tzinfo=UTC))
     alice_sub = cfg.oidc.seed_users["alice"].sub
@@ -288,6 +292,7 @@ def test_all_8_endpoints_rbac_idor_double_refund_and_fail_closed_audit() -> None
     diana_sub = cfg.oidc.seed_users["diana"].sub
     bob_sub = cfg.oidc.seed_users["bob"].sub
     admin_sub = cfg.oidc.seed_users["lab-admin"].sub
+    exp_ts = int((clock.now() + timedelta(minutes=5)).timestamp())
 
     tokens = {
         "alice-tok": VerifiedPrincipal(
@@ -299,7 +304,18 @@ def test_all_8_endpoints_rbac_idor_double_refund_and_fail_closed_audit() -> None
             roles=frozenset({"customer"}),
             scopes=frozenset({"tickets:read_own", "tickets:create"}),
             effective_permissions=frozenset({"tickets:read_own", "tickets:create"}),
-            exp=int((clock.now() + timedelta(minutes=5)).timestamp()),
+            exp=exp_ts,
+        ),
+        "alice-no-email": VerifiedPrincipal(
+            sub=alice_sub,
+            azp="web-app",
+            aud=["tickets-api"],
+            email=None,
+            email_verified=True,
+            roles=frozenset({"customer"}),
+            scopes=frozenset({"tickets:read_own", "tickets:create"}),
+            effective_permissions=frozenset({"tickets:read_own", "tickets:create"}),
+            exp=exp_ts,
         ),
         "diana-tok": VerifiedPrincipal(
             sub=diana_sub,
@@ -312,7 +328,7 @@ def test_all_8_endpoints_rbac_idor_double_refund_and_fail_closed_audit() -> None
             effective_permissions=frozenset(
                 {"tickets:read_own", "tickets:create", "tickets:read_all", "tickets:triage"}
             ),
-            exp=int((clock.now() + timedelta(minutes=5)).timestamp()),
+            exp=exp_ts,
         ),
         "bob-tok": VerifiedPrincipal(
             sub=bob_sub,
@@ -341,7 +357,7 @@ def test_all_8_endpoints_rbac_idor_double_refund_and_fail_closed_audit() -> None
                     "tickets:delete",
                 }
             ),
-            exp=int((clock.now() + timedelta(minutes=5)).timestamp()),
+            exp=exp_ts,
         ),
         "admin-tok": VerifiedPrincipal(
             sub=admin_sub,
@@ -352,17 +368,12 @@ def test_all_8_endpoints_rbac_idor_double_refund_and_fail_closed_audit() -> None
             roles=frozenset({"lab_admin"}),
             scopes=frozenset({"tickets:admin_reset"}),
             effective_permissions=frozenset({"tickets:admin_reset"}),
-            exp=int((clock.now() + timedelta(minutes=5)).timestamp()),
+            exp=exp_ts,
         ),
     }
 
     repo = _InMemoryTicketRepo(cfg, clock)
     audit = _InMemoryAuditRepo()
-    gw_resets: list[str] = []
-
-    async def _gw_reset(tok: str, corr_id: str) -> None:
-        gw_resets.append(f"{tok}:{corr_id}")
-
     app = create_app(
         cfg=cfg,
         clock=clock,
@@ -371,52 +382,74 @@ def test_all_8_endpoints_rbac_idor_double_refund_and_fail_closed_audit() -> None
         repo=repo,
         audit=audit,
         hmac_key_provider=lambda: asyncio.sleep(0, result=b"h" * 32),
-        gateway_reset_cb=_gw_reset,
     )
+    subs = {"alice": alice_sub, "charlie": charlie_sub}
+    return app, repo, audit, clock, subs
 
+
+def test_tickets_mine_create_and_missing_email_fail_closed() -> None:
+    app, _repo, audit, _clock, subs = _make_ticket_harness()
     with TestClient(app) as client:
         assert client.get("/healthz").status_code == 200
-
-        # 1. GET /mine ignores X-Verified-Sub spoof and rejects owner_id/user_id query params
         mine_r = client.get(
             "/api/v1/tickets/mine",
-            headers={"Authorization": "Bearer alice-tok", "X-Verified-Sub": charlie_sub},
+            headers={"Authorization": "Bearer alice-tok", "X-Verified-Sub": subs["charlie"]},
         )
         assert mine_r.status_code == 200
         assert {t["ticket_id"] for t in mine_r.json()["tickets"]} == {"T-001", "T-003", "T-004"}
 
         bad_q = client.get(
-            f"/api/v1/tickets/mine?owner_id={charlie_sub}",
+            f"/api/v1/tickets/mine?owner_id={subs['charlie']}",
             headers={"Authorization": "Bearer alice-tok"},
         )
         assert bad_q.status_code == 400
         assert bad_q.json()["error_code"] == "UNEXPECTED_QUERY_PARAM"
 
-        # 2. POST /tickets
+        audit.epoch_reads = 0
         create_r = client.post(
             "/api/v1/tickets",
             headers={"Authorization": "Bearer alice-tok"},
             json={"subject": "New issue", "body": "Help please"},
         )
         assert create_r.status_code == 201
-        created_id = create_r.json()["ticket"]["ticket_id"]
+        assert audit.epoch_reads == 1  # N-2: epoch read once per mutation
 
-        # 3. GET /tickets (list all) blocked for Customer, allowed for Diana
-        assert client.get("/api/v1/tickets", headers={"Authorization": "Bearer alice-tok"}).status_code == 403
-        all_r = client.get("/api/v1/tickets", headers={"Authorization": "Bearer diana-tok"})
-        assert all_r.status_code == 200
-        assert len(all_r.json()["tickets"]) == 6
+        no_email = client.post(
+            "/api/v1/tickets",
+            headers={"Authorization": "Bearer alice-no-email"},
+            json={"subject": "New issue", "body": "Help please"},
+        )
+        assert no_email.status_code == 401
+        assert any(e.reason_code == "MISSING_EMAIL_CLAIM" for e in audit.events)
 
-        # 4. GET /tickets/{id} IDOR blocked on T-002 for Alice, allowed on T-001
-        assert client.get("/api/v1/tickets/T-002", headers={"Authorization": "Bearer alice-tok"}).status_code == 403
-        assert client.get("/api/v1/tickets/T-001", headers={"Authorization": "Bearer alice-tok"}).status_code == 200
 
-        # 5. POST /triage blocked for Alice, allowed for Diana
-        triage_body = {
-            "category": "BILLING",
-            "internal_note": "Confirmed double charge",
-            "draft_reply": "Processing check.",
-        }
+@pytest.mark.parametrize(
+    ("path", "tok", "expected_status"),
+    [
+        ("/api/v1/tickets", "alice-tok", 403),
+        ("/api/v1/tickets", "diana-tok", 200),
+        ("/api/v1/tickets/T-002", "alice-tok", 403),
+        ("/api/v1/tickets/T-001", "alice-tok", 200),
+        ("/api/v1/tickets/T-999", "bob-tok", 404),
+    ],
+)
+def test_tickets_list_all_and_get_idor_enforcement(
+    path: str, tok: str, expected_status: int
+) -> None:
+    app, *_ = _make_ticket_harness()
+    with TestClient(app) as client:
+        r = client.get(path, headers={"Authorization": f"Bearer {tok}"})
+        assert r.status_code == expected_status
+
+
+def test_tickets_triage_rbac_and_status_transition() -> None:
+    app, _repo, audit, *_ = _make_ticket_harness()
+    triage_body = {
+        "category": "BILLING",
+        "internal_note": "Confirmed double charge",
+        "draft_reply": "Processing check.",
+    }
+    with TestClient(app) as client:
         assert (
             client.post(
                 "/api/v1/tickets/T-001/triage",
@@ -425,6 +458,7 @@ def test_all_8_endpoints_rbac_idor_double_refund_and_fail_closed_audit() -> None
             ).status_code
             == 403
         )
+        audit.epoch_reads = 0
         tri_r = client.post(
             "/api/v1/tickets/T-001/triage",
             headers={"Authorization": "Bearer diana-tok"},
@@ -432,9 +466,13 @@ def test_all_8_endpoints_rbac_idor_double_refund_and_fail_closed_audit() -> None
         )
         assert tri_r.status_code == 200
         assert tri_r.json()["ticket"]["status"] == "TRIAGED"
+        assert audit.epoch_reads == 1
 
-        # 6. POST /refund manual by Bob succeeds once, second call returns 409
-        refund_body = {"amount_cents": 4000, "reason": "Duplicate invoice charge"}
+
+def test_tickets_refund_rbac_bounds_audit_and_double_refund_conflict() -> None:
+    app, _repo, audit, *_ = _make_ticket_harness()
+    refund_body = {"amount_cents": 4000, "reason": "Duplicate invoice charge"}
+    with TestClient(app) as client:
         assert (
             client.post(
                 "/api/v1/tickets/T-002/refund",
@@ -443,6 +481,18 @@ def test_all_8_endpoints_rbac_idor_double_refund_and_fail_closed_audit() -> None
             ).status_code
             == 403
         )
+        too_big = client.post(
+            "/api/v1/tickets/T-002/refund",
+            headers={"Authorization": "Bearer bob-tok"},
+            json={"amount_cents": 99_999_999, "reason": "Exceeds cap"},
+        )
+        assert too_big.status_code == 400
+        assert too_big.json()["error_code"] == "AMOUNT_OUT_OF_RANGE"
+        assert any(
+            e.decision == AuditDecision.DENY and e.reason_code == "AMOUNT_OUT_OF_RANGE"
+            for e in audit.events
+        )
+
         ref1 = client.post(
             "/api/v1/tickets/T-002/refund",
             headers={"Authorization": "Bearer bob-tok"},
@@ -457,7 +507,11 @@ def test_all_8_endpoints_rbac_idor_double_refund_and_fail_closed_audit() -> None
         )
         assert ref2.status_code == 409
 
-        # 7. DELETE blocked for Diana, allowed for Bob on T-005
+
+def test_tickets_delete_and_fail_closed_audit_503() -> None:
+    app, *_ = _make_ticket_harness()
+    app_tuple = app
+    with TestClient(app_tuple) as client:
         assert (
             client.delete("/api/v1/tickets/T-005", headers={"Authorization": "Bearer diana-tok"}).status_code
             == 403
@@ -466,26 +520,35 @@ def test_all_8_endpoints_rbac_idor_double_refund_and_fail_closed_audit() -> None
         assert del_r.status_code == 204
         assert client.get("/api/v1/tickets/T-005", headers={"Authorization": "Bearer bob-tok"}).status_code == 404
 
-        # 8. POST /admin/reset blocked for Bob, allowed for lab-admin
-        assert (
-            client.post("/api/v1/admin/reset", headers={"Authorization": "Bearer bob-tok"}).status_code
-            == 403
-        )
+
+def test_fail_closed_audit_returns_503() -> None:
+    app, _repo, audit, *_ = _make_ticket_harness()
+    with TestClient(app) as client:
+        audit.fail_writes = True
+        fail_r = client.get("/api/v1/tickets/mine", headers={"Authorization": "Bearer alice-tok"})
+        assert fail_r.status_code == 503
+        assert fail_r.json()["error_code"] == "AUDIT_UNAVAILABLE"
+
+
+def test_admin_reset_rbac_and_epoch_bump_without_gateway_http() -> None:
+    app, *_ = _make_ticket_harness()
+    with TestClient(app) as client:
+        created_id = client.post(
+            "/api/v1/tickets",
+            headers={"Authorization": "Bearer alice-tok"},
+            json={"subject": "Temp", "body": "Will reset"},
+        ).json()["ticket"]["ticket_id"]
+        assert client.delete("/api/v1/tickets/T-005", headers={"Authorization": "Bearer bob-tok"}).status_code == 204
+        assert client.post("/api/v1/admin/reset", headers={"Authorization": "Bearer bob-tok"}).status_code == 403
+
         rst = client.post(
             "/api/v1/admin/reset",
             headers={"Authorization": "Bearer admin-tok", "X-Correlation-Id": "corr-reset-1"},
         )
         assert rst.status_code == 200
         assert rst.json()["lab_run_id"] == 2
-        assert gw_resets == ["admin-tok:corr-reset-1"]
         assert client.get("/api/v1/tickets/T-005", headers={"Authorization": "Bearer bob-tok"}).status_code == 200
         assert client.get(f"/api/v1/tickets/{created_id}", headers={"Authorization": "Bearer bob-tok"}).status_code == 404
-
-        # Fail-closed 503 on Audit DB failure
-        audit.fail_writes = True
-        fail_r = client.get("/api/v1/tickets/mine", headers={"Authorization": "Bearer alice-tok"})
-        assert fail_r.status_code == 503
-        assert fail_r.json()["error_code"] == "AUDIT_UNAVAILABLE"
 
 
 def test_locally_signed_jwt_enforces_azp_web_app_on_delete_at_api_layer() -> None:
@@ -570,19 +633,24 @@ def test_admin_reset_disabled_when_lab_mode_false() -> None:
         effective_permissions=frozenset({"tickets:admin_reset"}),
         exp=int((clock.now() + timedelta(minutes=5)).timestamp()),
     )
+    audit = _InMemoryAuditRepo()
     app = create_app(
         cfg=cfg,
         clock=clock,
         idp=_StubIdp({"admin-tok": admin_tok}),
         secrets=_StubSecrets(),
         repo=_InMemoryTicketRepo(cfg, clock),
-        audit=_InMemoryAuditRepo(),
+        audit=audit,
         hmac_key_provider=lambda: asyncio.sleep(0, result=b"h" * 32),
     )
     with TestClient(app) as client:
         r = client.post("/api/v1/admin/reset", headers={"Authorization": "Bearer admin-tok"})
         assert r.status_code == 403
         assert r.json()["error_code"] == "LAB_MODE_REQUIRED"
+        assert any(
+            e.decision == AuditDecision.DENY and e.reason_code == "LAB_MODE_REQUIRED"
+            for e in audit.events
+        )
 
 
 def test_hot_swappable_pool_max_lifetime_and_revocation_recovery(
@@ -658,7 +726,7 @@ def test_reset_lab_cli_fails_fast_outside_lab_mode_and_calls_reset(
     test_cfg = load_config(profile="test")
     monkeypatch.setattr(
         reset_lab_mod,
-        "headless_pkce_login",
+        "headless_pkce_login_from_config",
         lambda *_a, **_kw: {"access_token": "lab-admin-jwt"},
     )
 

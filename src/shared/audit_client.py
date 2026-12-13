@@ -2,20 +2,18 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import hmac
 import json
 import logging
 import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 
-import asyncpg
-
 from src.shared.config import AppConfig
+from src.shared.db_pool import HotSwappableAsyncpgPool
 from src.shared.errors import AuditUnavailable
 from src.shared.ports import ClockPort
 from src.shared.schemas import (
@@ -29,15 +27,6 @@ from src.shared.schemas import (
 log = logging.getLogger(__name__)
 
 CORRELATION_ID_RE = re.compile(r"^[A-Za-z0-9-]{1,128}$")
-
-_SSLMODE_TO_ASYNCPG: dict[str, bool | str] = {
-    "disable": False,
-    "allow": "allow",
-    "prefer": "prefer",
-    "require": "require",
-    "verify-ca": "verify-ca",
-    "verify-full": "verify-full",
-}
 
 
 def sanitize_correlation_id(raw: str | None) -> str:
@@ -124,7 +113,7 @@ class AuditDbPoolPort(Protocol):
     async def close(self) -> None: ...
 
 
-class AsyncpgAuditPool:
+class AsyncpgAuditPool(HotSwappableAsyncpgPool):
     """Hot-swappable asyncpg connection pool adapter implementing AuditDbPoolPort."""
 
     def __init__(
@@ -135,21 +124,35 @@ class AsyncpgAuditPool:
         database: str,
         sslmode: str,
         max_inactive_connection_lifetime: float,
+        min_size: int = 1,
+        max_size: int = 5,
+        close_timeout_seconds: float = 5.0,
+        lease_refresher: Callable[[], Awaitable[DbLease]] | None = None,
     ) -> None:
-        if sslmode not in _SSLMODE_TO_ASYNCPG:
-            raise ValueError(f"Unsupported PostgreSQL sslmode: {sslmode!r}")
-        if max_inactive_connection_lifetime <= 0:
-            raise ValueError("max_inactive_connection_lifetime must be > 0")
-        self._host = host
-        self._port = port
-        self._database = database
-        self._ssl: bool | str = _SSLMODE_TO_ASYNCPG[sslmode]
-        self._max_inactive = float(max_inactive_connection_lifetime)
-        self._pool: asyncpg.Pool | None = None
-        self._lock = asyncio.Lock()
+        super().__init__(
+            host=host,
+            port=port,
+            database=database,
+            sslmode=sslmode,
+            max_inactive_connection_lifetime=max_inactive_connection_lifetime,
+            min_size=min_size,
+            max_size=max_size,
+            close_timeout_seconds=close_timeout_seconds,
+            lease_refresher=lease_refresher,
+            unavailable_error_cls=AuditUnavailable,
+        )
 
     @classmethod
-    def from_config(cls, cfg: AppConfig, *, database: str | None = None) -> AsyncpgAuditPool:
+    def from_config(
+        cls,
+        cfg: AppConfig,
+        *,
+        database: str | None = None,
+        min_size: int | None = None,
+        max_size: int | None = None,
+        for_audit: bool = True,
+        lease_refresher: Callable[[], Awaitable[DbLease]] | None = None,
+    ) -> AsyncpgAuditPool:
         """Construct AsyncpgAuditPool strictly from validated AppConfig."""
         pg = cfg.services.postgres
         return cls(
@@ -158,60 +161,19 @@ class AsyncpgAuditPool:
             database=database if database is not None else pg.databases.audit,
             sslmode=pg.sslmode,
             max_inactive_connection_lifetime=float(cfg.openbao.db_pool_max_lifetime_seconds),
+            min_size=cfg.openbao.db_pool_min_size if min_size is None else min_size,
+            max_size=(
+                (cfg.openbao.db_pool_audit_max_size if for_audit else cfg.openbao.db_pool_max_size)
+                if max_size is None
+                else max_size
+            ),
+            close_timeout_seconds=cfg.openbao.db_pool_close_timeout_seconds,
+            lease_refresher=lease_refresher,
         )
 
-    async def swap_lease(self, lease: DbLease) -> None:
-        """Create a fresh pool from a dynamic OpenBao DbLease and retire the previous pool."""
-        new_pool = await asyncpg.create_pool(
-            host=self._host,
-            port=self._port,
-            user=lease.username,
-            password=lease.password,
-            database=self._database,
-            ssl=self._ssl,
-            min_size=1,
-            max_size=5,
-            max_inactive_connection_lifetime=self._max_inactive,
-        )
-        async with self._lock:
-            old_pool = self._pool
-            self._pool = new_pool
-        if old_pool is not None:
-            try:
-                await asyncio.wait_for(old_pool.close(), timeout=5.0)
-            except TimeoutError:
-                old_pool.terminate()
-
-    def _require_pool(self) -> asyncpg.Pool:
-        if self._pool is None:
-            raise AuditUnavailable(
-                "Audit DB pool not initialized",
-                log_context={"database": self._database},
-            )
-        return self._pool
-
-    async def execute(self, query: str, *args: Any) -> str:
-        pool = self._require_pool()
-        return await pool.execute(query, *args)
-
-    async def fetch(self, query: str, *args: Any) -> list[Mapping[str, Any]]:
-        pool = self._require_pool()
-        rows = await pool.fetch(query, *args)
-        return [dict(r) for r in rows]
-
-    async def fetchval(self, query: str, *args: Any) -> Any:
-        pool = self._require_pool()
-        return await pool.fetchval(query, *args)
-
-    async def close(self) -> None:
-        async with self._lock:
-            pool = self._pool
-            self._pool = None
-        if pool is not None:
-            try:
-                await asyncio.wait_for(pool.close(), timeout=5.0)
-            except TimeoutError:
-                pool.terminate()
+    async def execute(self, query: str, *args: Any, idempotent: bool = False) -> str:
+        # Audit INSERTs include deterministic event_id PK; recover on pre-send or drop via lease_refresher.
+        return await super().execute(query, *args, idempotent=idempotent)
 
 
 def _parse_json_field(raw: Any) -> Any:
@@ -362,11 +324,16 @@ class AuditClient:
             ) from exc
 
     async def current_lab_run_id(self) -> int:
-        """Return the active lab epoch ID (`lab_epochs`)."""
+        """Return the active lab epoch ID (`lab_epochs`), failing closed if uninitialized."""
         pool = self._reader_pool or self._writer_pool
         assert pool is not None
         try:
-            val = await pool.fetchval("SELECT COALESCE(MAX(lab_run_id), 1) FROM lab_epochs")
+            val = await pool.fetchval("SELECT MAX(lab_run_id) FROM lab_epochs")
+            if val is None:
+                raise AuditUnavailable(
+                    "Audit lab_epochs table is uninitialized",
+                    log_context={"operation": "current_lab_run_id"},
+                )
             return int(val)
         except AuditUnavailable:
             raise

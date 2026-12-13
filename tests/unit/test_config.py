@@ -260,6 +260,20 @@ def test_lab_only_reference_consistency_and_apisix_uri_invariants(tmp_path: Path
     with pytest.raises(ValidationError, match="renew_retry_seconds"):
         load_config(config_path=p14)
 
+    r15 = _raw_default_config()
+    r15["mcp_gateway"]["servers"]["tickets-mcp-server"]["audience"] = "unknown-aud"
+    p15 = tmp_path / "bad_server_aud.json"
+    p15.write_text(json.dumps(r15), encoding="utf-8")
+    with pytest.raises(ValidationError, match="audience"):
+        load_config(config_path=p15)
+
+    r16 = _raw_default_config()
+    r16["oidc"]["clients"]["mcp-gateway"]["lab_optional_scopes"] = []
+    p16 = tmp_path / "missing_gw_lab_aud.json"
+    p16.write_text(json.dumps(r16), encoding="utf-8")
+    with pytest.raises(ValidationError, match="aud-tickets-mcp-mutable"):
+        load_config(config_path=p16)
+
 
 def test_unknown_profile_raises_value_error() -> None:
     with pytest.raises(ValueError, match="Unknown configuration profile"):

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import os
 import secrets
 import time
@@ -13,7 +11,13 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 import jwt
-from bs4 import BeautifulSoup
+
+from src.shared.oidc_pkce import (
+    cookie_header,
+    extract_kc_login_action,
+    merge_kc_cookies,
+    pkce_pair,
+)
 
 if TYPE_CHECKING:
     from src.shared.config import AppConfig
@@ -59,19 +63,7 @@ class HarnessSettings:
         mailpit_api_url: str | None = None,
     ) -> HarnessSettings:
         """Build HarnessSettings from shipping AppConfig without hardcoded client IDs or timings."""
-        required_cids = (
-            "web-app",
-            "ai-agent",
-            "mcp-gateway",
-            "mcp-gateway-hitl",
-            "mcp-gateway-telemetry",
-            "tickets-mcp-server",
-            cfg.apisix.audience_client_id,
-        )
-        for cid in required_cids:
-            if cid not in cfg.oidc.clients:
-                raise ValueError(f"Expected OIDC client {cid!r} missing from cfg.oidc.clients")
-        client_id_by_name = {cid: cid for cid in cfg.oidc.clients}
+        cids = cfg.oidc.client_ids
         return cls(
             realm=cfg.oidc.realm,
             admin_realm=cfg.services.keycloak.admin_realm,
@@ -80,13 +72,13 @@ class HarnessSettings:
             keycloak_front_url=cfg.oidc.front_url,
             mailpit_api_url=mailpit_api_url or cfg.testing.mailpit_front_url,
             web_app_redirect_uri=cfg.oidc.web_app_redirect_uri,
-            web_app_client_id=client_id_by_name["web-app"],
-            ai_agent_client_id=client_id_by_name["ai-agent"],
-            mcp_gateway_client_id=client_id_by_name["mcp-gateway"],
-            mcp_gateway_hitl_client_id=client_id_by_name["mcp-gateway-hitl"],
-            mcp_gateway_telemetry_client_id=client_id_by_name["mcp-gateway-telemetry"],
-            tickets_mcp_server_client_id=client_id_by_name["tickets-mcp-server"],
-            tickets_api_client_id=client_id_by_name[cfg.apisix.audience_client_id],
+            web_app_client_id=cids.web_app,
+            ai_agent_client_id=cids.ai_agent,
+            mcp_gateway_client_id=cids.mcp_gateway,
+            mcp_gateway_hitl_client_id=cids.mcp_gateway_hitl,
+            mcp_gateway_telemetry_client_id=cids.mcp_gateway_telemetry,
+            tickets_mcp_server_client_id=cids.tickets_mcp_server,
+            tickets_api_client_id=cfg.apisix.audience_client_id,
             roles=tuple(cfg.active_roles()),
             http_seconds=float(cfg.timeouts.http_seconds),
             mailpit_http_seconds=cfg.testing.mailpit_http_seconds,
@@ -134,27 +126,6 @@ def decode_unverified(token: str) -> dict[str, Any]:
     return jwt.decode(token, options={"verify_signature": False})
 
 
-def merge_kc_cookies(jar: dict[str, str], resp: httpx.Response) -> None:
-    for sc in resp.headers.get_list("set-cookie"):
-        name_val = sc.split(";", 1)[0]
-        if "=" in name_val:
-            k, v = name_val.split("=", 1)
-            jar[k.strip()] = v.strip()
-
-
-def cookie_header(jar: dict[str, str]) -> dict[str, str]:
-    if not jar:
-        return {}
-    return {"Cookie": "; ".join(f"{k}={v}" for k, v in jar.items())}
-
-
-def pkce_pair() -> tuple[str, str]:
-    verifier = secrets.token_urlsafe(48)
-    digest = hashlib.sha256(verifier.encode("ascii")).digest()
-    challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
-    return verifier, challenge
-
-
 def start_authorize(
     client: httpx.Client,
     cfg: HarnessSettings | AppConfig | dict[str, Any],
@@ -200,10 +171,7 @@ def headless_pkce_attempt_login(
         assert auth_resp.status_code == 200, (
             f"Unexpected auth page status {auth_resp.status_code}: {auth_resp.text[:300]}"
         )
-        soup = BeautifulSoup(auth_resp.text, "html.parser")
-        form = soup.find("form", id="kc-form-login")
-        assert form is not None, f"Login form not found: {auth_resp.text[:300]}"
-        action_url = form["action"]
+        action_url = extract_kc_login_action(auth_resp.text)
 
         login_resp = c.post(
             action_url,

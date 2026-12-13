@@ -15,11 +15,13 @@ class JwtAuthRule:
     def __init__(
         self,
         *,
+        expected_audience: str,
         idp: IdentityProviderPort | None = None,
         clock: ClockPort | None = None,
         leeway_seconds: int = 0,
-        expected_audience: str = "mcp-gateway",
     ) -> None:
+        if not expected_audience.strip():
+            raise ValueError("expected_audience must be non-empty")
         self._idp = idp
         self._clock = clock
         self._leeway = leeway_seconds
