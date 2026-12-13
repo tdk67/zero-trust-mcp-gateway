@@ -1,27 +1,22 @@
 # ZeroTrustMCPGateway
 
-Enterprise AI agents connected via MCP inherit excessive human privileges, leak upstream tokens across hops, and fall victim to indirect prompt injection when perimeter auth is the only control. `ZeroTrustMCPGateway` is a 100% local, reproducible security engineering lab that enforces 4-hop OAuth 2.1 audience-bound token exchange, an Open-Closed MCP Governance Gateway, dynamic short-lived OpenBao secrets, and isolated PostgreSQL databases behind a thin Customer Support Desk.
+Enterprise AI agents connected via MCP inherit excessive human privileges, leak upstream tokens across hops, and fall victim to indirect prompt injection when perimeter auth is the only control. **ZeroTrustMCPGateway** is a 100% local, reproducible security engineering lab that enforces 4-hop OAuth 2.1 audience-bound token exchange, an Open-Closed MCP Governance Gateway, dynamic short-lived OpenBao secrets, and isolated PostgreSQL databases behind a thin Customer Support Desk.
 
-> [!NOTE]
-> **Current Milestone:** Phase 0 Spikes (`T-00a`–`T-00b`) and **Milestone A (`T-01`–`T-08a`)** are complete: all five services (`tickets-api`, `tickets-mcp-server`, `mcp-gateway`, `ai-agent`, `web-bff`), 4-hop token exchange, `PolicyRule` gateway enforcement (`JwtAuthRule`, `AllowlistRule`, `PrivilegeCeilingRule`, `SchemaValidationRule`), `Deterministic`/`Adversarial` agent adapters, `db-migrate` + `reset_lab.py`, and `T-AUTH`/`T-CRUD`/`T-DISC`/`AT-1`–`AT-3` integration gates are verified on the live stack. Milestone B (`T-09a`–`T-11`: HITL step-up + Transit JWS, tool pinning, dual-channel PII scan) and Milestone C (`T-12`–`T-15`: telemetry, rate limiting, `LiveLLMAdapter`, full Web UI & NFR suite) are planned next.
+![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB)
+![MCP 2025-11-25](https://img.shields.io/badge/MCP-2025--11--25-0EA5E9)
+![Keycloak 26.2.5](https://img.shields.io/badge/Keycloak-26.2.5-4D4D4D)
+![OpenBao 2.1.0](https://img.shields.io/badge/OpenBao-2.1.0-00A98F)
+![Apache APISIX 3.11.0](https://img.shields.io/badge/Apache%20APISIX-3.11.0-E8433E)
+![Milestone A](https://img.shields.io/badge/Milestone%20A-Verified-16A34A)
 
-## Current Milestone Status
-
-| Task Range | Scope | Status |
-|---|---|---|
-| `T-00a` – `T-00b` | Phase 0 Spikes: Keycloak `26.2.5` 4-hop V2 exchange + APISIX `3.11.0` OIDC/Lua (`tests/spikes/`) | **Complete** |
-| `T-01` – `T-02a` | Fail-fast `config.json` loader, 10 hexagonal ports, `secret_scan.py`, `generate_infra.py` | **Complete** |
-| `T-02b-1` – `T-02b-2` | Postgres multi-DB SQL (`init-dbs.sql`) & OpenBao provisioning / Keycloak sync / `tmpfs` delivery | **Complete** |
-| `T-02c` | 12-network hardened Compose (expanded to 14 nets with `data-tickets` / `data-gateway`), `secrets-holder`, `openbao-init`, `tester` conformance | **Complete** |
-| `T-03a` | Shared async `JwtAuthAdapter` (JWKS TTL/rate-limit/outage backoff, `ClockPort`, `roles∩scopes`, exchange), `OpenBaoClient` & typed `ServiceError`s | **Complete** |
-| `T-03b` | Shared fail-closed `AuditClient` (`AuditRepositoryPort`, HMAC-SHA256, `lab_run_id`) & Alembic migrations (`tickets`, `gateway`, `audit` via `SET ROLE`) | **Complete** |
-| `T-04` – `T-08a` | **Milestone A:** 5 Python services (`tickets-api`, `tickets-mcp-server`, `mcp-gateway`, `ai-agent`, `web-bff`), `PolicyRule` registry, `Deterministic`/`Adversarial` adapters, `reset_lab.py`, and `T-AUTH`/`T-CRUD`/`T-DISC`/`AT-1`–`AT-3` live suite (`136` unit + `28` integration + `AT-2.5` matrix) | **Complete** |
-| `T-09a` – `T-15` | HITL Transit assertions, tool pinning, PII scan, telemetry, Web UI & Inspector, NFRs (`AT-4`–`AT-7`) | Planned |
-| `T-16a` – `T-19` | **Milestone D (Post-v1 TODO):** Scheduled / unattended delegated agent actions (design-first after Milestone C) | TODO (Design First) |
+> [!TIP]
+> **Explore First:** Open the interactive 3D architecture & threat-flow visualizer at [`demo/index.html`](./demo/index.html) (`python -m http.server --directory demo 8088`) before booting the full 14-network container stack. **Milestone A** (all five microservices, 4-hop exchange, core gateway rules, and `AT-1`–`AT-3` attack checks) is complete and verified; **Milestones B & C** (`HITL` step-up, pinning, PII scan, rate limiting, live LLM UI) and **Milestone D** (scheduled agent actions) follow.
 
 ---
 
 ## Design & Architecture
+
+ZeroTrustMCPGateway isolates browser auth, AI orchestration, MCP governance, and backend APIs across four trust zones so no single prompt injection, leaked token, or compromised container can bypass downstream authorization:
 
 ```mermaid
 flowchart TD
@@ -56,18 +51,21 @@ flowchart TD
     KC -->|"keycloak DB"| PG
 ```
 
-| Component | Source / Infra Path | Responsibility |
+### Component Map
+
+| Component | Responsibility | Source |
 |---|---|---|
-| Shared config, ports, auth & audit | `src/shared/` | Fail-fast `config.json` loader (`APP_PROFILE`), 10 hexagonal `Protocol` ports, DTOs, `JwtAuthAdapter`, `OpenBaoClient`, `AuditClient`, `HotSwappableAsyncpgPool`, `TokenExchangeCache` |
-| Tickets API | `src/tickets_api/` | Layered `API -> Service -> Repository`, 8 endpoints, `azp == "web-app"` delete gate, `T-001`–`T-005` separated fixtures, lab reset |
-| Tickets MCP server | `src/tickets_mcp_server/` | Low-level MCP Streamable HTTP (`2025-11-25`), Hop 3 exchange (`Token_B`), strict `additionalProperties: false` schemas, `--mode=mutable` fixture |
-| MCP Gateway | `src/mcp_gateway/` | Stateless MCP proxy, RFC 9728 PRM, Hop 2 exchange (`Token_G`), Open-Closed `PolicyRegistry` (`JwtAuth`, `Allowlist`, `PrivilegeCeiling`, `SchemaValidation`) |
-| AI Agent & Web BFF | `src/ai_agent/`, `src/web_bff/` | `ai-agent` Hop 1 exchange (`Token_A`) + `Deterministic`/`Adversarial` adapters; `web-bff` PKCE login, server-side sessions, manual API & `/api/chat` proxy |
-| Database migrations | `migrations/` | Alembic async migrations (`SET ROLE <db>_owner`) and unified `migrations.runner` for `tickets`, `gateway`, `audit` |
-| Infra generator, bootstrap & reset | `scripts/` | Single-source `generate_infra.py`, `openbao_init.py`, `reset_lab.py`, `secret_scan.py` |
-| Container & DB definitions | `infra/`, `docker-compose.yml`, `docker-compose.test.yml` | 14-network Compose topology (`data-tickets`/`data-gateway` DB isolation), `init-dbs.sql`, generated Keycloak & APISIX configs |
-| Interactive 3D architecture demo | `demo/` (`index.html`, `vercel.json`) | Standalone Three.js 3D architecture & threat visualizer ready for local preview or zero-build static Vercel deployment |
-| Test harness & conformance | `tests/support/`, `tests/unit/`, `tests/integration/` | Loopback TCP forwarder (`tester`), TCP `probe.py`, unit guards (`136`), Milestone A live integration suite (`28`) |
+| **Web BFF & UI** | PKCE `S256` login, server-side sessions, 4-token exchange fan-out, manual API & `/api/chat` proxy | [`src/web_bff/`](./src/web_bff) |
+| **AI Agent** | Hop 1 exchange (`Token_A`), MCP client pooling, `Deterministic` / `Adversarial` adapters *(+ `LiveLLM` in Milestone C)* | [`src/ai_agent/`](./src/ai_agent) |
+| **MCP Gateway** | Stateless MCP Streamable HTTP proxy, RFC 9728 PRM, Hop 2 exchange (`Token_G`), Open-Closed `PolicyRegistry` | [`src/mcp_gateway/`](./src/mcp_gateway) |
+| **Tickets MCP Server** | Low-level MCP tool server (`2025-11-25`), Hop 3 exchange (`Token_B`), strict `additionalProperties: false` schemas, `--mode=mutable` lab fixture | [`src/tickets_mcp_server/`](./src/tickets_mcp_server) |
+| **Tickets API** | Layered `API -> Service -> Repository` REST API, 8 endpoints, `azp == "web-app"` delete gate, `T-001`–`T-005` separated fixtures | [`src/tickets_api/`](./src/tickets_api) |
+| **Shared Security Runtime** | Fail-fast `config.json` loader (`APP_PROFILE`), 10 hexagonal `Protocol` ports, `JwtAuthAdapter`, `OpenBaoClient`, `AuditClient`, `HotSwappableAsyncpgPool`, `TokenExchangeCache` | [`src/shared/`](./src/shared) |
+| **Database Migrations** | Async Alembic migrations (`SET ROLE <db>_owner`) and unified runner for isolated `tickets`, `gateway`, and `audit` DBs | [`migrations/`](./migrations) |
+| **Automation & Hygiene** | Single-source `generate_infra.py`, `openbao_init.py`, `reset_lab.py`, and `secret_scan.py` | [`scripts/`](./scripts) |
+| **Infrastructure & Topology** | 14-network Compose definition (`data-tickets`/`data-gateway` DB split), `init-dbs.sql`, generated Keycloak & APISIX configs | [`infra/`](./infra), [`docker-compose.yml`](./docker-compose.yml) |
+| **3D Architecture Demo** | Standalone interactive Three.js architecture & threat visualizer configured for Vercel static hosting | [`demo/`](./demo) |
+| **Verification Suite** | Container probe, loopback forwarder, unit tests (`136`), and live full-stack attack suite (`tests/integration/`) | [`tests/`](./tests) |
 
 ### Third-Party Components & Standards
 
@@ -88,22 +86,22 @@ flowchart TD
 
 | Term / Abbreviation | Meaning & Role in This Repository |
 |---|---|
-| **`web-bff`** | **Web Backend-for-Frontend** (`src/web_bff/`, Zone 1): keeps OAuth tokens (`User_Token`, refresh token) strictly server-side behind `HttpOnly` session cookies and CSRF checks, exchanges into task-scoped tokens, and serves the static Web UI so raw bearer secrets never enter browser storage. |
-| **`MCP`** | **Model Context Protocol** (`2025-11-25`): open protocol used between `ai-agent` (`AG`), `mcp-gateway` (`MGW`), and `tickets-mcp-server` (`TMCP`) over stateless Streamable HTTP (`POST /mcp`). |
-| **`OAuth 2.1` / `OIDC`** | Authorization & OpenID Connect identity layer providing standard logins (`email`, `sub`, `email_verified`, `realm_access.roles`). |
-| **`PKCE (S256)`** | **Proof Key for Code Exchange** (SHA-256 challenge): binds browser Authorization Code redirects to the initiating `web-bff` session. |
+| **`web-bff`** | **Web Backend-for-Frontend** ([`src/web_bff/`](./src/web_bff), Zone 1): holds OAuth tokens (`User_Token`, refresh token) strictly server-side behind `HttpOnly` cookies and CSRF checks, exchanges into scoped downstream tokens, and serves the static UI so raw secrets never reach browser storage. |
+| **`MCP`** | **Model Context Protocol** (`2025-11-25`): open protocol spoken between `ai-agent` (`AG`), `mcp-gateway` (`MGW`), and `tickets-mcp-server` (`TMCP`) over stateless Streamable HTTP (`POST /mcp`). |
+| **`OAuth 2.1` / `OIDC`** | Authorization & OpenID Connect identity layer providing standard human authentication (`email`, `sub`, `email_verified`, `realm_access.roles`). |
+| **`PKCE (S256)`** | **Proof Key for Code Exchange** (`SHA-256`): binds browser Authorization Code redirects to the initiating `web-bff` session. |
 | **`RFC 8693` (Token Exchange)** | Standard OAuth grant used across Hops 1–3 (`Agent_Handoff_Token -> Token_A -> Token_G -> Token_B`) so every downstream service gets a separate, narrowly scoped, audience-bound JWT. |
-| **`RFC 9728` (`PRM`)** | **OAuth Protected Resource Metadata** (`/.well-known/oauth-protected-resource`): lets MCP clients discover `mcp-gateway`'s canonical resource URI, issuer, and supported scopes. |
-| **`JWT` / `JWKS` / `JWS`** | **JSON Web Token** / **JSON Web Key Set** / **JSON Web Signature**: signed tokens validated locally via cached Keycloak JWKS (`< 1ms`) plus OpenBao Transit `ES256` JWS proof (`X-HITL-Assertion`). |
-| **`sub` / `azp` / `aud` / `sid` / `jti`** | Standard JWT claims: `sub` (human user ID), `azp` (authorized presenter / calling client ID), `aud` (intended target audience), `sid` (Keycloak login session ID), `jti` (unique single-use token/assertion ID). |
-| **`JCS` (`RFC 8785`)** | **JSON Canonicalization Scheme**: deterministic JSON serialization used for hashing HITL parameters and tool descriptor baselines (`at-5b` anti-rug-pull pinning). |
+| **`RFC 9728` (`PRM`)** | **OAuth Protected Resource Metadata** (`/.well-known/oauth-protected-resource`): advertises `mcp-gateway`'s canonical resource URI, issuer, and supported scopes. |
+| **`JWT` / `JWKS` / `JWS`** | **JSON Web Token** / **JSON Web Key Set** / **JSON Web Signature**: signed tokens validated locally via cached Keycloak JWKS (`< 1ms`) plus OpenBao Transit `ES256` JWS proofs (`X-HITL-Assertion`). |
+| **`sub` / `azp` / `aud` / `sid` / `jti`** | Standard JWT claims: `sub` (human user ID), `azp` (authorized presenter / calling client ID), `aud` (intended target audience), `sid` (Keycloak login session ID), `jti` (unique single-use assertion ID). |
+| **`JCS` (`RFC 8785`)** | **JSON Canonicalization Scheme**: deterministic JSON serialization for hashing HITL parameters and tool descriptor baselines (anti-rug-pull pinning). |
 | **`HITL`** | **Human-in-the-Loop**: out-of-band confirmation required from an authorized human via `web-bff` before high-risk actions (such as `issue_refund`) execute. |
-| **`IDOR`** | **Insecure Direct Object Reference**: prevented by removing `user_id`/`owner_id` inputs from customer tool schemas and deriving `sub` strictly from verified JWTs. |
+| **`IDOR`** | **Insecure Direct Object Reference**: blocked by removing `user_id`/`owner_id` inputs from customer tool schemas and deriving `sub` strictly from verified JWTs. |
 | **`RBAC`** | **Role-Based Access Control**: three personas (`customer`, `support_agent`, `support_manager`) intersected with token scopes (`roles ∩ scopes`). |
 | **`AppRole` & `tmpfs`** | OpenBao workload authentication (`AppRole`) delivered via RAM-only temporary filesystems (`tmpfs`, mode `0400`) pinned by `secrets-holder`. |
-| **`CSP` / `CSRF`** | **Content Security Policy** & **Cross-Site Request Forgery**: browser UI defenses (`textContent`-only rendering, `Origin` + `X-Requested-With` checks). |
+| **`CSP` / `CSRF`** | **Content Security Policy** & **Cross-Site Request Forgery**: browser UI defenses (`textContent`-only rendering, `Origin` + `X-Requested-With` validation). |
 | **`PII`** | **Personally Identifiable Information**: synthetic card numbers, SSNs, and embedded emails masked in free-text fields (`subject`, `body`) on MCP tool responses *(Milestone B)*. |
-| **`ADR` / `FR` / `NFR` / `AT`** | **Architecture Decision Record** (`DESIGN.md`), **Functional / Non-Functional Requirement** (`PRD.md`), and **Attack Test** (`AT-1`–`AT-8`). |
+| **`ADR` / `FR` / `NFR` / `AT`** | **Architecture Decision Record** ([DESIGN.md](./DESIGN.md)), **Functional / Non-Functional Requirement** ([PRD.md](./PRD.md)), and **Attack Test** (`AT-1`–`AT-8`). |
 | **Diagram Shorthands** | `BFF` = `web-bff`, `KC` = Keycloak, `BAO` = OpenBao, `SH` = `secrets-holder`, `AG` = `ai-agent`, `MGW` = `mcp-gateway`, `TMCP` = `tickets-mcp-server`, `APX` = Apache APISIX, `TAPI` = `tickets-api`, `PG` = PostgreSQL. |
 
 For full ADRs, threat model, and protocol contracts, see [DESIGN.md](./DESIGN.md).
@@ -115,53 +113,59 @@ For full ADRs, threat model, and protocol contracts, see [DESIGN.md](./DESIGN.md
 ### Prerequisites
 
 - **Python `>= 3.12`** and **`uv`** (`0.8+`)
-- **Docker Engine + Docker Compose v2+** (native on Linux/macOS, or **WSL2** such as `Ubuntu-24.04` on Windows)
+- **Docker Engine + Docker Compose v2+** (native on Linux/macOS, or inside a **WSL2** distro such as `Ubuntu-24.04` on Windows)
 - **Git**
 
-### Step-by-Step Setup
+### Local Setup
 
-1. Enable repository commit hooks once on a fresh clone (runs `secret_scan.py`, `generate_infra.py --check`, and `ruff check`):
+```bash
+git clone https://github.com/tdk67/zero-trust-mcp-gateway.git
+cd zero-trust-mcp-gateway
 
-   ```bash
-   git config core.hooksPath .githooks
-   ```
+# Enable repo pre-commit hooks (secret_scan.py, generate_infra.py --check, ruff check)
+git config core.hooksPath .githooks
 
-2. Install Python dependencies into `.venv`:
+# Install Python dependencies into .venv
+uv sync
 
-   ```bash
-   uv sync
-   ```
+# Copy the empty environment template and generate local CSPRNG lab secrets
+cp .env.example .env
+uv run python -c "import secrets; from pathlib import Path; p=Path('.env'); req={'POSTGRES_PASSWORD','KEYCLOAK_ADMIN_PASSWORD','OPENBAO_ROOT_TOKEN','BFF_SESSION_SECRET','APISIX_SESSION_SECRET','LAB_DEMO_USER_PASSWORD'}; lines=p.read_text(encoding='utf-8').splitlines() if p.exists() else []; out=[]; seen=set(); [out.append(l if '=' not in l or l.split('=',1)[0].strip() not in req or l.split('=',1)[1].strip() else f\"{l.split('=',1)[0].strip()}={secrets.token_urlsafe(24)}\") or seen.add(l.split('=',1)[0].strip()) for l in lines]; [out.append(f'{k}={secrets.token_urlsafe(24)}') for k in sorted(req-seen)]; p.write_text('\n'.join(out)+'\n', encoding='utf-8')"
+```
 
-3. Create `.env` from the empty template and populate **only** the keys needed for the commands you intend to run:
+<details>
+<summary>Environment Variable Reference (<code>.env</code>)</summary>
 
-   ```bash
-   cp .env.example .env
-   ```
+| `.env` Key | Required For | Notes |
+|---|---|---|
+| `POSTGRES_PASSWORD` | Compose stack & T-02c conformance | Superuser bootstrap password for ephemeral `postgres` |
+| `KEYCLOAK_ADMIN_PASSWORD` | Compose stack, T-02c conformance & Phase 0 spikes | Bootstrap admin password (`admin` in `master` realm) |
+| `OPENBAO_ROOT_TOKEN` | Compose stack & T-02c conformance | Dev-mode root token passed to OpenBao & `openbao-init` |
+| `APISIX_SESSION_SECRET` | Compose stack, T-02c conformance & Phase 0 spikes | APISIX `openid-connect` session secret |
+| `BFF_SESSION_SECRET` | Compose stack (`docker compose config` / `web-bff`) | Required by Compose `${VAR:?...}` fail-fast validation |
+| `LAB_DEMO_USER_PASSWORD` | Compose stack & T-02c conformance | Demo password set on pre-seeded personas (`alice`, `bob`, `charlie`, `diana`, `lab-admin`) |
+| `EXTERNAL_LLM_API_KEY` | Optional (Live external LLM mode only) | Leave empty for deterministic/local runs |
+| `SPIKE_*` (5 keys) | Phase 0 Spikes ([`tests/spikes/`](./tests/spikes)) only | Only needed when re-running historical Phase 0 spikes |
 
-   | `.env` Key | Required For | Notes |
-   |---|---|---|
-   | `POSTGRES_PASSWORD` | Compose stack & T-02c conformance | Superuser bootstrap password for ephemeral `postgres` |
-   | `KEYCLOAK_ADMIN_PASSWORD` | Compose stack, T-02c conformance & Phase 0 spikes | Bootstrap admin password (`admin` in `master` realm) |
-   | `OPENBAO_ROOT_TOKEN` | Compose stack & T-02c conformance | Dev-mode root token passed to OpenBao & `openbao-init` |
-   | `APISIX_SESSION_SECRET` | Compose stack, T-02c conformance & Phase 0 spikes | APISIX `openid-connect` session secret |
-   | `BFF_SESSION_SECRET` | Compose stack (`docker compose config` / `web-bff`) | Required by Compose `${VAR:?...}` fail-fast check |
-   | `LAB_DEMO_USER_PASSWORD` | Compose stack & T-02c conformance | Password pushed to pre-seeded personas (`alice`, `bob`, `charlie`, `diana`, `lab-admin`) |
-   | `EXTERNAL_LLM_API_KEY` | Optional (Live external LLM mode only) | Leave empty for deterministic/local runs |
-   | `SPIKE_*` (5 keys) | Phase 0 Spikes (`tests/spikes/`) only | Only needed if re-running historical Phase 0 spikes |
-
-   To populate missing or blank local lab stack secrets cleanly with CSPRNG values without overwriting existing `.env` keys (such as `EXTERNAL_LLM_API_KEY` or `SPIKE_*`) or printing secrets:
-
-   ```bash
-   uv run python -c "import secrets; from pathlib import Path; p=Path('.env'); req={'POSTGRES_PASSWORD','KEYCLOAK_ADMIN_PASSWORD','OPENBAO_ROOT_TOKEN','BFF_SESSION_SECRET','APISIX_SESSION_SECRET','LAB_DEMO_USER_PASSWORD'}; lines=p.read_text(encoding='utf-8').splitlines() if p.exists() else []; out=[]; seen=set(); [out.append(l if '=' not in l or l.split('=',1)[0].strip() not in req or l.split('=',1)[1].strip() else f\"{l.split('=',1)[0].strip()}={secrets.token_urlsafe(24)}\") or seen.add(l.split('=',1)[0].strip()) for l in lines]; [out.append(f'{k}={secrets.token_urlsafe(24)}') for k in sorted(req-seen)]; p.write_text('\n'.join(out)+'\n', encoding='utf-8')"
-   ```
+</details>
 
 ---
 
 ## How to Use
 
-### 1. Unit Tests & Static Hygiene Checks
+### 1. Explore the Interactive 3D Architecture Visualizer
 
-Runs entirely locally with zero containers:
+Preview the standalone 3D architecture and attack-flow explorer locally (`demo/index.html` needs zero build step):
+
+```bash
+python -m http.server --directory demo 8088
+```
+
+Deploy `demo/` directly to Vercel with [`demo/vercel.json`](./demo/vercel.json) (`npx vercel --cwd demo --prod`), or import the repository in Vercel with **Root Directory** set to `demo`.
+
+### 2. Run Unit Tests & Static Hygiene Checks
+
+Runs locally with zero containers:
 
 ```bash
 uv run pytest -v
@@ -170,22 +174,22 @@ uv run python scripts/secret_scan.py
 uv run python scripts/generate_infra.py --check
 ```
 
-If you edit `config.json`, regenerate the checked-in Keycloak and APISIX artifacts before committing:
+If you edit [`config.json`](./config.json), regenerate checked-in Keycloak and APISIX configs before committing:
 
 ```bash
 uv run python scripts/generate_infra.py
 ```
 
-### 2. Full Stack Startup & Milestone A Integration Suite (`T-04`–`T-08a`)
+### 3. Boot the Full Zero-Trust Stack & Run Live Attack Tests (`AT-1`–`AT-3`)
 
-On Windows, run `docker compose` inside your WSL2 Docker distro (e.g., `wsl -d <WSL_DISTRO> -- ...`). Verify fail-fast `.env` validation first:
+On Windows, run `docker compose` inside WSL2 (`wsl -d <WSL_DISTRO> -- ...`). First verify fail-fast `.env` validation:
 
 ```bash
 docker compose config --quiet
 docker compose -f docker-compose.yml -f docker-compose.test.yml config --quiet
 ```
 
-Boot the full `test`-profile stack (includes `db-migrate`, `openbao-init`, `tickets-api`, `tickets-mcp-server`, `tickets-mcp-mutable`, `mcp-gateway`, `ai-agent`, and `web-bff`), run the Milestone A live integration suite inside `tester`, optionally run an `NFR-6` reset via `scripts/reset_lab.py`, and tear down cleanly:
+Start the `test`-profile stack (includes `db-migrate`, `openbao-init`, `tickets-api`, `tickets-mcp-server`, `tickets-mcp-mutable`, `mcp-gateway`, `ai-agent`, and `web-bff`), run the 9-file integration suite inside `tester`, run a state reset (`NFR-6`), and tear down cleanly:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.test.yml up -d --build --wait
@@ -204,47 +208,37 @@ docker compose -f docker-compose.yml -f docker-compose.test.yml run --rm -T test
 docker compose -f docker-compose.yml -f docker-compose.test.yml down -v
 ```
 
-To verify the `T-02c` `whoami` header-stripping check specifically against `compose.conformance.yml`:
+<details>
+<summary>Advanced Checks, Ephemeral Postgres Recovery &amp; Historical Phase 0 Spikes</summary>
 
-```bash
-docker compose -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml up -d --build --wait postgres mailpit keycloak openbao secrets-holder openbao-init tickets-api apisix
-docker compose -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml run --rm -T tester uv run pytest tests/integration/test_realm_conformance.py -k whoami -v
-docker compose -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml down -v
-```
-
-### 3. Ephemeral Postgres & Recovery Rules
-
-- **Profile switching (`default` vs `test`):** `postgres` mounts `/var/lib/postgresql/data` on `tmpfs` so every `down` -> `up` re-imports the active profile's `realm-export*.json`, re-runs `init-dbs.sql`, and keeps `audit` rows synchronized with OpenBao's dev-mode HMAC/Transit keys (avoiding Keycloak `IGNORE_EXISTING` realm drift). Always run `docker compose down` (or `down -v`) when switching profiles.
-- **Recovering a crashed service or revoked AppRole token:** Because `openbao-init` is a true one-shot container (`restart: "no"`) and runtime `secret_id` files are single-use with `wrap_ttl = 120s`, re-issue credentials and restart the service within `120s` via:
-
+- **APISIX `whoami` header-stripping conformance check:**
+  ```bash
+  docker compose -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml up -d --build --wait postgres mailpit keycloak openbao secrets-holder openbao-init tickets-api apisix
+  docker compose -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml run --rm -T tester uv run pytest tests/integration/test_realm_conformance.py -k whoami -v
+  docker compose -f docker-compose.yml -f docker-compose.test.yml -f tests/integration/compose.conformance.yml down -v
+  ```
+- **Profile switching (`default` vs `test`):** `postgres` mounts `/var/lib/postgresql/data` on `tmpfs` so every `down` -> `up` re-imports the active profile's `realm-export*.json`, re-runs `init-dbs.sql`, and keeps `audit` rows paired with OpenBao dev keys. Always run `docker compose down -v` when switching profiles.
+- **Recovering a crashed container or revoked AppRole token:** Because `openbao-init` is one-shot (`restart: "no"`) and `secret_id` files are single-use (`wrap_ttl = 120s`), re-issue credentials and restart a service within `120s` via:
   ```bash
   docker compose up -d --force-recreate openbao-init <service>
   ```
+- **Historical Phase 0 spikes (`SPIKE_*` keys required in `.env`):**
+  ```bash
+  uv run python tests/spikes/render_spike_configs.py
+  docker compose --env-file .env -f tests/spikes/compose.spike.yml up -d --wait
+  uv run pytest tests/spikes/ -m spike -v
+  docker compose --env-file .env -f tests/spikes/compose.spike.yml down -v
+  ```
 
-### 4. Interactive 3D Architecture Demo (Local & Vercel)
+</details>
 
-Preview the interactive visualizer ([demo/index.html](./demo/index.html)) locally on any static HTTP server:
+---
 
-```bash
-python -m http.server --directory demo 8088
-```
+## Status & Accepted Local-Lab Limitations
 
-Deploy to Vercel via CLI (zero build step, using [demo/vercel.json](./demo/vercel.json)) or import the repository in Vercel with Root Directory set to `demo`:
-
-```bash
-npx vercel --cwd demo --prod
-```
-
-### 5. Historical Phase 0 Spikes (Optional)
-
-Requires the 5 `SPIKE_*` keys plus `KEYCLOAK_ADMIN_PASSWORD` and `APISIX_SESSION_SECRET` in `.env`:
-
-```bash
-uv run python tests/spikes/render_spike_configs.py
-docker compose --env-file .env -f tests/spikes/compose.spike.yml up -d --wait
-uv run pytest tests/spikes/ -m spike -v
-docker compose --env-file .env -f tests/spikes/compose.spike.yml down -v
-```
+- **Verified Milestone A Baseline:** `136` unit tests passing, `0` static-hygiene findings (`ruff check`, `secret_scan.py`, `generate_infra.py --check`), `110s` full-stack cold boot (`<= 120s` budget), `28 passed, 1 skipped` live integration tests (`test_shipping_apisix_whoami_header_stripping_and_delete_route` skipped against real `tickets-api`), `reset_lab.py` reset in `0.05s`, and `20` allowed / `13` blocked 14-network `AT-2.5` probes + `2` L7 `401` checks recorded in [`tests/integration/RESULTS.md`](./tests/integration/RESULTS.md).
+- **Localhost & Dev-Mode Ceilings:** Container traffic uses plaintext HTTP on `localhost` / internal Docker networks, OpenBao runs in dev mode (`bao server -dev`) with one-shot `openbao-init`, and `web-bff` keeps sessions in process memory.
+- **Synchronous v1 Agent Model:** v1 supports user-initiated browser sessions (`SAME_SESSION` + `sid`); scheduled/unattended background actions on behalf of absent users are tracked separately in Milestone D. See [`LIMITATIONS.md`](./LIMITATIONS.md) for the full ceiling list.
 
 ---
 
@@ -253,7 +247,7 @@ docker compose --env-file .env -f tests/spikes/compose.spike.yml down -v
 - [x] **Milestone A (`T-03a`–`T-08a`):** Shared JWT/OpenBao/Audit clients, Alembic migrations, `tickets-api`, `tickets-mcp-server`, `mcp-gateway`, `ai-agent`, `web-bff` walking skeleton, and `AT-1`–`AT-3` suite
 - [ ] **Milestone B (`T-09a`–`T-11`):** Stored-parameter HITL state machine + Transit `ES256` assertions, full-descriptor tool pinning, field-aware dual-channel PII scanning, and `AT-4`–`AT-5` suite
 - [ ] **Milestone C (`T-12`–`T-15`):** Telemetry API, fixed-window rate limits, `LiveLLMAdapter`, full CSRF/XSS-hardened BFF + Live Security Inspector UI, `AT-6`–`AT-7`, and NFR benchmarks
-- [ ] **Milestone D (`T-16a`–`T-19`, Post-v1 TODO):** Design-first track (`T-16a`–`T-16c`, `12h–16h`) + implementation (`~20h–28h`) for scheduled/unattended agent actions on behalf of absent users (offline delegation grants, revocation kill-switch, async HITL without `sid`, and `AT-8` attack suite)
+- [ ] **Milestone D (`T-16a`–`T-19`, Post-v1 TODO):** Design-first track (`12h–16h` spike & ADRs) + implementation (`~20h–28h`) for scheduled/unattended agent actions on behalf of absent users (offline delegation grants, revocation kill-switch, async HITL without `sid`, and `AT-8` attack suite)
 
 ---
 
@@ -264,4 +258,4 @@ docker compose --env-file .env -f tests/spikes/compose.spike.yml down -v
 - [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md) — Ordered task breakdown (`T-00a`–`T-19` across Milestones A–D)
 - [LIMITATIONS.md](./LIMITATIONS.md) — Accepted local-lab trade-offs and deferred scope
 - [tests/spikes/RESULTS.md](./tests/spikes/RESULTS.md) — Phase 0 spike latency and conformance records
-- [tests/integration/RESULTS.md](./tests/integration/RESULTS.md) — Milestone A & `review_11` live integration verification records (`cold boot`, `28` tests, `AT-2.5` matrix)
+- [tests/integration/RESULTS.md](./tests/integration/RESULTS.md) — Milestone A & `review_11` live integration verification records
