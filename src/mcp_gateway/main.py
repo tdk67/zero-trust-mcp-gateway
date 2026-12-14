@@ -17,15 +17,27 @@ from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
+from src.mcp_gateway.hitl_routes import build_hitl_router
+from src.mcp_gateway.hitl_service import HitlService
+from src.mcp_gateway.pin_repository import (
+    InMemoryToolPinRepository,
+    PostgresToolPinRepository,
+    build_authoritative_tool_pins,
+    sync_mcp_servers,
+)
 from src.mcp_gateway.policy_registry import PolicyRegistry
 from src.mcp_gateway.proxy import HttpMcpUpstreamClient, McpGatewayProxy
+from src.mcp_gateway.repository import InMemoryHitlRepository, PostgresHitlRepository
 from src.mcp_gateway.rules.allowlist import AllowlistRule
+from src.mcp_gateway.rules.hitl import HitlRule
 from src.mcp_gateway.rules.jwt_auth import JwtAuthRule
 from src.mcp_gateway.rules.privilege_ceiling import (
     PrivilegeCeilingRule,
     filter_tools_for_principal,
 )
+from src.mcp_gateway.rules.response_scan import ResponseScanRule
 from src.mcp_gateway.rules.schema_validation import SchemaValidationRule
+from src.mcp_gateway.rules.tool_pin import ToolPinRule
 from src.shared.audit_client import (
     AsyncpgAuditPool,
     AuditClient,
@@ -45,9 +57,12 @@ from src.shared.ports import (
     AuditRepositoryPort,
     ClockPort,
     GatewayPolicyPort,
+    HitlRepositoryPort,
     IdentityProviderPort,
     McpUpstreamPort,
+    SecretsPort,
     SystemClock,
+    ToolPinRepositoryPort,
 )
 from src.shared.schemas import ToolDescriptor, VerifiedPrincipal
 from src.shared.service_runtime import (
@@ -91,6 +106,9 @@ class _RuntimeState:
         tool_filter: Callable[[VerifiedPrincipal, list[ToolDescriptor]], list[ToolDescriptor]]
         | None,
         gateway_reset_cb: Callable[[], Awaitable[None]] | None,
+        hitl_repo: HitlRepositoryPort | None,
+        secrets: SecretsPort | None,
+        tool_pin_repo: ToolPinRepositoryPort | None,
     ) -> None:
         self.cfg = cfg
         self.clock = clock
@@ -101,11 +119,15 @@ class _RuntimeState:
         self.policy = policy
         self.tool_filter = tool_filter
         self.gateway_reset_cb = gateway_reset_cb
+        self.hitl_repo = hitl_repo
+        self.secrets = secrets
+        self.tool_pin_repo = tool_pin_repo
         self.openbao_client: OpenBaoClient | None = None
         self.gateway_pool: HotSwappableAsyncpgPool | None = None
         self.audit_writer_pool: AsyncpgAuditPool | None = None
         self.audit_reader_pool: AsyncpgAuditPool | None = None
         self.proxy: McpGatewayProxy | None = None
+        self.hitl_service: HitlService | None = None
         self.ready = False
 
 
@@ -121,6 +143,9 @@ def create_app(
     tool_filter: Callable[[VerifiedPrincipal, list[ToolDescriptor]], list[ToolDescriptor]]
     | None = None,
     gateway_reset_cb: Callable[[], Awaitable[None]] | None = None,
+    hitl_repo: HitlRepositoryPort | None = None,
+    secrets: SecretsPort | None = None,
+    tool_pin_repo: ToolPinRepositoryPort | None = None,
 ) -> FastAPI:
     """Create the mcp-gateway FastAPI + low-level MCP Streamable HTTP app."""
     resolved_cfg = cfg if cfg is not None else load_config()
@@ -136,6 +161,9 @@ def create_app(
         policy=policy,
         tool_filter=tool_filter,
         gateway_reset_cb=gateway_reset_cb,
+        hitl_repo=hitl_repo,
+        secrets=secrets,
+        tool_pin_repo=tool_pin_repo,
     )
 
     async def _on_list_tools(
@@ -150,6 +178,7 @@ def create_app(
                 subject_token=req_ctx.raw_token,
                 correlation_id=req_ctx.correlation_id,
                 server_id=req_ctx.server_id,
+                server_access_verified=req_ctx.server_id is not None,
             )
             return mcp_types.ListToolsResult(tools=tools)
         except ServiceError as exc:
@@ -170,6 +199,7 @@ def create_app(
                 arguments=dict(params.arguments or {}),
                 correlation_id=req_ctx.correlation_id,
                 server_id=req_ctx.server_id,
+                server_access_verified=req_ctx.server_id is not None,
             )
         except ServiceError as exc:
             req_ctx.service_error = exc
@@ -194,6 +224,8 @@ def create_app(
         if owns_idp or owns_audit:
             bao = await startup_openbao_from_config(resolved_cfg, resolved_clock)
             state.openbao_client = bao
+            if state.secrets is None:
+                state.secrets = bao
 
             if owns_idp:
                 state.idp = JwtAuthAdapter.from_config(
@@ -238,21 +270,52 @@ def create_app(
             if state.hmac_key_provider is None:
                 state.hmac_key_provider = LazyHmacKeyProvider(lambda: bao)
 
+            if state.gateway_pool is not None:
+                await sync_mcp_servers(state.gateway_pool, resolved_cfg)
+                if state.tool_pin_repo is None:
+                    pg_pins = PostgresToolPinRepository(pool=state.gateway_pool)
+                    await pg_pins.seed_or_sync(build_authoritative_tool_pins(resolved_cfg))
+                    state.tool_pin_repo = pg_pins
+
+            if state.hitl_repo is None:
+                if state.gateway_pool is not None:
+                    state.hitl_repo = PostgresHitlRepository(
+                        pool=state.gateway_pool, clock=resolved_clock
+                    )
+                else:
+                    state.hitl_repo = InMemoryHitlRepository(clock=resolved_clock)
+
             if state.gateway_reset_cb is None and state.gateway_pool is not None:
 
                 async def _reset_gateway_db() -> None:
                     assert state.gateway_pool is not None
+                    assert state.hitl_repo is not None
+                    assert state.tool_pin_repo is not None
                     await state.gateway_pool.execute("DELETE FROM rate_limit_counters", idempotent=True)
-                    await state.gateway_pool.execute("DELETE FROM hitl_approvals", idempotent=True)
-                    await state.gateway_pool.execute(
-                        "UPDATE tool_pins SET status = 'PINNED' WHERE status != 'PINNED'",
-                        idempotent=True,
+                    await state.hitl_repo.clear_all()
+                    await state.tool_pin_repo.reset_pins(
+                        build_authoritative_tool_pins(resolved_cfg)
                     )
 
                 state.gateway_reset_cb = _reset_gateway_db
 
+        if state.hitl_repo is None:
+            if state.gateway_pool is not None:
+                state.hitl_repo = PostgresHitlRepository(
+                    pool=state.gateway_pool, clock=resolved_clock
+                )
+            else:
+                state.hitl_repo = InMemoryHitlRepository(clock=resolved_clock)
+
+        if state.tool_pin_repo is None:
+            state.tool_pin_repo = InMemoryToolPinRepository(
+                initial_pins=build_authoritative_tool_pins(resolved_cfg)
+            )
+
         if owns_upstream:
             state.upstream = HttpMcpUpstreamClient(resolved_cfg)
+
+        tool_pin_rule = ToolPinRule(cfg=resolved_cfg, pin_repo=state.tool_pin_repo)
 
         if state.policy is None:
             state.policy = PolicyRegistry(
@@ -265,8 +328,15 @@ def create_app(
                     ),
                     AllowlistRule(resolved_cfg),
                     PrivilegeCeilingRule(resolved_cfg),
+                    tool_pin_rule,
+                    HitlRule(
+                        cfg=resolved_cfg,
+                        hitl_repo=state.hitl_repo,
+                        clock=resolved_clock,
+                    ),
                     SchemaValidationRule(),
-                ]
+                ],
+                response_rules=[ResponseScanRule(resolved_cfg)],
             )
         if state.tool_filter is None:
             state.tool_filter = lambda principal, descs: filter_tools_for_principal(
@@ -287,6 +357,19 @@ def create_app(
             policy=state.policy,
             tool_filter=state.tool_filter,
             gateway_reset_cb=state.gateway_reset_cb,
+            secrets=state.secrets,
+            hitl_repo=state.hitl_repo,
+            tool_pin_repo=state.tool_pin_repo,
+            tool_pin_rule=tool_pin_rule,
+        )
+        state.hitl_service = HitlService(
+            cfg=resolved_cfg,
+            clock=resolved_clock,
+            idp=state.idp,
+            repo=state.hitl_repo,
+            audit=state.audit,
+            hmac_key_provider=state.hmac_key_provider,
+            sync_lab_epoch=state.proxy.sync_lab_epoch,
         )
         state.ready = True
         async with session_manager.run():
@@ -309,6 +392,8 @@ def create_app(
 
     app = FastAPI(title=mcp_gw_cid, lifespan=lifespan)
     register_service_error_handler(app)
+
+    app.include_router(build_hitl_router(get_service=lambda: state.hitl_service))
 
     @app.get("/healthz")
     async def healthz() -> JSONResponse:

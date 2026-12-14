@@ -7,10 +7,10 @@ Enterprise AI agents connected via MCP inherit excessive human privileges, leak 
 ![Keycloak 26.2.5](https://img.shields.io/badge/Keycloak-26.2.5-4D4D4D)
 ![OpenBao 2.1.0](https://img.shields.io/badge/OpenBao-2.1.0-00A98F)
 ![Apache APISIX 3.11.0](https://img.shields.io/badge/Apache%20APISIX-3.11.0-E8433E)
-![Milestone A](https://img.shields.io/badge/Milestone%20A-Verified-16A34A)
+![Milestone B](https://img.shields.io/badge/Milestone%20B-Verified-16A34A)
 
 > [!TIP]
-> **Explore First:** Open the interactive 3D architecture & threat-flow visualizer at [`demo/index.html`](./demo/index.html) (`python -m http.server --directory demo 8088`) before booting the full 14-network container stack. **Milestone A** (all five microservices, 4-hop exchange, core gateway rules, and `AT-1`–`AT-3` attack checks) is complete and verified; **Milestones B & C** (`HITL` step-up, pinning, PII scan, rate limiting, live LLM UI) and **Milestone D** (scheduled agent actions) follow.
+> **Explore First:** Open the interactive 3D architecture & threat-flow visualizer at [`demo/index.html`](./demo/index.html) (`python -m http.server --directory demo 8088`) before booting the full 14-network container stack. **Milestones A & B** (all five microservices, 4-hop exchange, stored-parameter HITL with Transit `ES256` assertions, full-descriptor tool pinning, dual-channel PII/injection scanning, and `AT-1`–`AT-5` attack checks) are complete and verified; **Milestone C** (telemetry UI, rate limiting, live LLM agent) and **Milestone D** (scheduled agent actions) follow.
 
 ---
 
@@ -55,17 +55,17 @@ flowchart TD
 
 | Component | Responsibility | Source |
 |---|---|---|
-| **Web BFF & UI** | PKCE `S256` login, server-side sessions, 4-token exchange fan-out, manual API & `/api/chat` proxy | [`src/web_bff/`](./src/web_bff) |
+| **Web BFF** | PKCE `S256` login, server-side sessions, manual API & `/api/chat` proxy *(HITL/Telemetry fan-out, CSRF & static UI in Milestone C)* | [`src/web_bff/`](./src/web_bff) |
 | **AI Agent** | Hop 1 exchange (`Token_A`), MCP client pooling, `Deterministic` / `Adversarial` adapters *(+ `LiveLLM` in Milestone C)* | [`src/ai_agent/`](./src/ai_agent) |
 | **MCP Gateway** | Stateless MCP Streamable HTTP proxy, RFC 9728 PRM, Hop 2 exchange (`Token_G`), Open-Closed `PolicyRegistry` | [`src/mcp_gateway/`](./src/mcp_gateway) |
 | **Tickets MCP Server** | Low-level MCP tool server (`2025-11-25`), Hop 3 exchange (`Token_B`), strict `additionalProperties: false` schemas, `--mode=mutable` lab fixture | [`src/tickets_mcp_server/`](./src/tickets_mcp_server) |
 | **Tickets API** | Layered `API -> Service -> Repository` REST API, 8 endpoints, `azp == "web-app"` delete gate, `T-001`–`T-005` separated fixtures | [`src/tickets_api/`](./src/tickets_api) |
 | **Shared Security Runtime** | Fail-fast `config.json` loader (`APP_PROFILE`), 10 hexagonal `Protocol` ports, `JwtAuthAdapter`, `OpenBaoClient`, `AuditClient`, `HotSwappableAsyncpgPool`, `TokenExchangeCache` | [`src/shared/`](./src/shared) |
 | **Database Migrations** | Async Alembic migrations (`SET ROLE <db>_owner`) and unified runner for isolated `tickets`, `gateway`, and `audit` DBs | [`migrations/`](./migrations) |
-| **Automation & Hygiene** | Single-source `generate_infra.py`, `openbao_init.py`, `reset_lab.py`, and `secret_scan.py` | [`scripts/`](./scripts) |
+| **Automation & Hygiene** | Single-source `generate_infra.py`, `pin_tools.py`, `openbao_init.py`, `reset_lab.py`, and `secret_scan.py` | [`scripts/`](./scripts) |
 | **Infrastructure & Topology** | 14-network Compose definition (`data-tickets`/`data-gateway` DB split), `init-dbs.sql`, generated Keycloak & APISIX configs | [`infra/`](./infra), [`docker-compose.yml`](./docker-compose.yml) |
 | **3D Architecture Demo** | Standalone interactive Three.js architecture & threat visualizer configured for Vercel static hosting | [`demo/`](./demo) |
-| **Verification Suite** | Container probe, loopback forwarder, unit tests (`136`), and live full-stack attack suite (`tests/integration/`) | [`tests/`](./tests) |
+| **Verification Suite** | Container probe, loopback forwarder, unit tests (`159`), and live full-stack attack suite (`tests/integration/`) | [`tests/`](./tests) |
 
 ### Third-Party Components & Standards
 
@@ -172,6 +172,7 @@ uv run pytest -v
 uv run ruff check
 uv run python scripts/secret_scan.py
 uv run python scripts/generate_infra.py --check
+uv run python scripts/pin_tools.py --check
 ```
 
 If you edit [`config.json`](./config.json), regenerate checked-in Keycloak and APISIX configs before committing:
@@ -180,7 +181,7 @@ If you edit [`config.json`](./config.json), regenerate checked-in Keycloak and A
 uv run python scripts/generate_infra.py
 ```
 
-### 3. Boot the Full Zero-Trust Stack & Run Live Attack Tests (`AT-1`–`AT-3`)
+### 3. Boot the Full Zero-Trust Stack & Run Live Attack Tests (`AT-1`–`AT-5`)
 
 On Windows, run `docker compose` inside WSL2 (`wsl -d <WSL_DISTRO> -- ...`). First verify fail-fast `.env` validation:
 
@@ -189,22 +190,13 @@ docker compose config --quiet
 docker compose -f docker-compose.yml -f docker-compose.test.yml config --quiet
 ```
 
-Start the `test`-profile stack (includes `db-migrate`, `openbao-init`, `tickets-api`, `tickets-mcp-server`, `tickets-mcp-mutable`, `mcp-gateway`, `ai-agent`, and `web-bff`), run the 9-file integration suite inside `tester`, run a state reset (`NFR-6`), and tear down cleanly:
+Start the `test`-profile stack (includes `db-migrate`, `openbao-init`, `tickets-api`, `tickets-mcp-server`, `tickets-mcp-mutable`, `mcp-gateway`, `ai-agent`, and `web-bff`), run the 11-file integration suite inside `tester`, run a state reset (`NFR-6`), and tear down cleanly:
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.test.yml up -d --build --wait
 docker compose -f docker-compose.yml -f docker-compose.test.yml build tester
-docker compose -f docker-compose.yml -f docker-compose.test.yml run --rm -T tester uv run pytest \
-  tests/integration/test_harness_smoke.py \
-  tests/integration/test_realm_conformance.py \
-  tests/integration/test_shared_adapters_contract.py \
-  tests/integration/test_migrations_and_audit.py \
-  tests/integration/test_walking_skeleton.py \
-  tests/integration/test_auth_and_crud.py \
-  tests/integration/test_at1_privilege_ceiling.py \
-  tests/integration/test_at2_zero_passthrough.py \
-  tests/integration/test_at3_idor_injection.py -v
-docker compose -f docker-compose.yml -f docker-compose.test.yml run --rm -T tester uv run python scripts/reset_lab.py --profile test
+docker compose -f docker-compose.yml -f docker-compose.test.yml up -d --build --wait
+docker compose -f docker-compose.yml -f docker-compose.test.yml run --rm --no-deps -T tester uv run pytest tests/integration/ -v
+docker compose -f docker-compose.yml -f docker-compose.test.yml run --rm --no-deps -T tester uv run python scripts/reset_lab.py --profile test
 docker compose -f docker-compose.yml -f docker-compose.test.yml down -v
 ```
 
@@ -236,7 +228,7 @@ docker compose -f docker-compose.yml -f docker-compose.test.yml down -v
 
 ## Status & Accepted Local-Lab Limitations
 
-- **Verified Milestone A Baseline:** `136` unit tests passing, `0` static-hygiene findings (`ruff check`, `secret_scan.py`, `generate_infra.py --check`), `110s` full-stack cold boot (`<= 120s` budget), `28 passed, 1 skipped` live integration tests (`test_shipping_apisix_whoami_header_stripping_and_delete_route` skipped against real `tickets-api`), `reset_lab.py` reset in `0.05s`, and `20` allowed / `13` blocked 14-network `AT-2.5` probes + `2` L7 `401` checks recorded in [`tests/integration/RESULTS.md`](./tests/integration/RESULTS.md).
+- **Verified Milestones A & B Baseline:** `159` unit tests passing (`8.86s`), `0` static-hygiene findings (`ruff check`, `secret_scan.py`, `generate_infra.py --check`, `pin_tools.py --check` with `12` tool pins), `1m24s` (`84s <= 120s` budget) full-stack build & cold boot, `37 passed, 1 skipped` live integration tests in `66.41s` (`test_at4_hitl.py` + `test_at5_gateway_governance.py` `9 passed in 33.72s`, `test_shipping_apisix_whoami_header_stripping_and_delete_route` skipped against real `tickets-api`), plus Milestone A `reset_lab.py` reset (`0.05s`) and `20` allowed / `13` blocked 14-network `AT-2.5` probes + `2` L7 `401` checks recorded in [`tests/integration/RESULTS.md`](./tests/integration/RESULTS.md).
 - **Localhost & Dev-Mode Ceilings:** Container traffic uses plaintext HTTP on `localhost` / internal Docker networks, OpenBao runs in dev mode (`bao server -dev`) with one-shot `openbao-init`, and `web-bff` keeps sessions in process memory.
 - **Synchronous v1 Agent Model:** v1 supports user-initiated browser sessions (`SAME_SESSION` + `sid`); scheduled/unattended background actions on behalf of absent users are tracked separately in Milestone D. See [`LIMITATIONS.md`](./LIMITATIONS.md) for the full ceiling list.
 
@@ -245,7 +237,7 @@ docker compose -f docker-compose.yml -f docker-compose.test.yml down -v
 ## TODO / Roadmap
 
 - [x] **Milestone A (`T-03a`–`T-08a`):** Shared JWT/OpenBao/Audit clients, Alembic migrations, `tickets-api`, `tickets-mcp-server`, `mcp-gateway`, `ai-agent`, `web-bff` walking skeleton, and `AT-1`–`AT-3` suite
-- [ ] **Milestone B (`T-09a`–`T-11`):** Stored-parameter HITL state machine + Transit `ES256` assertions, full-descriptor tool pinning, field-aware dual-channel PII scanning, and `AT-4`–`AT-5` suite
+- [x] **Milestone B (`T-09a`–`T-11`):** Stored-parameter HITL state machine + Transit `ES256` assertions, full-descriptor tool pinning, field-aware dual-channel PII scanning, and `AT-4`–`AT-5` suite
 - [ ] **Milestone C (`T-12`–`T-15`):** Telemetry API, fixed-window rate limits, `LiveLLMAdapter`, full CSRF/XSS-hardened BFF + Live Security Inspector UI, `AT-6`–`AT-7`, and NFR benchmarks
 - [ ] **Milestone D (`T-16a`–`T-19`, Post-v1 TODO):** Design-first track (`12h–16h` spike & ADRs) + implementation (`~20h–28h`) for scheduled/unattended agent actions on behalf of absent users (offline delegation grants, revocation kill-switch, async HITL without `sid`, and `AT-8` attack suite)
 
@@ -258,4 +250,4 @@ docker compose -f docker-compose.yml -f docker-compose.test.yml down -v
 - [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md) — Ordered task breakdown (`T-00a`–`T-19` across Milestones A–D)
 - [LIMITATIONS.md](./LIMITATIONS.md) — Accepted local-lab trade-offs and deferred scope
 - [tests/spikes/RESULTS.md](./tests/spikes/RESULTS.md) — Phase 0 spike latency and conformance records
-- [tests/integration/RESULTS.md](./tests/integration/RESULTS.md) — Milestone A & `review_11` live integration verification records
+- [tests/integration/RESULTS.md](./tests/integration/RESULTS.md) — Milestones A & B live integration verification records

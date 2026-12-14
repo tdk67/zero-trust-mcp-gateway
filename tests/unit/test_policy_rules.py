@@ -20,6 +20,7 @@ from src.shared.errors import (
     RateLimitExceededError,
     TokenInvalid,
 )
+from src.shared.mcp_session import mcp_tool_to_descriptor
 from src.shared.ports import PolicyContext
 from src.shared.schemas import (
     AuditDecision,
@@ -74,19 +75,7 @@ class _UpstreamWithRealSchemas:
         self._registry = TicketToolRegistry(load_config(profile="test"), mode="standard")
 
     async def list_tools(self, server_id: str, _bearer_token: str) -> list[ToolDescriptor]:
-        out: list[ToolDescriptor] = []
-        for tool in self._registry.list_tools():
-            out.append(
-                ToolDescriptor(
-                    server_id=server_id,
-                    name=tool.name,
-                    title=tool.title,
-                    description=tool.description or "",
-                    input_schema=dict(tool.input_schema),
-                    annotations=dict(tool.meta or {}),
-                )
-            )
-        return out
+        return [mcp_tool_to_descriptor(server_id, tool) for tool in self._registry.list_tools()]
 
     async def call_tool(
         self,

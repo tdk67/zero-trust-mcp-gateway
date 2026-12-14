@@ -8,6 +8,9 @@ from typing import Any
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 
+TICKET_ID_PATTERN = r"^T-[A-Za-z0-9-]{3,16}$"
+
+
 class _StrictDTO(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -160,7 +163,7 @@ class HitlApprovalRecord(_StrictDTO):
 class HitlAssertionClaims(_StrictDTO):
     iss: str
     aud: str
-    jti: str
+    jti: str = Field(min_length=1)
     sub: str
     ticket_id: str
     amount_cents: int = Field(ge=1)

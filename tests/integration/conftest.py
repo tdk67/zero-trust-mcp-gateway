@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+import asyncpg
 import httpx
 import pytest
 
 from bs4 import BeautifulSoup
 
 from src.shared.config import AppConfig, ConfidentialOidcClientConfig, load_config
+from src.shared.openbao_client import OpenBaoClient
 from tests.support.oidc_harness import (
     KeycloakAdminClient,
     cookie_header,
@@ -105,6 +108,88 @@ def mcp_gateway_base_url(app_cfg: AppConfig) -> str:
 @pytest.fixture(scope="session")
 def tickets_mcp_base_url(app_cfg: AppConfig) -> str:
     return f"http://{app_cfg.services.tickets_mcp_server.host}:{app_cfg.services.tickets_mcp_server.port}"
+
+
+@pytest.fixture(scope="session")
+def tickets_mcp_mutable_base_url(app_cfg: AppConfig) -> str:
+    return (
+        f"http://{app_cfg.services.tickets_mcp_mutable.host}"
+        f":{app_cfg.services.tickets_mcp_mutable.port}"
+    )
+
+
+@pytest.fixture(scope="session")
+def query_audit_events(
+    app_cfg: AppConfig,
+) -> Callable[..., list[dict[str, Any]]]:
+    """Query `audit.audit_events` rows using dynamic OpenBao `audit-reader-inspector-role` creds."""
+    approle_path = Path(app_cfg.openbao.secrets_dir) / "approle.json"
+    pg = app_cfg.services.postgres
+    columns = (
+        "event_id, lab_run_id, correlation_id, timestamp_utc, human_sub, agent_client_id, "
+        "source_layer, server_id, tool_or_route, args_hmac_sha256, token_summary, "
+        "decision, reason_code, injection_flags, pii_redacted_count, latency_ms"
+    )
+
+    def _query(
+        *,
+        correlation_id: str | None = None,
+        lab_run_id: int | None = None,
+        source_layer: str | None = None,
+    ) -> list[dict[str, Any]]:
+        async def _fetch() -> list[dict[str, Any]]:
+            async with OpenBaoClient.from_config(app_cfg) as bao:
+                await bao.startup_from_file(approle_path, start_background_tasks=False)
+                lease = await bao.get_db_credentials(app_cfg.openbao.db_roles.audit_reader_inspector)
+                conn = await asyncpg.connect(
+                    host=pg.host,
+                    port=pg.port,
+                    user=lease.username,
+                    password=lease.password,
+                    database=pg.databases.audit,
+                )
+                try:
+                    clauses: list[str] = []
+                    params: list[Any] = []
+                    resolved_epoch = lab_run_id
+                    if resolved_epoch is None:
+                        resolved_epoch = int(
+                            await conn.fetchval("SELECT COALESCE(MAX(lab_run_id), 1) FROM lab_epochs")
+                        )
+                    params.append(resolved_epoch)
+                    clauses.append(f"lab_run_id = ${len(params)}")
+                    if correlation_id is not None:
+                        params.append(correlation_id)
+                        clauses.append(f"correlation_id = ${len(params)}")
+                    if source_layer is not None:
+                        params.append(source_layer)
+                        clauses.append(f"source_layer = ${len(params)}")
+                    where_sql = f"WHERE {' AND '.join(clauses)}"
+                    rows = await conn.fetch(
+                        f"SELECT {columns} FROM audit_events {where_sql} ORDER BY timestamp_utc ASC",
+                        *params,
+                    )
+                    out: list[dict[str, Any]] = []
+                    for r in rows:
+                        d = dict(r)
+                        ts = d.get("token_summary")
+                        if isinstance(ts, str):
+                            d["token_summary"] = json.loads(ts)
+                        fl = d.get("injection_flags")
+                        if isinstance(fl, str):
+                            d["injection_flags"] = json.loads(fl)
+                        assert isinstance(d.get("injection_flags"), list), (
+                            f"Expected list for injection_flags, got {type(d.get('injection_flags'))}"
+                        )
+                        out.append(d)
+                    return out
+                finally:
+                    await conn.close()
+                    await bao.revoke_lease(lease.lease_id)
+
+        return asyncio.run(_fetch())
+
+    return _query
 
 
 @pytest.fixture(scope="session")

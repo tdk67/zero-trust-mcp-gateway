@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from pathlib import Path
@@ -175,7 +176,7 @@ class McpGatewayConfig(_StrictModel):
     descriptor_cache_ttl_seconds: int = Field(ge=0, le=3600)
     tool_pins: dict[str, str]
     privilege_ceiling_blocked_tools: list[NonEmptyStr]
-    pii_scan_fields: list[NonEmptyStr]
+    pii_scan_fields: list[NonEmptyStr] = Field(min_length=1)
     pii_patterns: PiiPatternsConfig
     injection_marker_patterns: list[NonEmptyStr]
 
@@ -480,10 +481,33 @@ class AppConfig(_StrictModel):
                     f"mcp-gateway non-lab scopes missing {needed_aud_scope!r} for server {sid!r}"
                 )
 
+        for sid in self.mcp_gateway.servers:
+            if "." in sid:
+                raise ValueError(
+                    f"mcp_gateway.servers key {sid!r} must not contain '.'"
+                )
         for tname, sname in self.mcp_gateway.tool_scopes.items():
+            if "." in tname:
+                raise ValueError(
+                    f"mcp_gateway.tool_scopes key {tname!r} must not contain '.'"
+                )
             if sname not in valid_scopes:
                 raise ValueError(
                     f"mcp_gateway.tool_scopes[{tname!r}] references unknown scope {sname!r}"
+                )
+        for pin_key, digest in self.mcp_gateway.tool_pins.items():
+            if "." not in pin_key:
+                raise ValueError(
+                    f"mcp_gateway.tool_pins key {pin_key!r} must use '<server_id>.<tool_name>'"
+                )
+            pin_server, pin_tool = pin_key.split(".", 1)
+            if not pin_server or not pin_tool or "." in pin_tool:
+                raise ValueError(
+                    f"mcp_gateway.tool_pins key {pin_key!r} must have non-empty dot-free server_id and tool_name"
+                )
+            if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+                raise ValueError(
+                    f"mcp_gateway.tool_pins[{pin_key!r}] must be a 64-char lowercase hex SHA-256 digest"
                 )
         for tname in self.mcp_gateway.hitl_tools:
             if tname not in self.mcp_gateway.tool_scopes:
@@ -495,6 +519,24 @@ class AppConfig(_StrictModel):
                 raise ValueError(
                     f"mcp_gateway references undeclared scope {sname!r}"
                 )
+        for pname, pattern in (
+            ("ssn_regex", self.mcp_gateway.pii_patterns.ssn_regex),
+            ("email_regex", self.mcp_gateway.pii_patterns.email_regex),
+            ("card_candidate_regex", self.mcp_gateway.pii_patterns.card_candidate_regex),
+        ):
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                raise ValueError(
+                    f"mcp_gateway.pii_patterns.{pname} invalid regex: {exc}"
+                ) from exc
+        for idx, pattern in enumerate(self.mcp_gateway.injection_marker_patterns):
+            try:
+                re.compile(pattern, re.IGNORECASE)
+            except re.error as exc:
+                raise ValueError(
+                    f"mcp_gateway.injection_marker_patterns[{idx}] invalid regex: {exc}"
+                ) from exc
 
         # APISIX route & router validation (H-1, H-3, H-8)
         if self.apisix.audience_client_id not in valid_clients:

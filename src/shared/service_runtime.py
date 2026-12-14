@@ -23,7 +23,12 @@ def register_service_error_handler(app: FastAPI) -> None:
 
     @app.exception_handler(ServiceError)
     async def _handle_service_error(request: Request, exc: ServiceError) -> JSONResponse:
-        corr_id = sanitize_correlation_id(request.headers.get("X-Correlation-Id"))
+        state_corr = getattr(request.state, "correlation_id", None)
+        corr_id = (
+            state_corr
+            if isinstance(state_corr, str) and state_corr
+            else sanitize_correlation_id(request.headers.get("X-Correlation-Id"))
+        )
         status, body = service_error_to_http(exc, corr_id)
         return JSONResponse(
             status_code=status,

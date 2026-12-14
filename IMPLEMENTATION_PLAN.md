@@ -260,48 +260,48 @@ flowchart TD
 ### Milestone B — Gateway HITL Step-Up & MCP Governance
 
 #### `T-09a` — `mcp-gateway` HITL State Machine (`EXECUTING/EXECUTED/FAILED`), `ClockPort` & `/api/v1/hitl/*`
-- **Estimate:** `4h`
+- **Estimate:** `4h` *(Complete — `PostgresHitlRepository` + `InMemoryHitlRepository`, `HitlService`, `hitl_routes.py`, RFC 8785 `src/shared/jcs.py`, `tests/unit/test_hitl_state.py` + `tests/unit/test_hitl_postgres_repo.py` passed)*
 - **Dependencies:** `T-08a`
 - **Traces To:** `FR-7, NFR-5` / `DESIGN §1 (ADR-5, ADR-6), §3.4, §5.2`
-- **Scope:** `src/mcp_gateway/hitl_routes.py`, `src/mcp_gateway/repository.py`, `tests/unit/test_hitl_state.py`
+- **Scope:** `src/mcp_gateway/hitl_routes.py`, `src/mcp_gateway/hitl_service.py`, `src/mcp_gateway/repository.py`, `src/shared/jcs.py`, `tests/unit/test_hitl_state.py`, `tests/unit/test_hitl_postgres_repo.py`
 - **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_hitl_state.py` fails (`exit != 0`).
-- **Post-Task Verification:** `uv run pytest tests/unit/test_hitl_state.py -v` passes (`exit 0`): verifies `aud == "mcp-gateway-hitl"` + `azp == "web-app"` + `support_manager` enforcement, lazy expiry via `ClockPort` on `/approve`, `require_distinct_approver` check, `PENDING` dedup, `SELECT ... FOR UPDATE` transition `APPROVED -> EXECUTING -> EXECUTED | FAILED`, and `sid` + JCS `params_hash`.
+- **Post-Task Verification:** `uv run pytest tests/unit/test_hitl_state.py tests/unit/test_hitl_postgres_repo.py -v` passes (`exit 0`): verifies `aud == "mcp-gateway-hitl"` + `azp == "web-app"` + `support_manager` enforcement, lazy expiry via `ClockPort` on `/approve`, `require_distinct_approver` check, `PENDING` dedup, `SELECT ... FOR UPDATE` transition `APPROVED -> EXECUTING -> EXECUTED | FAILED`, and `sid` + JCS `params_hash`.
 - **Definition of Done:** HITL repository and human-only routes pass unit tests.
 
 #### `T-09b` — Gateway OpenBao Transit JWS (`X-HITL-Assertion`), `tickets-api` Verifier & `HitlRule`
-- **Estimate:** `4h`
+- **Estimate:** `4h` *(Complete — `HitlRule`, `hitl_executor.py`, `tickets_api` single-use `consumed_hitl_jtis` atomic verification, `tests/unit/test_hitl_assertion.py` + `tests/unit/test_tickets_hitl_verifier.py` passed)*
 - **Dependencies:** `T-09a`
 - **Traces To:** `FR-7` / `DESIGN §1 (ADR-6), §3.1, §3.3, §3.4, §4.4`
-- **Scope:** `src/mcp_gateway/rules/hitl.py`, `src/mcp_gateway/policy_registry.py`, `src/tickets_api/routes.py`, `src/tickets_api/service.py`, `src/tickets_api/repository.py`, `tests/unit/test_hitl_assertion.py`
+- **Scope:** `src/mcp_gateway/rules/hitl.py`, `src/mcp_gateway/hitl_executor.py`, `src/mcp_gateway/policy_registry.py`, `src/tickets_api/routes.py`, `src/tickets_api/service.py`, `src/tickets_api/repository.py`, `tests/unit/test_hitl_assertion.py`, `tests/unit/test_tickets_hitl_verifier.py`
 - **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_hitl_assertion.py` fails (`exit != 0`).
-- **Post-Task Verification:** `uv run pytest tests/unit/test_hitl_assertion.py -v` passes (`exit 0`): confirms `HitlRule` executes **before** `SchemaValidationRule` on `issue_refund` (`HITL_PARAM_TAMPERED` on tampered resume args), `approval_id`-only resume executes stored params, Transit `ecdsa-p256` (`marshaling_algorithm=jws`) signs compact `ES256` JWS `X-HITL-Assertion` (`iss`, `aud`, `jti`, `sub`, `ticket_id`, `amount_cents`, `reason_sha256`, `iat`, `exp`, `60s` TTL), `tickets:refund` skips cache, and `tickets-api` verifies `ES256` locally via cached Transit public key + inserts `jti` into `tickets.consumed_hitl_jtis` in the same PostgreSQL transaction as the `REFUNDED` update.
+- **Post-Task Verification:** `uv run pytest tests/unit/test_hitl_assertion.py tests/unit/test_tickets_hitl_verifier.py -v` passes (`exit 0`): confirms `HitlRule` executes **before** `SchemaValidationRule` on `issue_refund` (`HITL_PARAM_TAMPERED` on tampered resume args), `approval_id`-only resume executes stored params, Transit `ecdsa-p256` (`marshaling_algorithm=jws`) signs compact `ES256` JWS `X-HITL-Assertion` (`iss`, `aud`, `jti`, `sub`, `ticket_id`, `amount_cents`, `reason_sha256`, `iat`, `exp`, `60s` TTL), `tickets:refund` skips cache, and `tickets-api` verifies `ES256` locally via cached Transit public key + inserts `jti` into `tickets.consumed_hitl_jtis` in the same PostgreSQL transaction as the `REFUNDED` update.
 - **Definition of Done:** End-to-end HITL step-up cryptographic proof verified at unit/contract level.
 
 #### `T-10a` — `mcp-gateway` RFC 9728 PRM, Namespacing, JCS Full-Descriptor Pinning & `scripts/pin_tools.py`
-- **Estimate:** `4h`
+- **Estimate:** `4h` *(Complete — `ToolPinRule`, `PostgresToolPinRepository`, `upstream_client.py`, `scripts/pin_tools.py --check` `12` pins up to date, `tests/unit/test_tool_pins.py` `5 passed`)*
 - **Dependencies:** `T-08a`
 - **Traces To:** `FR-8, NFR-5` / `DESIGN §1 (ADR-3, ADR-7), §3.3, §4.5`
-- **Scope:** `src/mcp_gateway/rules/tool_pin.py`, `src/mcp_gateway/proxy.py`, `scripts/pin_tools.py`, `tests/unit/test_tool_pins.py`
+- **Scope:** `src/mcp_gateway/rules/tool_pin.py`, `src/mcp_gateway/pin_repository.py`, `src/mcp_gateway/upstream_client.py`, `src/mcp_gateway/proxy.py`, `scripts/pin_tools.py`, `tests/unit/test_tool_pins.py`
 - **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_tool_pins.py` fails (`exit != 0`).
-- **Post-Task Verification:** `uv run pytest tests/unit/test_tool_pins.py -v` passes (`exit 0`): confirms `GET /.well-known/oauth-protected-resource` returns `http://mcp-gateway:8000/mcp` (from `config.json`), `server_id.tool_name` namespacing prevents collisions, JCS SHA-256 mismatch marks `QUARANTINED`, omits mutated tool from `tools/list` (keeping healthy tools listed), emits `RUG_PULL_BLOCKED` on call, and `pin_tools.py` refreshes `config.json` pins deterministically.
+- **Post-Task Verification:** `uv run pytest tests/unit/test_tool_pins.py -v` passes (`exit 0`): confirms `GET /.well-known/oauth-protected-resource` returns `http://mcp-gateway:8000/mcp` (from `config.json`), `server_id.tool_name` namespacing prevents collisions & cross-server escapes, JCS SHA-256 mismatch marks `QUARANTINED`, omits mutated tool from `tools/list` (keeping healthy tools listed), emits `RUG_PULL_BLOCKED` on call, and `pin_tools.py` refreshes `config.json` pins deterministically.
 - **Definition of Done:** PRM, namespacing, non-DoS rug-pull defense, and pin generator pass tests.
 
 #### `T-10b` — `mcp-gateway` `ResponseScanRule` (Field-Aware `subject`/`body` Dual-Channel PII & Injection Scan)
-- **Estimate:** `3.5h`
+- **Estimate:** `3.5h` *(Complete — `ResponseScanRule`, `response_pipeline.py`, `tests/unit/test_pii_scanner.py` `7 passed`)*
 - **Dependencies:** `T-10a`
 - **Traces To:** `FR-8` / `DESIGN §1 (ADR-7), §4.5`
-- **Scope:** `src/mcp_gateway/rules/response_scan.py`, `tests/unit/test_pii_scanner.py`
+- **Scope:** `src/mcp_gateway/rules/response_scan.py`, `src/mcp_gateway/response_pipeline.py`, `tests/unit/test_pii_scanner.py`
 - **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_pii_scanner.py` fails (`exit != 0`).
 - **Post-Task Verification:** `uv run pytest tests/unit/test_pii_scanner.py -v` passes (`exit 0`): confirms Luhn-valid cards (`[REDACTED:CARD]`), SSNs (`[REDACTED:SSN]`), and embedded emails (`[REDACTED:EMAIL]`) are masked strictly in `subject`/`body` across both `content[].text` and `structuredContent`, structured `owner_email` remains intact, and `T-003` markers emit `injection_flags`.
 - **Definition of Done:** Dual-channel field-aware PII & injection scanner verified.
 
 #### `T-11` — Milestone B Attack Suite (`AT-4.1`..`AT-4.6` Concurrency/Expiry & `AT-5a/b/c`)
-- **Estimate:** `4h`
+- **Estimate:** `4h` *(Complete — `1m24s` cold Compose build+boot `<= 120s`, `159` unit tests in `8.86s`, `9 passed` live `AT-4`/`AT-5` in `33.72s`, `37 passed, 1 skipped` full integration suite in `66.41s` recorded in `tests/integration/RESULTS.md`)*
 - **Dependencies:** `T-09b, T-10b`
 - **Traces To:** `FR-7, FR-8` / `DESIGN §3.3–3.4, §4.4–4.5, §8.3`
 - **Scope:** `tests/integration/test_at4_hitl.py`, `tests/integration/test_at5_gateway_governance.py`, `README.md`
 - **Pre-Task Check (Fails Before):** `docker compose run --rm tester uv run pytest tests/integration/test_at4_hitl.py tests/integration/test_at5_gateway_governance.py` fails (`exit != 0`).
-- **Post-Task Verification:** `docker compose run --rm tester uv run pytest tests/integration/test_at4_hitl.py tests/integration/test_at5_gateway_governance.py -v` passes (`exit 0`): verifies `AT-4.1`..`AT-4.6` (including real-Postgres `N=5` concurrent resume race -> `1` refund + `4` denials, and `ClockPort`/short-TTL expiry) and `AT-5a/b/c` (`unapproved-mcp`, `tickets-mcp-mutable` `/_lab/mutate-tool`, `T-004` & `T-003`).
+- **Post-Task Verification:** `docker compose -f docker-compose.yml -f docker-compose.test.yml run --rm --no-deps tester uv run pytest tests/integration/test_at4_hitl.py tests/integration/test_at5_gateway_governance.py -v` (`9 passed in 33.72s`) + full `uv run pytest tests/integration/ -v` (`37 passed, 1 skipped in 66.41s`): verifies `AT-4.1`..`AT-4.6` (including real-Postgres `N=5` concurrent resume race -> `1` refund + `4` `HITL_INVALID_STATE`, and `approval_ttl_seconds=3` expiry -> `HITL_EXPIRED`) and `AT-5a/b/c` (`unapproved-mcp`, `tickets-mcp-mutable` `/_lab/mutate-tool`, `T-004` & `T-003`).
 - **Definition of Done:** Milestone B attack suite passes on live Compose and `README.md` updates Milestone B status.
 
 ---

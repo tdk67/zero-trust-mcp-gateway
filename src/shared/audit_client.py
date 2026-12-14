@@ -15,6 +15,7 @@ from typing import Any, Protocol, runtime_checkable
 from src.shared.config import AppConfig
 from src.shared.db_pool import HotSwappableAsyncpgPool
 from src.shared.errors import AuditUnavailable
+from src.shared.jcs import jcs_canonical_json
 from src.shared.ports import ClockPort
 from src.shared.schemas import (
     AuditDecision,
@@ -40,12 +41,7 @@ def compute_args_hmac_sha256(args: Mapping[str, Any] | None, hmac_key: bytes) ->
     """Compute canonical RFC-8785-style JSON HMAC-SHA256 digest (`hmac:<hex>`)."""
     if not hmac_key:
         raise ValueError("hmac_key must be non-empty bytes")
-    canonical = json.dumps(
-        dict(args) if args is not None else {},
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode("utf-8")
+    canonical = jcs_canonical_json(dict(args) if args is not None else {}).encode("utf-8")
     digest = hmac.new(hmac_key, canonical, hashlib.sha256).hexdigest()
     return f"hmac:{digest}"
 

@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from src.shared.config import AppConfig
 from src.shared.errors import DependencyUnavailable
 from src.shared.schemas import (
+    TICKET_ID_PATTERN,
     CreateTicketRequest,
     RefundTicketRequest,
     TicketCategory,
@@ -23,7 +24,6 @@ from src.shared.schemas import (
 )
 from src.tickets_mcp_server.api_client import TicketsApiClient
 
-TICKET_ID_PATTERN = r"^T-[A-Za-z0-9-]{3,16}$"
 _TICKET_ID_RE = re.compile(TICKET_ID_PATTERN)
 
 

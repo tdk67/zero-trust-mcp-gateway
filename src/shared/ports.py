@@ -207,7 +207,9 @@ class HitlRepositoryPort(Protocol):
         self, approval_id: str, approver_sub: str, now: datetime, require_distinct: bool
     ) -> HitlApprovalRecord: ...
 
-    async def reject(self, approval_id: str, approver_sub: str, now: datetime) -> HitlApprovalRecord: ...
+    async def reject(
+        self, approval_id: str, approver_sub: str, now: datetime, require_distinct: bool
+    ) -> HitlApprovalRecord: ...
 
     async def claim_for_execution(
         self, approval_id: str, human_sub: str, sid: str, agent_client_id: str, now: datetime

@@ -9,7 +9,14 @@ from typing import Any
 
 from src.shared.audit_client import build_audit_event
 from src.shared.config import AppConfig
-from src.shared.errors import BadRequestError, ForbiddenError, NotFoundError, TokenInvalid
+from src.shared.errors import (
+    AudienceMismatch,
+    BadRequestError,
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    TokenInvalid,
+)
 from src.shared.openbao_client import verify_hitl_jws
 from src.shared.ports import (
     AuditRepositoryPort,
@@ -52,6 +59,13 @@ class TicketService:
         self._tmcp_cid = cfg.oidc.client_ids.tickets_mcp_server
         self._hitl_issuer = cfg.hitl.assertion_issuer
 
+    async def _require_audit_ready(
+        self, lab_run_id: int | None = None
+    ) -> tuple[int, bytes]:
+        epoch = lab_run_id if lab_run_id is not None else await self._audit.current_lab_run_id()
+        hmac_key = await self._hmac_key_provider()
+        return epoch, hmac_key
+
     async def _record_audit(
         self,
         *,
@@ -63,9 +77,13 @@ class TicketService:
         reason_code: str,
         started_ns: int,
         lab_run_id: int | None = None,
+        hmac_key: bytes | None = None,
     ) -> None:
-        epoch = lab_run_id if lab_run_id is not None else await self._audit.current_lab_run_id()
-        hmac_key = await self._hmac_key_provider()
+        epoch, resolved_key = (
+            (lab_run_id, hmac_key)
+            if (lab_run_id is not None and hmac_key is not None)
+            else await self._require_audit_ready(lab_run_id=lab_run_id)
+        )
         latency_ms = max(0, int((time.monotonic_ns() - started_ns) // 1_000_000))
         event = build_audit_event(
             lab_run_id=epoch,
@@ -77,7 +95,7 @@ class TicketService:
             server_id=None,
             tool_or_route=route,
             arguments=arguments,
-            hmac_key=hmac_key,
+            hmac_key=resolved_key,
             decision=decision,
             reason_code=reason_code,
             latency_ms=latency_ms,
@@ -367,7 +385,7 @@ class TicketService:
             arguments=args,
             started_ns=started,
         )
-        epoch = await self._audit.current_lab_run_id()
+        epoch, pre_hmac_key = await self._require_audit_ready()
         if req.amount_cents > self._cfg.hitl.max_refund_amount_cents:
             await self._record_audit(
                 principal=principal,
@@ -378,6 +396,7 @@ class TicketService:
                 reason_code="AMOUNT_OUT_OF_RANGE",
                 started_ns=started,
                 lab_run_id=epoch,
+                hmac_key=pre_hmac_key,
             )
             raise BadRequestError(
                 f"amount_cents exceeds limit {self._cfg.hitl.max_refund_amount_cents}",
@@ -388,12 +407,26 @@ class TicketService:
         now = self._clock.now()
 
         if principal.azp == self._web_app_cid:
-            ticket = await self._repo.refund_manual(
-                ticket_id=ticket_id,
-                amount_cents=req.amount_cents,
-                refunded_by_sub=principal.sub,
-                now=now,
-            )
+            try:
+                ticket = await self._repo.refund_manual(
+                    ticket_id=ticket_id,
+                    amount_cents=req.amount_cents,
+                    refunded_by_sub=principal.sub,
+                    now=now,
+                )
+            except (NotFoundError, ConflictError, ForbiddenError) as exc:
+                await self._record_audit(
+                    principal=principal,
+                    correlation_id=correlation_id,
+                    route=route,
+                    arguments=args,
+                    decision=AuditDecision.DENY,
+                    reason_code=exc.code,
+                    started_ns=started,
+                    lab_run_id=epoch,
+                    hmac_key=pre_hmac_key,
+                )
+                raise
             await self._record_audit(
                 principal=principal,
                 correlation_id=correlation_id,
@@ -403,6 +436,7 @@ class TicketService:
                 reason_code="MANUAL_REFUND_OK",
                 started_ns=started,
                 lab_run_id=epoch,
+                hmac_key=pre_hmac_key,
             )
             return ticket
 
@@ -416,6 +450,7 @@ class TicketService:
                 reason_code="UNTRUSTED_REFUND_AZP",
                 started_ns=started,
                 lab_run_id=epoch,
+                hmac_key=pre_hmac_key,
             )
             raise ForbiddenError(
                 f"azp {principal.azp!r} is not permitted to issue refunds",
@@ -434,6 +469,7 @@ class TicketService:
                 reason_code="MISSING_HITL_ASSERTION",
                 started_ns=started,
                 lab_run_id=epoch,
+                hmac_key=pre_hmac_key,
             )
             raise ForbiddenError(
                 "Missing X-HITL-Assertion header for agent-originated refund",
@@ -442,14 +478,34 @@ class TicketService:
             )
 
         pub_keys = await self._load_transit_keys()
-        claims = verify_hitl_jws(
-            hitl_assertion_jws,
-            pub_keys,
-            expected_issuer=self._hitl_issuer,
-            expected_audience=self._cfg.apisix.audience_client_id,
-            clock=self._clock,
-            leeway_seconds=self._cfg.oidc.jwt_leeway_seconds,
-        )
+        try:
+            claims = verify_hitl_jws(
+                hitl_assertion_jws,
+                pub_keys,
+                expected_issuer=self._hitl_issuer,
+                expected_audience=self._cfg.apisix.audience_client_id,
+                clock=self._clock,
+                leeway_seconds=self._cfg.oidc.jwt_leeway_seconds,
+            )
+        except (TokenInvalid, AudienceMismatch) as exc:
+            await self._record_audit(
+                principal=principal,
+                correlation_id=correlation_id,
+                route=route,
+                arguments=args,
+                decision=AuditDecision.DENY,
+                reason_code=exc.code,
+                started_ns=started,
+                lab_run_id=epoch,
+                hmac_key=pre_hmac_key,
+            )
+            raise ForbiddenError(
+                exc.message,
+                code=exc.code,
+                public_message=exc.public_message,
+                details=exc.details,
+            ) from exc
+
         expected_reason_hash = hashlib.sha256(req.reason.encode("utf-8")).hexdigest()
         if (
             claims.sub != principal.sub
@@ -466,6 +522,7 @@ class TicketService:
                 reason_code="HITL_ASSERTION_CLAIM_MISMATCH",
                 started_ns=started,
                 lab_run_id=epoch,
+                hmac_key=pre_hmac_key,
             )
             raise ForbiddenError(
                 "X-HITL-Assertion claims do not match request",
@@ -473,13 +530,27 @@ class TicketService:
                 public_message="HITL assertion does not match refund parameters.",
             )
 
-        ticket = await self._repo.refund_with_assertion(
-            ticket_id=ticket_id,
-            amount_cents=req.amount_cents,
-            refunded_by_sub=principal.sub,
-            now=now,
-            consumed_jti=claims.jti,
-        )
+        try:
+            ticket = await self._repo.refund_with_assertion(
+                ticket_id=ticket_id,
+                amount_cents=req.amount_cents,
+                refunded_by_sub=principal.sub,
+                now=now,
+                consumed_jti=claims.jti,
+            )
+        except (NotFoundError, ConflictError, ForbiddenError) as exc:
+            await self._record_audit(
+                principal=principal,
+                correlation_id=correlation_id,
+                route=route,
+                arguments=args,
+                decision=AuditDecision.DENY,
+                reason_code=exc.code,
+                started_ns=started,
+                lab_run_id=epoch,
+                hmac_key=pre_hmac_key,
+            )
+            raise
         await self._record_audit(
             principal=principal,
             correlation_id=correlation_id,
@@ -489,6 +560,7 @@ class TicketService:
             reason_code="STEP_UP_REFUND_OK",
             started_ns=started,
             lab_run_id=epoch,
+            hmac_key=pre_hmac_key,
         )
         return ticket
 

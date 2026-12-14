@@ -92,3 +92,30 @@ docker compose -p ztt03b -f docker-compose.yml -f docker-compose.test.yml -f tes
 | Lab Reset CLI (`scripts/reset_lab.py --profile test`) | **Passed (`exit 0`)** | `Lab reset complete: lab_run_id=7 in 0.05s` |
 | `AT-2.5` Container Reachability Matrix (`tests.support.probe`) | **20 allowed `REACHABLE` (`exit 0`), 13 forbidden `BLOCKED_OK` (`exit 1`), 2 L7 `401` blocks** | `ai-agent` blocked from `apisix:9080`, `tickets-api:8001`, `tickets-mcp-server:8002`, `postgres:5432`; `web-bff` blocked from `tickets-api:8001`, `postgres:5432`; `mcp-gateway` blocked from `apisix:9080` and `tickets-api:8001` at L4; `tickets-mcp-server` blocked from `tickets-api:8001`, `postgres:5432`; `tickets-api` blocked from `tickets-mcp-server:8002`, `ai-agent:8004`, `web-bff:8005`; unauthenticated `ai-agent -> web-bff:8005` and `web-bff -> tickets-mcp-server:8002` return `401` |
 | Static hygiene (`ruff check`, `secret_scan.py`, `generate_infra.py --check`) | **Passed (`0` findings)** | Clean |
+
+---
+
+## Milestone B Full-Stack Verification (`T-09a`–`T-11`: HITL Step-Up & MCP Governance)
+
+**Recorded:** 2026-12-14
+**Environment:** Windows 11 + WSL2 (`Ubuntu-24.04`, Docker Engine `29.1.4`), full `test`-profile Compose stack (`docker-compose.yml` + `docker-compose.test.yml`)
+
+### Commands Executed
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.test.yml build tester
+docker compose -f docker-compose.yml -f docker-compose.test.yml up -d --build --wait
+docker compose -f docker-compose.yml -f docker-compose.test.yml run --rm --no-deps tester uv run pytest tests/integration/test_at4_hitl.py tests/integration/test_at5_gateway_governance.py -v
+docker compose -f docker-compose.yml -f docker-compose.test.yml run --rm --no-deps tester uv run pytest tests/integration/ -v
+docker compose -f docker-compose.yml -f docker-compose.test.yml down -v
+```
+
+### Summary
+
+| Check | Result | Timing / Evidence |
+|---|---|---|
+| Full-stack build & cold boot (`up -d --build --wait`) | **Passed (`<= 120s` `NFR-3` budget)** | **`1m24s` (`84s`)** across all Compose services + healthchecks |
+| Unit tests (`uv run pytest tests/unit -q`) | **159 passed, 0 failed** | `8.86s` (`T-09a`, `T-09b`, `T-10a`, `T-10b` + Milestone A suite) |
+| Live `AT-4` & `AT-5` Suite (`test_at4_hitl.py` + `test_at5_gateway_governance.py`) | **9 passed, 0 failed** | `33.72s` (`AT-4.1..AT-4.6` incl. real BFF `/api/chat` & Keycloak `400 invalid_scope`, `GET /api/v1/hitl/pending`, cross-owner `HITL_OWNER_MISMATCH` & cross-session `sid`, 3-field tampering, `PENDING` & `APPROVED` `3s`-TTL `HITL_EXPIRED`, `N=5` single-use race -> `1` refund / `4` `HITL_INVALID_STATE`, missing & versioned-`kid` forged `ES256` JWS `403`, and `AT-5a/b/c` `unapproved-mcp`, `tickets-mcp-mutable` `/_lab/mutate-tool`, `T-004` dual-channel PII masking & parsed JSONB `T-003` `injection_flags`) |
+| Full Live Integration Suite (`tests/integration/ -v`, 11 test files) | **37 passed, 1 skipped** (`CONFORMANCE_WHOAMI_STUB` skipped against real `tickets-api`) | `66.41s` (zero regressions across Milestone A + Milestone B) |
+| Static hygiene (`ruff check`, `secret_scan.py`, `generate_infra.py --check`, `pin_tools.py --check`) | **Passed (`0` findings)** | `5` infra files + `12` tool pins up to date |

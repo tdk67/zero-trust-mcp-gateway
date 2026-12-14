@@ -14,6 +14,7 @@ from src.ai_agent.main import create_app as create_agent_app
 from src.mcp_gateway.main import create_app as create_gateway_app
 from src.shared.config import load_config
 from src.shared.errors import AudienceMismatch, TokenInvalid
+from src.shared.mcp_session import mcp_tool_to_descriptor
 from src.shared.schemas import (
     AuditDecision,
     AuditEventRecord,
@@ -22,6 +23,7 @@ from src.shared.schemas import (
     ToolDescriptor,
     VerifiedPrincipal,
 )
+from src.tickets_mcp_server.tools import TicketToolRegistry
 from tests.support.clocks import FrozenClock
 
 
@@ -72,15 +74,15 @@ class _FakeIdp:
 class _FakeUpstream:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
+        self._cfg = load_config(profile="test")
 
     async def list_tools(self, server_id: str, _bearer_token: str) -> list[ToolDescriptor]:
+        mode = "mutable" if server_id == self._cfg.oidc.client_ids.tickets_mcp_mutable else "standard"
+        reg = TicketToolRegistry(self._cfg, mode=mode)
         return [
-            ToolDescriptor(
-                server_id=server_id,
-                name="list_my_tickets",
-                description="List own tickets",
-                input_schema={"type": "object", "properties": {}, "additionalProperties": False},
-            )
+            mcp_tool_to_descriptor(server_id, tool)
+            for tool in reg.list_tools()
+            if tool.name == "list_my_tickets"
         ]
 
     async def call_tool(

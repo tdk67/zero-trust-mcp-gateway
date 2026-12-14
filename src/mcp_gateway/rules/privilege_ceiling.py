@@ -107,15 +107,7 @@ class PrivilegeCeilingRule:
                     message=f"Tool {tool_name!r} requires authorized human role.",
                     details={"tool_name": tool_name, "required_scope": req_scope},
                 )
-            if not ctx.metadata.get("hitl_approved"):
-                return PolicyDecision(
-                    allowed=False,
-                    decision=AuditDecision.HITL_PENDING,
-                    reason_code="HITL_REQUIRED",
-                    http_status=None,
-                    message=f"Explicit human-in-the-loop approval is required to run {tool_name}.",
-                    details={"tool_name": tool_name, "required_scope": req_scope},
-                )
+            # Authorized roles proceed to HitlRule for challenge / stored-parameter claim.
             return None
 
         if req_scope not in ctx.principal.effective_permissions:

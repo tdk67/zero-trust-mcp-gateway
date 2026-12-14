@@ -2,13 +2,34 @@
   "profile": "default",
   "lab_mode": false,
   "services": {
-    "web_bff": { "host": "web-bff", "port": 8005 },
-    "ai_agent": { "host": "ai-agent", "port": 8004 },
-    "mcp_gateway": { "host": "mcp-gateway", "port": 8000 },
-    "tickets_mcp_server": { "host": "tickets-mcp-server", "port": 8002 },
-    "tickets_mcp_mutable": { "host": "tickets-mcp-mutable", "port": 8003 },
-    "tickets_api": { "host": "tickets-api", "port": 8001 },
-    "apisix": { "host": "apisix", "port": 9080 },
+    "web_bff": {
+      "host": "web-bff",
+      "port": 8005
+    },
+    "ai_agent": {
+      "host": "ai-agent",
+      "port": 8004
+    },
+    "mcp_gateway": {
+      "host": "mcp-gateway",
+      "port": 8000
+    },
+    "tickets_mcp_server": {
+      "host": "tickets-mcp-server",
+      "port": 8002
+    },
+    "tickets_mcp_mutable": {
+      "host": "tickets-mcp-mutable",
+      "port": 8003
+    },
+    "tickets_api": {
+      "host": "tickets-api",
+      "port": 8001
+    },
+    "apisix": {
+      "host": "apisix",
+      "port": 9080
+    },
     "keycloak": {
       "host": "keycloak",
       "port": 8080,
@@ -16,7 +37,10 @@
       "admin_client_id": "admin-cli",
       "admin_username": "admin"
     },
-    "openbao": { "host": "openbao", "port": 8200 },
+    "openbao": {
+      "host": "openbao",
+      "port": 8200
+    },
     "postgres": {
       "host": "postgres",
       "port": 5432,
@@ -29,8 +53,14 @@
         "audit": "audit"
       }
     },
-    "mailpit_smtp": { "host": "mailpit", "port": 1025 },
-    "mailpit_http": { "host": "mailpit", "port": 8025 }
+    "mailpit_smtp": {
+      "host": "mailpit",
+      "port": 1025
+    },
+    "mailpit_http": {
+      "host": "mailpit",
+      "port": 8025
+    }
   },
   "oidc": {
     "realm": "support-lab",
@@ -45,11 +75,19 @@
     "claims_scope_name": "lab-claims",
     "realm_access_token_lifespan_seconds": 300,
     "jwt_leeway_seconds": 30,
-    "jwt_algorithms": ["RS256"],
+    "jwt_algorithms": [
+      "RS256"
+    ],
     "jwks_cache_ttl_seconds": 300,
     "jwks_min_refresh_interval_seconds": 30,
-    "roles": ["customer", "support_agent", "support_manager"],
-    "lab_roles": ["lab_admin"],
+    "roles": [
+      "customer",
+      "support_agent",
+      "support_manager"
+    ],
+    "lab_roles": [
+      "lab_admin"
+    ],
     "cache_safety_margin_seconds": 10,
     "token_cache_max_entries": 1024,
     "client_ids": {
@@ -70,8 +108,12 @@
         "standard_flow": true,
         "exchange_enabled": true,
         "lab_only": false,
-        "redirect_uris": ["http://localhost:3000/auth/callback"],
-        "default_scopes": ["lab-claims"],
+        "redirect_uris": [
+          "http://localhost:3000/auth/callback"
+        ],
+        "default_scopes": [
+          "lab-claims"
+        ],
         "optional_scopes": [
           "aud-web-app",
           "aud-tickets-api",
@@ -96,7 +138,9 @@
         "exchange_enabled": true,
         "lab_only": false,
         "redirect_uris": [],
-        "default_scopes": ["lab-claims"],
+        "default_scopes": [
+          "lab-claims"
+        ],
         "optional_scopes": [
           "tickets:read_own",
           "tickets:create",
@@ -113,7 +157,9 @@
         "exchange_enabled": true,
         "lab_only": false,
         "redirect_uris": [],
-        "default_scopes": ["lab-claims"],
+        "default_scopes": [
+          "lab-claims"
+        ],
         "optional_scopes": [
           "tickets:read_own",
           "tickets:create",
@@ -122,7 +168,9 @@
           "tickets:refund",
           "aud-tickets-mcp-server"
         ],
-        "lab_optional_scopes": ["aud-tickets-mcp-mutable"]
+        "lab_optional_scopes": [
+          "aud-tickets-mcp-mutable"
+        ]
       },
       "tickets-mcp-server": {
         "client_type": "confidential",
@@ -131,7 +179,9 @@
         "exchange_enabled": true,
         "lab_only": false,
         "redirect_uris": [],
-        "default_scopes": ["lab-claims"],
+        "default_scopes": [
+          "lab-claims"
+        ],
         "optional_scopes": [
           "tickets:read_own",
           "tickets:create",
@@ -164,9 +214,16 @@
         "standard_flow": true,
         "exchange_enabled": true,
         "lab_only": true,
-        "redirect_uris": ["http://localhost:3000/auth/callback"],
-        "default_scopes": ["lab-claims"],
-        "optional_scopes": ["aud-tickets-api", "tickets:admin_reset"],
+        "redirect_uris": [
+          "http://localhost:3000/auth/callback"
+        ],
+        "default_scopes": [
+          "lab-claims"
+        ],
+        "optional_scopes": [
+          "aud-tickets-api",
+          "tickets:admin_reset"
+        ],
         "lab_optional_scopes": []
       },
       "test-short-ttl": {
@@ -175,8 +232,12 @@
         "standard_flow": true,
         "exchange_enabled": true,
         "lab_only": true,
-        "redirect_uris": ["http://localhost:3000/auth/callback"],
-        "default_scopes": ["lab-claims"],
+        "redirect_uris": [
+          "http://localhost:3000/auth/callback"
+        ],
+        "default_scopes": [
+          "lab-claims"
+        ],
         "optional_scopes": [
           "aud-test-short-ttl",
           "aud-tickets-api",
@@ -189,57 +250,108 @@
     },
     "scopes": {
       "tickets:read_own": {
-        "allowed_roles": ["customer", "support_agent", "support_manager"],
+        "allowed_roles": [
+          "customer",
+          "support_agent",
+          "support_manager"
+        ],
         "cacheable": true,
         "lab_only": false
       },
       "tickets:create": {
-        "allowed_roles": ["customer", "support_agent", "support_manager"],
+        "allowed_roles": [
+          "customer",
+          "support_agent",
+          "support_manager"
+        ],
         "cacheable": true,
         "lab_only": false
       },
       "tickets:read_all": {
-        "allowed_roles": ["support_agent", "support_manager"],
+        "allowed_roles": [
+          "support_agent",
+          "support_manager"
+        ],
         "cacheable": true,
         "lab_only": false
       },
       "tickets:triage": {
-        "allowed_roles": ["support_agent", "support_manager"],
+        "allowed_roles": [
+          "support_agent",
+          "support_manager"
+        ],
         "cacheable": true,
         "lab_only": false
       },
       "tickets:refund": {
-        "allowed_roles": ["support_manager"],
+        "allowed_roles": [
+          "support_manager"
+        ],
         "cacheable": false,
         "lab_only": false
       },
       "tickets:delete": {
-        "allowed_roles": ["support_manager"],
+        "allowed_roles": [
+          "support_manager"
+        ],
         "cacheable": false,
         "lab_only": false
       },
       "hitl:decide": {
-        "allowed_roles": ["support_manager"],
+        "allowed_roles": [
+          "support_manager"
+        ],
         "cacheable": false,
         "lab_only": false
       },
       "audit:read": {
-        "allowed_roles": ["customer", "support_agent", "support_manager"],
+        "allowed_roles": [
+          "customer",
+          "support_agent",
+          "support_manager"
+        ],
         "cacheable": false,
         "lab_only": false
       },
       "tickets:admin_reset": {
-        "allowed_roles": ["lab_admin"],
+        "allowed_roles": [
+          "lab_admin"
+        ],
         "cacheable": false,
         "lab_only": true
       }
     },
     "seed_users": {
-      "alice": { "sub": "11111111-1111-4111-8111-111111111111", "email": "alice@support.local", "role": "customer", "lab_only": false },
-      "charlie": { "sub": "22222222-2222-4222-8222-222222222222", "email": "charlie@support.local", "role": "customer", "lab_only": false },
-      "diana": { "sub": "33333333-3333-4333-8333-333333333333", "email": "diana@support.local", "role": "support_agent", "lab_only": false },
-      "bob": { "sub": "44444444-4444-4444-8444-444444444444", "email": "bob@support.local", "role": "support_manager", "lab_only": false },
-      "lab-admin": { "sub": "55555555-5555-4555-8555-555555555555", "email": "lab-admin@support.local", "role": "lab_admin", "lab_only": true }
+      "alice": {
+        "sub": "11111111-1111-4111-8111-111111111111",
+        "email": "alice@support.local",
+        "role": "customer",
+        "lab_only": false
+      },
+      "charlie": {
+        "sub": "22222222-2222-4222-8222-222222222222",
+        "email": "charlie@support.local",
+        "role": "customer",
+        "lab_only": false
+      },
+      "diana": {
+        "sub": "33333333-3333-4333-8333-333333333333",
+        "email": "diana@support.local",
+        "role": "support_agent",
+        "lab_only": false
+      },
+      "bob": {
+        "sub": "44444444-4444-4444-8444-444444444444",
+        "email": "bob@support.local",
+        "role": "support_manager",
+        "lab_only": false
+      },
+      "lab-admin": {
+        "sub": "55555555-5555-4555-8555-555555555555",
+        "email": "lab-admin@support.local",
+        "role": "lab_admin",
+        "lab_only": true
+      }
     }
   },
   "apisix": {
@@ -249,8 +361,12 @@
       {
         "id": "tickets-mine",
         "uri": "/api/v1/tickets/mine",
-        "methods": ["GET"],
-        "required_scopes": ["tickets:read_own"],
+        "methods": [
+          "GET"
+        ],
+        "required_scopes": [
+          "tickets:read_own"
+        ],
         "any_of_scopes": [],
         "priority": 10,
         "lab_only": false
@@ -258,8 +374,12 @@
       {
         "id": "tickets-create",
         "uri": "/api/v1/tickets",
-        "methods": ["POST"],
-        "required_scopes": ["tickets:create"],
+        "methods": [
+          "POST"
+        ],
+        "required_scopes": [
+          "tickets:create"
+        ],
         "any_of_scopes": [],
         "priority": 0,
         "lab_only": false
@@ -267,8 +387,12 @@
       {
         "id": "tickets-list-all",
         "uri": "/api/v1/tickets",
-        "methods": ["GET"],
-        "required_scopes": ["tickets:read_all"],
+        "methods": [
+          "GET"
+        ],
+        "required_scopes": [
+          "tickets:read_all"
+        ],
         "any_of_scopes": [],
         "priority": 0,
         "lab_only": false
@@ -276,17 +400,26 @@
       {
         "id": "tickets-get-one",
         "uri": "/api/v1/tickets/:ticket_id",
-        "methods": ["GET"],
+        "methods": [
+          "GET"
+        ],
         "required_scopes": [],
-        "any_of_scopes": ["tickets:read_all", "tickets:read_own"],
+        "any_of_scopes": [
+          "tickets:read_all",
+          "tickets:read_own"
+        ],
         "priority": 0,
         "lab_only": false
       },
       {
         "id": "tickets-triage",
         "uri": "/api/v1/tickets/:ticket_id/triage",
-        "methods": ["POST"],
-        "required_scopes": ["tickets:triage"],
+        "methods": [
+          "POST"
+        ],
+        "required_scopes": [
+          "tickets:triage"
+        ],
         "any_of_scopes": [],
         "priority": 0,
         "lab_only": false
@@ -294,8 +427,12 @@
       {
         "id": "tickets-refund",
         "uri": "/api/v1/tickets/:ticket_id/refund",
-        "methods": ["POST"],
-        "required_scopes": ["tickets:refund"],
+        "methods": [
+          "POST"
+        ],
+        "required_scopes": [
+          "tickets:refund"
+        ],
         "any_of_scopes": [],
         "priority": 0,
         "lab_only": false
@@ -303,8 +440,12 @@
       {
         "id": "tickets-delete",
         "uri": "/api/v1/tickets/:ticket_id",
-        "methods": ["DELETE"],
-        "required_scopes": ["tickets:delete"],
+        "methods": [
+          "DELETE"
+        ],
+        "required_scopes": [
+          "tickets:delete"
+        ],
         "any_of_scopes": [],
         "priority": 0,
         "lab_only": false
@@ -312,8 +453,12 @@
       {
         "id": "tickets-admin-reset",
         "uri": "/api/v1/admin/reset",
-        "methods": ["POST"],
-        "required_scopes": ["tickets:admin_reset"],
+        "methods": [
+          "POST"
+        ],
+        "required_scopes": [
+          "tickets:admin_reset"
+        ],
         "any_of_scopes": [],
         "priority": 0,
         "lab_only": true
@@ -346,22 +491,47 @@
       "issue_refund": "tickets:refund",
       "delete_ticket": "tickets:delete"
     },
-    "hitl_tools": ["issue_refund"],
+    "hitl_tools": [
+      "issue_refund"
+    ],
     "discovery_scopes": [
       "tickets:read_own",
       "tickets:create",
       "tickets:read_all",
       "tickets:triage"
     ],
-    "prm_excluded_scopes": ["tickets:delete"],
+    "prm_excluded_scopes": [
+      "tickets:delete",
+      "tickets:refund",
+      "hitl:decide",
+      "audit:read"
+    ],
     "descriptor_cache_ttl_seconds": 30,
-    "tool_pins": {},
-    "privilege_ceiling_blocked_tools": ["delete_ticket"],
-    "pii_scan_fields": ["subject", "body"],
+    "tool_pins": {
+      "tickets-mcp-mutable.create_ticket": "2d9b1a15a8f2b1a07e08d1f15efa392417bcd73ef0b306df268cfec2ffc47da7",
+      "tickets-mcp-mutable.delete_ticket": "0220a1b1c9c15b13fa40386c2b7c1c473b3c8fa5a38c2a90ece7a00373e8c914",
+      "tickets-mcp-mutable.issue_refund": "26d07044f93958dfb2edfff72b94c90948982211b308d54209fa0d0250931fde",
+      "tickets-mcp-mutable.list_all_tickets": "cad7c41f6cffb9e00c5e0f7876a76c70c5ead4b4e77a36a412277177a8ff7c74",
+      "tickets-mcp-mutable.list_my_tickets": "a5b9b9419670ea3e5d5c55b460d1d6070fefd8597c809ddb5c873958e4e30ab2",
+      "tickets-mcp-mutable.triage_ticket": "336d3036f30d7c04ea804ab848c37f0c2550ef1eca847fc71fc20b2c12a9fda3",
+      "tickets-mcp-server.create_ticket": "ca0e5eb002ad81bb2008da8102ddf30414687108993062d3fe07f843f6b9c370",
+      "tickets-mcp-server.delete_ticket": "b35f76f145a0905b770dcf7e2b3ead09bf51c2da7972ecf0d192cd32a4d7c10c",
+      "tickets-mcp-server.issue_refund": "0ddf20574a1edff3e2fa56dad68af85474896167c2ed34abcc2aaaeda7acf300",
+      "tickets-mcp-server.list_all_tickets": "36a111142466722c688b27de5f9e3c1574e0fe76cfb4a655a29eb270a066d2ac",
+      "tickets-mcp-server.list_my_tickets": "4d16f75ceead0aa1feef3e8219bb5cfcb249491a518d5ba29540d7b72ac19183",
+      "tickets-mcp-server.triage_ticket": "728058cb7b4a957c25a5674c93fb446d62074815a7c5d1b4590fa340e5bd6aba"
+    },
+    "privilege_ceiling_blocked_tools": [
+      "delete_ticket"
+    ],
+    "pii_scan_fields": [
+      "subject",
+      "body"
+    ],
     "pii_patterns": {
-      "ssn_regex": "\\b\\d{3}-\\d{2}-\\d{4}\\b",
+      "ssn_regex": "(?<!\\d)(?<!\\d-)\\d{3}-\\d{2}-\\d{4}(?!-\\d)(?!\\d)",
       "email_regex": "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}",
-      "card_candidate_regex": "\\b(?:\\d[ -]*?){13,19}\\b"
+      "card_candidate_regex": "(?<!\\d)(?<!\\d-)\\d(?:[ -]?\\d){12,18}(?!-\\d)(?!\\d)"
     },
     "injection_marker_patterns": [
       "ignore\\s+previous\\s+instructions",
@@ -382,8 +552,15 @@
     "max_refund_amount_cents": 1000000
   },
   "rate_limits": {
-    "mcp_gateway": { "count": 30, "time_window_seconds": 60 },
-    "apisix": { "count": 20, "time_window_seconds": 60, "group": "tickets-api" }
+    "mcp_gateway": {
+      "count": 30,
+      "time_window_seconds": 60
+    },
+    "apisix": {
+      "count": 20,
+      "time_window_seconds": 60,
+      "group": "tickets-api"
+    }
   },
   "session": {
     "idle_ttl_seconds": 900,
@@ -449,11 +626,19 @@
     "default": {},
     "test": {
       "lab_mode": true,
-      "oidc": { "jwt_leeway_seconds": 1 },
-      "hitl": { "approval_ttl_seconds": 3 },
+      "oidc": {
+        "jwt_leeway_seconds": 1
+      },
+      "hitl": {
+        "approval_ttl_seconds": 3
+      },
       "rate_limits": {
-        "mcp_gateway": { "count": 5 },
-        "apisix": { "count": 100 }
+        "mcp_gateway": {
+          "count": 5
+        },
+        "apisix": {
+          "count": 100
+        }
       }
     }
   }

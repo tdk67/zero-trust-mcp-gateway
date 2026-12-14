@@ -147,12 +147,6 @@ class PostgresTicketRepository:
                 code="TICKET_NOT_FOUND",
                 public_message=f"Ticket {ticket_id} was not found.",
             )
-        if locked["status"] == TicketStatus.REFUNDED.value or locked["refunded_at"] is not None:
-            raise ConflictError(
-                f"Ticket {ticket_id!r} is already refunded",
-                code="ALREADY_REFUNDED",
-                public_message=f"Ticket {ticket_id} has already been refunded.",
-            )
 
         if consumed_jti is not None:
             try:
@@ -169,6 +163,13 @@ class PostgresTicketRepository:
                     code="HITL_ASSERTION_REPLAYED",
                     public_message="Approval assertion has already been consumed.",
                 ) from exc
+
+        if locked["status"] == TicketStatus.REFUNDED.value or locked["refunded_at"] is not None:
+            raise ConflictError(
+                f"Ticket {ticket_id!r} is already refunded",
+                code="ALREADY_REFUNDED",
+                public_message=f"Ticket {ticket_id} has already been refunded.",
+            )
 
         updated = await conn.fetchrow(
             "UPDATE tickets "
