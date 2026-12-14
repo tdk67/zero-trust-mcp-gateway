@@ -119,3 +119,34 @@ docker compose -f docker-compose.yml -f docker-compose.test.yml down -v
 | Live `AT-4` & `AT-5` Suite (`test_at4_hitl.py` + `test_at5_gateway_governance.py`) | **9 passed, 0 failed** | `33.72s` (`AT-4.1..AT-4.6` incl. real BFF `/api/chat` & Keycloak `400 invalid_scope`, `GET /api/v1/hitl/pending`, cross-owner `HITL_OWNER_MISMATCH` & cross-session `sid`, 3-field tampering, `PENDING` & `APPROVED` `3s`-TTL `HITL_EXPIRED`, `N=5` single-use race -> `1` refund / `4` `HITL_INVALID_STATE`, missing & versioned-`kid` forged `ES256` JWS `403`, and `AT-5a/b/c` `unapproved-mcp`, `tickets-mcp-mutable` `/_lab/mutate-tool`, `T-004` dual-channel PII masking & parsed JSONB `T-003` `injection_flags`) |
 | Full Live Integration Suite (`tests/integration/ -v`, 11 test files) | **37 passed, 1 skipped** (`CONFORMANCE_WHOAMI_STUB` skipped against real `tickets-api`) | `66.41s` (zero regressions across Milestone A + Milestone B) |
 | Static hygiene (`ruff check`, `secret_scan.py`, `generate_infra.py --check`, `pin_tools.py --check`) | **Passed (`0` findings)** | `5` infra files + `12` tool pins up to date |
+
+---
+
+## `review_12` Remediation Verification (Milestone B Hardening)
+
+**Recorded:** 2026-12-14
+**Environment:** Windows 11 + WSL2 (`Ubuntu-24.04`), full `test`-profile Compose stack (`docker-compose.yml` + `docker-compose.test.yml`)
+
+### Commands Executed
+
+```bash
+uv run pytest tests/unit -v
+uv run ruff check src tests scripts migrations
+uv run python scripts/secret_scan.py
+uv run python scripts/generate_infra.py --check
+uv run python scripts/pin_tools.py --check
+docker compose -f docker-compose.yml -f docker-compose.test.yml down -v
+docker compose -f docker-compose.yml -f docker-compose.test.yml build tester
+docker compose -f docker-compose.yml -f docker-compose.test.yml up -d --build --wait
+docker compose -f docker-compose.yml -f docker-compose.test.yml run --rm --no-deps tester uv run pytest tests/integration/ -v
+docker compose -f docker-compose.yml -f docker-compose.test.yml down -v
+```
+
+### Summary
+
+| Check | Result | Timing / Evidence |
+|---|---|---|
+| Unit tests (`uv run pytest tests/unit -v`) | **177 passed, 0 failed** | `16.21s`; adds Probe P1 regression (50 × 4,000-char `"1 1 1 …"` bodies `< 1.0s`), scan-timeout `RESPONSE_SCAN_FAILED`, `max_response_bytes` `RESPONSE_TOO_LARGE`, tickets pagination `400 INVALID_PAGINATION`, stale `EXECUTING` → `FAILED` reap (in-memory + Postgres), fail-fast `create_app` without repos, unparseable Hop 2 JWT → `401 TOKEN_INVALID`, and `TokenExchangeCache` failed-future hygiene |
+| Full Live Integration Suite (`tests/integration/ -v`) | **37 passed, 1 skipped** (`CONFORMANCE_WHOAMI_STUB` skipped against real `tickets-api`) | `49.70s` (zero regressions across Milestone A + Milestone B) |
+| Static hygiene (`ruff check`, `secret_scan.py`, `generate_infra.py --check`, `pin_tools.py --check`) | **Passed (`0` findings)** | `5` infra files + `12` tool pins up to date |
+| Runtime `assert` statements in `src/` | **0** | `Select-String '^\s*assert\b'` over `src/` |

@@ -8,10 +8,13 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
+import jwt as pyjwt
 from fastapi.testclient import TestClient
 
 from src.ai_agent.main import create_app as create_agent_app
 from src.mcp_gateway.main import create_app as create_gateway_app
+from src.mcp_gateway.pin_repository import InMemoryToolPinRepository, build_authoritative_tool_pins
+from src.mcp_gateway.repository import InMemoryHitlRepository
 from src.shared.config import load_config
 from src.shared.errors import AudienceMismatch, TokenInvalid
 from src.shared.mcp_session import mcp_tool_to_descriptor
@@ -25,6 +28,7 @@ from src.shared.schemas import (
 )
 from src.tickets_mcp_server.tools import TicketToolRegistry
 from tests.support.clocks import FrozenClock
+from tests.support.fake_jwt import make_unsigned_jwt
 
 
 class _FakeIdp:
@@ -61,7 +65,15 @@ class _FakeIdp:
                 "requested_token_type": requested_token_type,
             }
         )
-        tok = f"exchanged-{audience}-{len(self.exchange_calls)}"
+        tok = make_unsigned_jwt(
+            {
+                "azp": "mcp-gateway",
+                "aud": audience,
+                "scope": scope,
+                "exp": 1900000000,
+                "call": len(self.exchange_calls),
+            }
+        )
         if audience in self._minted:
             self._tokens[tok] = self._minted[audience]
         return ExchangedToken(
@@ -177,6 +189,8 @@ def test_mcp_gateway_skeleton_prm_auth_and_hop2_exchange() -> None:
         upstream=upstream,
         audit=audit,
         hmac_key_provider=lambda: asyncio.sleep(0, result=b"h" * 32),
+        hitl_repo=InMemoryHitlRepository(clock=clock),
+        tool_pin_repo=InMemoryToolPinRepository(initial_pins=build_authoritative_tool_pins(cfg)),
     )
     with TestClient(app) as client:
         assert client.get("/healthz").status_code == 200
@@ -273,7 +287,10 @@ def test_ai_agent_skeleton_hop1_exchange_and_mcp_call() -> None:
         assert body["tools_discovered"] == ["tickets-mcp-server.list_my_tickets"]
         assert body["token_a_summary"]["aud"] == ["mcp-gateway"]
         assert len(gw_client.called_tools) == 1
-        assert gw_client.called_tools[0][0].startswith("exchanged-mcp-gateway-")
+        hop1_claims = pyjwt.decode(
+            gw_client.called_tools[0][0], options={"verify_signature": False}
+        )
+        assert hop1_claims["aud"] == "mcp-gateway"
         assert idp.exchange_calls[0]["requested_token_type"] == RequestedTokenType.REFRESH_TOKEN
         assert "tickets:delete" not in idp.exchange_calls[0]["scope"]
         assert "tickets:refund" not in idp.exchange_calls[0]["scope"]
@@ -348,6 +365,8 @@ def test_gateway_per_server_audience_descriptor_cache_pull_reset_and_upstream_au
         audit=audit,
         hmac_key_provider=lambda: asyncio.sleep(0, result=b"h" * 32),
         gateway_reset_cb=_gw_reset,
+        hitl_repo=InMemoryHitlRepository(clock=clock),
+        tool_pin_repo=InMemoryToolPinRepository(initial_pins=build_authoritative_tool_pins(cfg)),
     )
 
     with TestClient(app) as client:
@@ -389,7 +408,10 @@ def test_gateway_per_server_audience_descriptor_cache_pull_reset_and_upstream_au
         )
         assert r_call1.status_code == 200
         assert len(upstream.list_calls) == list_count_before  # Cache hit!
-        assert upstream.calls[-1]["bearer_token"].startswith("exchanged-tickets-mcp-server-")
+        hop2_claims = pyjwt.decode(
+            upstream.calls[-1]["bearer_token"], options={"verify_signature": False}
+        )
+        assert hop2_claims["aud"] == "tickets-mcp-server"
 
         # H-2: Bumping audit epoch triggers pull reset of caches + gateway DB without HTTP call
         audit.epoch = 2

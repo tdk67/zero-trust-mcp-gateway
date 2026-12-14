@@ -99,6 +99,7 @@ class HotSwappableAsyncpgPool:
             port=pg.port,
             database=database,
             sslmode=pg.sslmode,
+            # Idle lifetime cap; hard credential expiry/rotation is enforced by OpenBao lease rotation.
             max_inactive_connection_lifetime=float(cfg.openbao.db_pool_max_lifetime_seconds),
             min_size=resolved_min,
             max_size=resolved_max,
@@ -153,20 +154,27 @@ class HotSwappableAsyncpgPool:
         await self._refresh_once(previous_pool=None)
         if self._pool is None:
             self._raise_unavailable("Database pool initialization failed")
-        assert self._pool is not None
-        return self._pool
+        pool = self._pool
+        if pool is None:
+            self._raise_unavailable("Database pool initialization failed")
+            raise RuntimeError("unreachable")
+        return pool
 
     async def _refresh_once(self, previous_pool: asyncpg.Pool | None) -> asyncpg.Pool:
         if self._lease_refresher is None:
             self._raise_unavailable("Database lease refresh is unavailable")
-        assert self._lease_refresher is not None
+        refresher = self._lease_refresher
+        if refresher is None:
+            raise RuntimeError("Database lease refresher is None")
         async with self._refresh_lock:
             if self._pool is not None and self._pool is not previous_pool:
                 return self._pool
-            lease = await self._lease_refresher()
+            lease = await refresher()
             if self._pool is None or self._pool is previous_pool:
                 await self.swap_lease(lease)
-            assert self._pool is not None
+            if self._pool is None:
+                self._raise_unavailable("Database pool swap produced no active pool")
+                raise RuntimeError("unreachable")
             return self._pool
 
     async def _run_with_recovery(
@@ -208,24 +216,26 @@ class HotSwappableAsyncpgPool:
             idempotent=idempotent,
         )
 
-    async def fetch(self, query: str, *args: Any) -> list[Mapping[str, Any]]:
+    async def fetch(self, query: str, *args: Any, idempotent: bool = False) -> list[Mapping[str, Any]]:
         rows = await self._run_with_recovery(
             lambda pool: pool.fetch(query, *args),
-            idempotent=True,
+            idempotent=idempotent,
         )
         return [dict(r) for r in rows]
 
-    async def fetchrow(self, query: str, *args: Any) -> Mapping[str, Any] | None:
+    async def fetchrow(
+        self, query: str, *args: Any, idempotent: bool = False
+    ) -> Mapping[str, Any] | None:
         row = await self._run_with_recovery(
             lambda pool: pool.fetchrow(query, *args),
-            idempotent=True,
+            idempotent=idempotent,
         )
         return dict(row) if row is not None else None
 
-    async def fetchval(self, query: str, *args: Any) -> Any:
+    async def fetchval(self, query: str, *args: Any, idempotent: bool = False) -> Any:
         return await self._run_with_recovery(
             lambda pool: pool.fetchval(query, *args),
-            idempotent=True,
+            idempotent=idempotent,
         )
 
     async def run_in_transaction(

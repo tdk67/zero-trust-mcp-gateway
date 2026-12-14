@@ -82,7 +82,10 @@ class FakeAuditPool:
         self._store.events.append(row)
         return "INSERT 0 1"
 
-    async def fetch(self, query: str, *args: Any) -> list[Mapping[str, Any]]:
+    async def fetch(
+        self, query: str, *args: Any, idempotent: bool = False
+    ) -> list[Mapping[str, Any]]:
+        del idempotent
         self._check_error()
         assert self._mode == "reader", "Writer role cannot query audit_events"
         lab_run_id = args[0]
@@ -105,7 +108,10 @@ class FakeAuditPool:
         matched.sort(key=lambda r: (r["timestamp_utc"], r["event_id"]))
         return matched
 
-    async def fetchval(self, query: str, *args: Any) -> Any:
+    async def fetchval(
+        self, query: str, *args: Any, idempotent: bool = False
+    ) -> Any:
+        del idempotent
         assert args == ()
         self._check_error()
         if "INSERT INTO lab_epochs" in query:
@@ -263,7 +269,7 @@ class TestAuditClient:
             store.epochs.append(0)  # placeholder replaced below
             orig_fetchval = client._reader_pool.fetchval  # type: ignore[union-attr]
 
-            async def _none_fetchval(_q: str, *_a: Any) -> Any:
+            async def _none_fetchval(_q: str, *_a: Any, **_kw: Any) -> Any:
                 return None
 
             client._reader_pool.fetchval = _none_fetchval  # type: ignore[method-assign,union-attr]

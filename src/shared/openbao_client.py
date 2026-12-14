@@ -229,7 +229,11 @@ class OpenBaoClient:
                     log_context={"role_name": creds.role_name},
                 ) from exc
         else:
-            assert creds.secret_id is not None
+            if creds.secret_id is None:
+                raise SecretsUnavailable(
+                    "Unwrapped AppRole credentials missing secret_id",
+                    log_context={"role_name": creds.role_name},
+                )
             secret_id = creds.secret_id
 
         status, login_body = await self._transport.request(

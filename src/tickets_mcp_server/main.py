@@ -169,7 +169,8 @@ def create_app(
                 state.idp = JwtAuthAdapter.from_config(resolved_cfg, clock=resolved_clock)
 
         if owns_api:
-            assert state.idp is not None
+            if state.idp is None:
+                raise RuntimeError("tickets-mcp-server startup failed: IdP must be initialized")
             token_cache = TokenExchangeCache.from_config(resolved_cfg, clock=resolved_clock)
             state.api_client = TicketsApiClient(
                 cfg=resolved_cfg,

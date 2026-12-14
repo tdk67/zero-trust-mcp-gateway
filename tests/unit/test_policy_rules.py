@@ -11,7 +11,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.mcp_gateway.main import create_app
+from src.mcp_gateway.pin_repository import InMemoryToolPinRepository, build_authoritative_tool_pins
 from src.mcp_gateway.policy_registry import PolicyRegistry
+from src.mcp_gateway.repository import InMemoryHitlRepository
 from src.mcp_gateway.rules.jwt_auth import JwtAuthRule
 from src.shared.config import load_config
 from src.shared.errors import (
@@ -33,6 +35,7 @@ from src.shared.schemas import (
 )
 from src.tickets_mcp_server.tools import TicketToolRegistry
 from tests.support.clocks import FrozenClock
+from tests.support.fake_jwt import make_unsigned_jwt
 
 
 class _FakeIdp:
@@ -61,9 +64,11 @@ class _FakeIdp:
         scope: str,
         requested_token_type: RequestedTokenType,
     ) -> ExchangedToken:
-        del subject_token, audience, requested_token_type
+        del subject_token, requested_token_type
         return ExchangedToken(
-            access_token="tok-g",
+            access_token=make_unsigned_jwt(
+                {"azp": "mcp-gateway", "aud": audience, "scope": scope, "exp": 1900000000}
+            ),
             expires_at=datetime(2026, 12, 12, 12, 5, 0, tzinfo=UTC),
             scope=scope,
         )
@@ -187,6 +192,8 @@ def _build_gateway_harness() -> tuple[Any, _UpstreamWithRealSchemas, _InMemoryAu
         upstream=upstream,
         audit=audit,
         hmac_key_provider=lambda: asyncio.sleep(0, result=b"h" * 32),
+        hitl_repo=InMemoryHitlRepository(clock=clock),
+        tool_pin_repo=InMemoryToolPinRepository(initial_pins=build_authoritative_tool_pins(cfg)),
     )
     return app, upstream, audit
 
@@ -404,6 +411,8 @@ def test_policy_registry_response_rules_and_rate_limit_decision() -> None:
         upstream=_UpstreamWithRealSchemas(),
         audit=_InMemoryAudit(),
         hmac_key_provider=lambda: asyncio.sleep(0, result=b"h" * 32),
+        hitl_repo=InMemoryHitlRepository(clock=clock),
+        tool_pin_repo=InMemoryToolPinRepository(initial_pins=build_authoritative_tool_pins(cfg)),
         policy=_RateLimitPolicy(),
     )
     with TestClient(app) as client:

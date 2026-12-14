@@ -109,6 +109,8 @@ class TokenExchangeCache:
         except BaseException as exc:
             if not fut.done():
                 fut.set_exception(exc)
+                # Retrieve exception when no concurrent shield waiter consumed it so asyncio never warns.
+                fut.add_done_callback(lambda f: None if f.cancelled() else f.exception())
             raise
         finally:
             self._inflight.pop(key, None)

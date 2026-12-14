@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from fastapi.testclient import TestClient
 
 from src.mcp_gateway.main import create_app as create_gateway_app
+from src.mcp_gateway.pin_repository import InMemoryToolPinRepository, build_authoritative_tool_pins
 from src.mcp_gateway.repository import InMemoryHitlRepository
 from src.mcp_gateway.rules.hitl import HitlRule
 from src.shared.config import load_config
@@ -44,6 +45,7 @@ from src.shared.schemas import (
 )
 from src.tickets_mcp_server.tools import TicketToolRegistry
 from tests.support.clocks import FrozenClock
+from tests.support.fake_jwt import make_unsigned_jwt
 
 
 class _FakeIdp:
@@ -85,7 +87,15 @@ class _FakeIdp:
             }
         )
         return ExchangedToken(
-            access_token=f"tok-g-{len(self.exchange_calls)}",
+            access_token=make_unsigned_jwt(
+                {
+                    "azp": "mcp-gateway",
+                    "aud": audience,
+                    "scope": scope,
+                    "exp": 1900000000,
+                    "call": len(self.exchange_calls),
+                }
+            ),
             expires_at=datetime(2026, 12, 12, 12, 5, 0, tzinfo=UTC),
             scope=scope,
         )
@@ -278,6 +288,7 @@ def _build_gateway_bundle() -> tuple[Any, InMemoryHitlRepository, _RealEs256Tran
         audit=audit,
         hmac_key_provider=lambda: asyncio.sleep(0, result=b"h" * 32),
         hitl_repo=repo,
+        tool_pin_repo=InMemoryToolPinRepository(initial_pins=build_authoritative_tool_pins(cfg)),
         secrets=secrets_port,
     )
     return app, repo, secrets_port, upstream, audit, idp, clock
@@ -552,6 +563,7 @@ def test_hitl_execution_failures_and_fail_closed_audit_503_guards() -> None:
         audit=audit2,
         hmac_key_provider=_flaky_hmac,
         hitl_repo=repo2,
+        tool_pin_repo=InMemoryToolPinRepository(initial_pins=build_authoritative_tool_pins(cfg)),
         secrets=secrets_port,
     )
     aid_post = _rpc_seed_approved(repo2, clock, bob_sub)
@@ -580,6 +592,7 @@ def test_hitl_execution_failures_and_fail_closed_audit_503_guards() -> None:
         audit=audit2,
         hmac_key_provider=_flaky_hmac,
         hitl_repo=repo2,
+        tool_pin_repo=InMemoryToolPinRepository(initial_pins=build_authoritative_tool_pins(cfg)),
         secrets=secrets_port,
     )
     with TestClient(app2_flip) as c2:

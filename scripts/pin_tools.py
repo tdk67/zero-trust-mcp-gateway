@@ -50,9 +50,14 @@ def update_config_tool_pins(config_path: Path | None = None) -> dict[str, str]:
     """Write computed tool_pins deterministically into config.json and re-validate."""
     path = config_path or DEFAULT_CONFIG_PATH
     expected = compute_authoritative_tool_pins(path)
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw_bytes = path.read_bytes()
+    newline = "\r\n" if b"\r\n" in raw_bytes else "\n"
+    raw = json.loads(raw_bytes.decode("utf-8"))
     raw["mcp_gateway"]["tool_pins"] = expected
-    path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+    serialized = json.dumps(raw, indent=2) + "\n"
+    if newline == "\r\n":
+        serialized = serialized.replace("\n", "\r\n")
+    path.write_bytes(serialized.encode("utf-8"))
     load_config(config_path=path)
     return expected
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 import asyncpg
@@ -69,9 +69,16 @@ def _check_approver_policy(
 class PostgresHitlRepository:
     """Async PostgreSQL implementation of HitlRepositoryPort using SELECT ... FOR UPDATE."""
 
-    def __init__(self, *, pool: HotSwappableAsyncpgPool, clock: ClockPort) -> None:
+    def __init__(
+        self,
+        *,
+        pool: HotSwappableAsyncpgPool,
+        clock: ClockPort,
+        executing_timeout_seconds: int = 30,
+    ) -> None:
         self._pool = pool
         self._clock = clock
+        self._executing_timeout = timedelta(seconds=executing_timeout_seconds)
 
     async def create_or_get_pending(
         self,
@@ -125,7 +132,10 @@ class PostgresHitlRepository:
                             now,
                             expires_at,
                         )
-                        assert inserted is not None
+                        if inserted is None:
+                            raise RuntimeError(
+                                "PostgreSQL INSERT RETURNING returned no row for hitl_approvals"
+                            )
                         return _row_to_hitl(inserted)
                 except asyncpg.UniqueViolationError:
                     winner = await conn.fetchrow(
@@ -165,6 +175,7 @@ class PostgresHitlRepository:
                 "ORDER BY created_at DESC, approval_id ASC",
                 now,
                 exclude_requester_sub,
+                idempotent=True,
             )
         else:
             rows = await self._pool.fetch(
@@ -173,6 +184,7 @@ class PostgresHitlRepository:
                 "ORDER BY created_at DESC, approval_id ASC",
                 now,
                 approver_sub,
+                idempotent=True,
             )
         return [_row_to_hitl(r) for r in rows]
 
@@ -244,13 +256,15 @@ class PostgresHitlRepository:
                 approver_sub,
                 now,
             )
-            assert updated is not None
+            if updated is None:
+                raise RuntimeError("PostgreSQL UPDATE RETURNING returned no row for hitl_approvals")
             return _row_to_hitl(updated), None
 
         record, err = await self._pool.run_in_transaction(_tx)
         if err is not None:
             raise err
-        assert record is not None
+        if record is None:
+            raise RuntimeError("HITL decision transaction returned neither record nor error")
         return record
 
     async def approve(
@@ -316,6 +330,24 @@ class PostgresHitlRepository:
                     public_message="Approval request has expired.",
                 )
 
+            if (
+                status == HitlStatus.EXECUTING
+                and row["executed_at"] is not None
+                and (now - row["executed_at"]) > self._executing_timeout
+            ):
+                await conn.execute(
+                    "UPDATE hitl_approvals SET status = 'FAILED', executed_at = $2 "
+                    "WHERE approval_id = $1",
+                    approval_id,
+                    now,
+                )
+                return None, ConflictError(
+                    f"HITL approval {approval_id!r} execution timed out and was marked FAILED",
+                    code="HITL_INVALID_STATE",
+                    public_message="Approval request is in state FAILED, expected APPROVED.",
+                    details={"status": HitlStatus.FAILED.value},
+                )
+
             if status != HitlStatus.APPROVED:
                 return None, ConflictError(
                     f"HITL approval {approval_id!r} is in state {status.value}",
@@ -330,13 +362,15 @@ class PostgresHitlRepository:
                 approval_id,
                 now,
             )
-            assert updated is not None
+            if updated is None:
+                raise RuntimeError("PostgreSQL UPDATE RETURNING returned no row for hitl_approvals")
             return _row_to_hitl(updated), None
 
         record, err = await self._pool.run_in_transaction(_tx)
         if err is not None:
             raise err
-        assert record is not None
+        if record is None:
+            raise RuntimeError("HITL claim transaction returned neither record nor error")
         return record
 
     async def mark_executed(self, approval_id: str, now: datetime) -> None:
@@ -364,8 +398,9 @@ class PostgresHitlRepository:
 class InMemoryHitlRepository:
     """Asyncio-locked in-memory HitlRepositoryPort for deterministic Tier 1 unit tests."""
 
-    def __init__(self, *, clock: ClockPort) -> None:
+    def __init__(self, *, clock: ClockPort, executing_timeout_seconds: int = 30) -> None:
         self._clock = clock
+        self._executing_timeout = timedelta(seconds=executing_timeout_seconds)
         self._lock = asyncio.Lock()
         self._rows: dict[str, HitlApprovalRecord] = {}
 
@@ -545,6 +580,21 @@ class InMemoryHitlRepository:
                     f"HITL approval {approval_id!r} has expired",
                     code="HITL_EXPIRED",
                     public_message="Approval request has expired.",
+                )
+
+            if (
+                rec.status == HitlStatus.EXECUTING
+                and rec.executed_at is not None
+                and (now - rec.executed_at) > self._executing_timeout
+            ):
+                self._rows[approval_id] = rec.model_copy(
+                    update={"status": HitlStatus.FAILED, "executed_at": now}
+                )
+                raise ConflictError(
+                    f"HITL approval {approval_id!r} execution timed out and was marked FAILED",
+                    code="HITL_INVALID_STATE",
+                    public_message="Approval request is in state FAILED, expected APPROVED.",
+                    details={"status": HitlStatus.FAILED.value},
                 )
 
             if rec.status != HitlStatus.APPROVED:

@@ -93,8 +93,8 @@ def create_app(
         if owns_mcp:
             state.mcp_client = GatewayMcpClient(resolved_cfg)
 
-        assert state.idp is not None
-        assert state.mcp_client is not None
+        if state.idp is None or state.mcp_client is None:
+            raise RuntimeError("ai-agent startup failed: IdP and MCP client must be initialized")
         token_cache = TokenExchangeCache.from_config(resolved_cfg, clock=resolved_clock)
         state.orchestrator = AgentOrchestrator(
             cfg=resolved_cfg,

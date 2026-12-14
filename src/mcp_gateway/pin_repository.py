@@ -80,6 +80,7 @@ class PostgresToolPinRepository:
             "FROM tool_pins WHERE server_id = $1 AND tool_name = $2",
             server_id,
             tool_name,
+            idempotent=True,
         )
         if row is None:
             return None
@@ -114,23 +115,35 @@ class PostgresToolPinRepository:
             idempotent=True,
         )
 
-    async def seed_or_sync(self, authoritative_pins: Sequence[ToolPinRecord]) -> None:
-        """Sync baseline pins on boot without clearing QUARANTINED; prune stale pins."""
+    async def _upsert_and_prune(
+        self,
+        authoritative_pins: Sequence[ToolPinRecord],
+        *,
+        reset_status: bool,
+    ) -> None:
         sids = [pin.server_id for pin in authoritative_pins]
         tids = [pin.tool_name for pin in authoritative_pins]
+        conflict_update = (
+            "SET sha256_digest = EXCLUDED.sha256_digest, status = EXCLUDED.status"
+            if reset_status
+            else "SET sha256_digest = EXCLUDED.sha256_digest"
+        )
+        upsert_sql = (
+            "INSERT INTO tool_pins (server_id, tool_name, sha256_digest, status) "
+            "VALUES ($1, $2, $3, $4) "
+            f"ON CONFLICT (server_id, tool_name) DO UPDATE {conflict_update}"
+        )
 
         async def _tx(conn: asyncpg.Connection) -> None:
             await conn.execute("LOCK TABLE tool_pins IN SHARE ROW EXCLUSIVE MODE")
             for pin in authoritative_pins:
+                status_val = ToolPinStatus.PINNED.value if reset_status else pin.status.value
                 await conn.execute(
-                    "INSERT INTO tool_pins (server_id, tool_name, sha256_digest, status) "
-                    "VALUES ($1, $2, $3, $4) "
-                    "ON CONFLICT (server_id, tool_name) DO UPDATE "
-                    "SET sha256_digest = EXCLUDED.sha256_digest",
+                    upsert_sql,
                     pin.server_id,
                     pin.tool_name,
                     pin.sha256_digest,
-                    pin.status.value,
+                    status_val,
                 )
             if authoritative_pins:
                 await conn.execute(
@@ -146,39 +159,14 @@ class PostgresToolPinRepository:
                 await conn.execute("DELETE FROM tool_pins")
 
         await self._pool.run_in_transaction(_tx, idempotent=True)
+
+    async def seed_or_sync(self, authoritative_pins: Sequence[ToolPinRecord]) -> None:
+        """Sync baseline pins on boot without clearing QUARANTINED; prune stale pins."""
+        await self._upsert_and_prune(authoritative_pins, reset_status=False)
 
     async def reset_pins(self, authoritative_pins: Sequence[ToolPinRecord]) -> None:
         """Atomically restore authoritative PINNED baseline (NFR-6 / lab epoch reset)."""
-        sids = [pin.server_id for pin in authoritative_pins]
-        tids = [pin.tool_name for pin in authoritative_pins]
-
-        async def _tx(conn: asyncpg.Connection) -> None:
-            await conn.execute("LOCK TABLE tool_pins IN SHARE ROW EXCLUSIVE MODE")
-            for pin in authoritative_pins:
-                await conn.execute(
-                    "INSERT INTO tool_pins (server_id, tool_name, sha256_digest, status) "
-                    "VALUES ($1, $2, $3, $4) "
-                    "ON CONFLICT (server_id, tool_name) DO UPDATE "
-                    "SET sha256_digest = EXCLUDED.sha256_digest, status = EXCLUDED.status",
-                    pin.server_id,
-                    pin.tool_name,
-                    pin.sha256_digest,
-                    ToolPinStatus.PINNED.value,
-                )
-            if authoritative_pins:
-                await conn.execute(
-                    "DELETE FROM tool_pins AS t "
-                    "WHERE NOT EXISTS ("
-                    "SELECT 1 FROM UNNEST($1::text[], $2::text[]) AS a(sid, tid) "
-                    "WHERE a.sid = t.server_id AND a.tid = t.tool_name"
-                    ")",
-                    sids,
-                    tids,
-                )
-            else:
-                await conn.execute("DELETE FROM tool_pins")
-
-        await self._pool.run_in_transaction(_tx, idempotent=True)
+        await self._upsert_and_prune(authoritative_pins, reset_status=True)
 
 
 class InMemoryToolPinRepository:

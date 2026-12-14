@@ -7,7 +7,13 @@ from typing import Any
 import jwt as pyjwt
 
 from src.shared.config import AppConfig
-from src.shared.errors import BadRequestError, DependencyUnavailable, ForbiddenError, ServiceError
+from src.shared.errors import (
+    BadRequestError,
+    DependencyUnavailable,
+    ForbiddenError,
+    ServiceError,
+    TokenInvalid,
+)
 from src.shared.mcp_session import StreamableHttpMcpClient
 from src.shared.schemas import TokenSummary, ToolDescriptor
 
@@ -64,6 +70,18 @@ def extract_token_summary_from_jwt(token: str) -> TokenSummary | None:
     if not azp or not aud_list:
         return None
     return TokenSummary(azp=azp, aud=aud_list, scope=scope_str, exp=exp_int)
+
+
+def require_token_summary_from_jwt(token: str) -> TokenSummary:
+    """Decode JWT claims unverified and require mandatory azp and aud audit metadata."""
+    summary = extract_token_summary_from_jwt(token)
+    if summary is None:
+        raise TokenInvalid(
+            "Exchanged upstream JWT is missing required azp or aud claims",
+            code="TOKEN_INVALID",
+            public_message="Upstream exchanged token metadata is invalid.",
+        )
+    return summary
 
 
 class HttpMcpUpstreamClient:

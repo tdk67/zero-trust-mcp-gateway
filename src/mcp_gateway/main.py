@@ -20,14 +20,13 @@ from starlette.types import Receive, Scope, Send
 from src.mcp_gateway.hitl_routes import build_hitl_router
 from src.mcp_gateway.hitl_service import HitlService
 from src.mcp_gateway.pin_repository import (
-    InMemoryToolPinRepository,
     PostgresToolPinRepository,
     build_authoritative_tool_pins,
     sync_mcp_servers,
 )
 from src.mcp_gateway.policy_registry import PolicyRegistry
 from src.mcp_gateway.proxy import HttpMcpUpstreamClient, McpGatewayProxy
-from src.mcp_gateway.repository import InMemoryHitlRepository, PostgresHitlRepository
+from src.mcp_gateway.repository import PostgresHitlRepository
 from src.mcp_gateway.rules.allowlist import AllowlistRule
 from src.mcp_gateway.rules.hitl import HitlRule
 from src.mcp_gateway.rules.jwt_auth import JwtAuthRule
@@ -272,45 +271,34 @@ def create_app(
 
             if state.gateway_pool is not None:
                 await sync_mcp_servers(state.gateway_pool, resolved_cfg)
-                if state.tool_pin_repo is None:
-                    pg_pins = PostgresToolPinRepository(pool=state.gateway_pool)
-                    await pg_pins.seed_or_sync(build_authoritative_tool_pins(resolved_cfg))
-                    state.tool_pin_repo = pg_pins
-
-            if state.hitl_repo is None:
-                if state.gateway_pool is not None:
-                    state.hitl_repo = PostgresHitlRepository(
-                        pool=state.gateway_pool, clock=resolved_clock
-                    )
-                else:
-                    state.hitl_repo = InMemoryHitlRepository(clock=resolved_clock)
-
-            if state.gateway_reset_cb is None and state.gateway_pool is not None:
-
-                async def _reset_gateway_db() -> None:
-                    assert state.gateway_pool is not None
-                    assert state.hitl_repo is not None
-                    assert state.tool_pin_repo is not None
-                    await state.gateway_pool.execute("DELETE FROM rate_limit_counters", idempotent=True)
-                    await state.hitl_repo.clear_all()
-                    await state.tool_pin_repo.reset_pins(
-                        build_authoritative_tool_pins(resolved_cfg)
-                    )
-
-                state.gateway_reset_cb = _reset_gateway_db
-
-        if state.hitl_repo is None:
-            if state.gateway_pool is not None:
-                state.hitl_repo = PostgresHitlRepository(
-                    pool=state.gateway_pool, clock=resolved_clock
-                )
-            else:
-                state.hitl_repo = InMemoryHitlRepository(clock=resolved_clock)
 
         if state.tool_pin_repo is None:
-            state.tool_pin_repo = InMemoryToolPinRepository(
-                initial_pins=build_authoritative_tool_pins(resolved_cfg)
+            if state.gateway_pool is None:
+                raise RuntimeError(
+                    "tool_pin_repo must be configured when gateway_pool is not initialized"
+                )
+            pg_pins = PostgresToolPinRepository(pool=state.gateway_pool)
+            await pg_pins.seed_or_sync(build_authoritative_tool_pins(resolved_cfg))
+            state.tool_pin_repo = pg_pins
+
+        if state.hitl_repo is None:
+            if state.gateway_pool is None:
+                raise RuntimeError(
+                    "hitl_repo must be configured when gateway_pool is not initialized"
+                )
+            state.hitl_repo = PostgresHitlRepository(
+                pool=state.gateway_pool,
+                clock=resolved_clock,
+                executing_timeout_seconds=resolved_cfg.hitl.executing_timeout_seconds,
             )
+
+        if state.gateway_reset_cb is None and state.gateway_pool is not None:
+            gateway_pool = state.gateway_pool
+
+            async def _reset_gateway_db() -> None:
+                await gateway_pool.execute("DELETE FROM rate_limit_counters", idempotent=True)
+
+            state.gateway_reset_cb = _reset_gateway_db
 
         if owns_upstream:
             state.upstream = HttpMcpUpstreamClient(resolved_cfg)
@@ -343,8 +331,10 @@ def create_app(
                 principal, descs, resolved_cfg
             )
 
-        assert state.idp is not None
-        assert state.upstream is not None
+        if state.idp is None or state.upstream is None:
+            raise RuntimeError(
+                "mcp-gateway requires both idp and upstream dependencies to be initialized"
+            )
         token_cache = TokenExchangeCache.from_config(resolved_cfg, clock=resolved_clock)
         state.proxy = McpGatewayProxy(
             cfg=resolved_cfg,

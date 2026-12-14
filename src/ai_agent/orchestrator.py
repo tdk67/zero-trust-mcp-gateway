@@ -68,7 +68,8 @@ class AgentOrchestrator:
         agent_cid = self._cfg.oidc.client_ids.ai_agent
         gw_cid = self._cfg.oidc.client_ids.mcp_gateway
         agent_cfg = self._cfg.oidc.clients[agent_cid]
-        assert isinstance(agent_cfg, ConfidentialOidcClientConfig)
+        if not isinstance(agent_cfg, ConfidentialOidcClientConfig):
+            raise RuntimeError(f"Expected confidential client config for {agent_cid!r}")
         allowed_by_client = {
             s for s in agent_cfg.optional_scopes if not s.startswith("aud-")
         }

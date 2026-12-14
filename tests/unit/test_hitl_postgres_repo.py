@@ -12,7 +12,7 @@ import asyncpg
 import pytest
 
 from src.mcp_gateway.repository import PostgresHitlRepository
-from src.shared.errors import ForbiddenError, NotFoundError
+from src.shared.errors import ConflictError, ForbiddenError, NotFoundError
 from src.shared.jcs import (
     compute_hitl_params_hash,
     compute_tool_pin_digest,
@@ -199,6 +199,9 @@ def test_postgres_hitl_repository_all_methods_sql_for_update_and_race_dedup() ->
             self.queries.append((query, args))
             if "SET status = 'EXPIRED'" in query and args[0] in self.rows:
                 self.rows[args[0]]["status"] = "EXPIRED"
+            elif "SET status = 'FAILED'" in query and args[0] in self.rows:
+                self.rows[args[0]]["status"] = "FAILED"
+                self.rows[args[0]]["executed_at"] = args[1]
             return "UPDATE 1"
 
     class _FakePool:
@@ -228,8 +231,10 @@ def test_postgres_hitl_repository_all_methods_sql_for_update_and_race_dedup() ->
                     self.conn.rows[args[0]]["executed_at"] = args[1]
             return "UPDATE 1"
 
-        async def fetch(self, query: str, *args: Any) -> list[Mapping[str, Any]]:
-            self.fetched.append((query, args))
+        async def fetch(
+            self, query: str, *args: Any, idempotent: bool = False
+        ) -> list[Mapping[str, Any]]:
+            self.fetched.append((query, (*args, idempotent)))
             now_arg, sub_arg = args[0], args[1]
             exclude = "human_sub != $2" in query
             return [
@@ -304,6 +309,21 @@ def test_postgres_hitl_repository_all_methods_sql_for_update_and_race_dedup() ->
     assert conn.rows["hitl-pg-exp"]["status"] == "EXPIRED"
     assert conn.tx_events == ["enter", "commit"]
 
-    # 7. clear_all empties table
+    # 7. Stale EXECUTING row past executing_timeout_seconds is reaped to FAILED
+    conn.rows["hitl-stale"] = _make_row("hitl-stale", status="EXECUTING")
+    conn.rows["hitl-stale"]["executed_at"] = clock.now()
+    stale_repo = PostgresHitlRepository(
+        pool=pool, clock=clock, executing_timeout_seconds=10  # type: ignore[arg-type]
+    )
+    clock.advance(11.0)
+    with pytest.raises(ConflictError) as exc_stale:
+        asyncio.run(
+            stale_repo.claim_for_execution("hitl-stale", "bob-sub", "sid-1", "ai-agent", clock.now())
+        )
+    assert exc_stale.value.code == "HITL_INVALID_STATE"
+    assert exc_stale.value.details == {"status": "FAILED"}
+    assert conn.rows["hitl-stale"]["status"] == "FAILED"
+
+    # 8. clear_all empties table
     asyncio.run(repo.clear_all())
     assert conn.rows == {}

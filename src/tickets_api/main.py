@@ -129,10 +129,13 @@ def create_app(
             if state.hmac_key_provider is None:
                 state.hmac_key_provider = LazyHmacKeyProvider(lambda: bao)
 
-        assert state.repo is not None
-        assert state.audit is not None
-        assert state.secrets is not None
-        assert state.hmac_key_provider is not None
+        if (
+            state.repo is None
+            or state.audit is None
+            or state.secrets is None
+            or state.hmac_key_provider is None
+        ):
+            raise RuntimeError("tickets-api startup failed: required dependencies missing")
 
         state.service = TicketService(
             cfg=resolved_cfg,

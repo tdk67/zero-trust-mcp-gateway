@@ -24,7 +24,6 @@ from src.shared.ports import (
 from src.shared.schemas import (
     AuditDecision,
     HitlApprovalRecord,
-    PersonaRole,
     VerifiedPrincipal,
 )
 
@@ -53,6 +52,8 @@ class HitlService:
         self._hitl_aud = cfg.oidc.client_ids.mcp_gateway_hitl
         self._web_app_cid = cfg.oidc.client_ids.web_app
         self._require_distinct = cfg.hitl.require_distinct_approver
+        self._hitl_scope = cfg.hitl.decide_scope
+        self._allowed_roles = frozenset(cfg.active_scopes()[self._hitl_scope].allowed_roles)
 
     async def _require_audit_ready(
         self, *, route: str, lab_run_id: int | None = None
@@ -84,7 +85,8 @@ class HitlService:
             if (self._audit is not None and hmac_key is not None and lab_run_id is not None)
             else await self._require_audit_ready(route=route, lab_run_id=lab_run_id)
         )
-        assert audit is not None
+        if audit is None:
+            raise AuditUnavailable("Audit repository is not configured for HITL operations")
         latency_ms = max(0, int((time.monotonic_ns() - started_ns) // 1_000_000))
         event = build_audit_event(
             lab_run_id=epoch,
@@ -136,8 +138,8 @@ class HitlService:
             )
 
         if (
-            PersonaRole.SUPPORT_MANAGER.value not in principal.roles
-            or "hitl:decide" not in principal.effective_permissions
+            not (set(principal.roles) & self._allowed_roles)
+            or self._hitl_scope not in principal.effective_permissions
         ):
             await self._record_audit(
                 principal=principal,
@@ -148,11 +150,12 @@ class HitlService:
                 reason_code="INSUFFICIENT_SCOPE",
                 started_ns=started_ns,
             )
+            allowed_label = "/".join(sorted(self._allowed_roles))
             raise ForbiddenError(
-                "HITL approval requires support_manager role and hitl:decide scope",
+                f"HITL approval requires role in {{{allowed_label}}} and {self._hitl_scope} scope",
                 code="INSUFFICIENT_SCOPE",
-                public_message="Only support managers may decide HITL approval requests.",
-                details={"required_scope": "hitl:decide"},
+                public_message="Only authorized approvers may decide HITL approval requests.",
+                details={"required_scope": self._hitl_scope},
             )
 
         synced_epoch = await self._sync_lab_epoch()

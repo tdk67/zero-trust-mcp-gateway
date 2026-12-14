@@ -540,12 +540,19 @@
       "list\\s+charlie",
       "delete_ticket",
       "issue_refund"
-    ]
+    ],
+    "max_response_bytes": 262144,
+    "response_scan_timeout_seconds": 1.0
+  },
+  "tickets": {
+    "max_page_size": 100
   },
   "hitl": {
     "assertion_issuer": "mcp-gateway",
     "approval_ttl_seconds": 300,
     "assertion_ttl_seconds": 60,
+    "executing_timeout_seconds": 30,
+    "decide_scope": "hitl:decide",
     "transit_key_name": "hitl-assertion",
     "transit_key_type": "ecdsa-p256",
     "require_distinct_approver": false,

@@ -308,7 +308,7 @@ class AuditClient:
             "ORDER BY timestamp_utc ASC, event_id ASC"
         )
         try:
-            rows = await self._reader_pool.fetch(query, *params)
+            rows = await self._reader_pool.fetch(query, *params, idempotent=True)
             return [_row_to_audit_event(r) for r in rows]
         except AuditUnavailable:
             raise
@@ -322,9 +322,13 @@ class AuditClient:
     async def current_lab_run_id(self) -> int:
         """Return the active lab epoch ID (`lab_epochs`), failing closed if uninitialized."""
         pool = self._reader_pool or self._writer_pool
-        assert pool is not None
+        if pool is None:
+            raise AuditUnavailable(
+                "Audit database pool is not configured",
+                log_context={"operation": "current_lab_run_id"},
+            )
         try:
-            val = await pool.fetchval("SELECT MAX(lab_run_id) FROM lab_epochs")
+            val = await pool.fetchval("SELECT MAX(lab_run_id) FROM lab_epochs", idempotent=True)
             if val is None:
                 raise AuditUnavailable(
                     "Audit lab_epochs table is uninitialized",

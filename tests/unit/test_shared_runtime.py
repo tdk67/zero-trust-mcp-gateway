@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import secrets
 import time
@@ -146,10 +147,11 @@ def test_db_pool_splits_pre_send_and_post_send_recovery(
         refresh_calls = 0
         pools = [
             _FakePool(fail_drop=True),  # initial
-            _FakePool(fail_acquire_pw=True),  # refreshed for read-only -> succeeds on 3rd
-            _FakePool(fail_drop=False),
-            _FakePool(fail_drop=True),  # tx acquire fail
-            _FakePool(fail_drop=False),
+            _FakePool(fail_acquire_pw=True),  # refreshed for read-only -> raises InvalidPasswordError
+            _FakePool(fail_drop=True),  # explicit swap for non-idempotent fetchval test
+            _FakePool(fail_drop=False),  # refreshed after non-idempotent ConnectionDoesNotExistError
+            _FakePool(fail_drop=True),  # explicit swap for tx acquire fail
+            _FakePool(fail_drop=False),  # final clean pool after tx failure
         ]
 
         async def _fake_create_pool(**_kwargs: Any) -> Any:
@@ -170,12 +172,17 @@ def test_db_pool_splits_pre_send_and_post_send_recovery(
         pool = HotSwappableAsyncpgPool.from_config(cfg, database="tickets", lease_refresher=_refresh)
         await pool.swap_lease(await _refresh())
 
-        # Read-only fetchval retries on ConnectionDoesNotExistError -> refreshes lease
+        # Explicit idempotent=True read retries on ConnectionDoesNotExistError -> refreshes lease
         with pytest.raises(asyncpg.InvalidPasswordError):
+            await pool.fetchval("SELECT 1", idempotent=True)
+
+        # Default idempotent=False refuses to silently replay failed reads/queries
+        await pool.swap_lease(await _refresh())
+        with pytest.raises(asyncpg.ConnectionDoesNotExistError):
             await pool.fetchval("SELECT 1")
 
-        # Now pool[2] is clean after next swap
-        assert await pool.fetchval("SELECT 1") == 42
+        # Next idempotent read sees refreshed clean pool directly
+        assert await pool.fetchval("SELECT 1", idempotent=True) == 42
 
         # Inject drop pool[3]: non-idempotent run_in_transaction refreshes lease but does NOT re-run fn
         await pool.swap_lease(await _refresh())
@@ -266,5 +273,59 @@ def test_streamable_http_mcp_client_shares_httpx_client_with_isolated_headers() 
             assert "corr-b" in seen_corr_headers
         finally:
             await hc.aclose()
+
+    asyncio.run(_run())
+
+
+def test_token_exchange_cache_failed_future_retrieves_exception() -> None:
+    cfg = load_config(profile="test")
+    clock = FrozenClock(datetime(2026, 12, 13, 0, 0, 0, tzinfo=UTC))
+    cache = TokenExchangeCache(
+        scopes_config=cfg.active_scopes(),
+        safety_margin_seconds=30,
+        clock=clock,
+        max_entries=16,
+    )
+
+    async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        loop_errors: list[dict[str, Any]] = []
+        loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(ctx))
+
+        async def _boom() -> ExchangedToken:
+            await asyncio.sleep(0)
+            raise RuntimeError("idp outage")
+
+        with pytest.raises(RuntimeError, match="idp outage"):
+            await cache.get_or_exchange(
+                sub="alice",
+                sid="sid-1",
+                azp="ai-agent",
+                audience="tickets-mcp-server",
+                scope="tickets:read_own",
+                fetcher=_boom,
+            )
+
+        gc.collect()
+        await asyncio.sleep(0)
+        assert loop_errors == []
+
+        # Key evicted from both cache and inflight so a subsequent healthy call recovers.
+        recovered = await cache.get_or_exchange(
+            sub="alice",
+            sid="sid-1",
+            azp="ai-agent",
+            audience="tickets-mcp-server",
+            scope="tickets:read_own",
+            fetcher=lambda: asyncio.sleep(
+                0,
+                result=ExchangedToken(
+                    access_token="ok-tok",
+                    expires_at=clock.now() + timedelta(seconds=120),
+                    scope="tickets:read_own",
+                ),
+            ),
+        )
+        assert recovered.access_token == "ok-tok"
 
     asyncio.run(_run())

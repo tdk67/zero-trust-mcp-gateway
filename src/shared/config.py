@@ -179,12 +179,20 @@ class McpGatewayConfig(_StrictModel):
     pii_scan_fields: list[NonEmptyStr] = Field(min_length=1)
     pii_patterns: PiiPatternsConfig
     injection_marker_patterns: list[NonEmptyStr]
+    max_response_bytes: int = Field(ge=1024, le=10485760)
+    response_scan_timeout_seconds: float = Field(gt=0.0, le=30.0)
+
+
+class TicketsConfig(_StrictModel):
+    max_page_size: int = Field(ge=1, le=1000)
 
 
 class HitlConfig(_StrictModel):
     assertion_issuer: NonEmptyStr
     approval_ttl_seconds: int = Field(ge=1, le=300)
     assertion_ttl_seconds: int = Field(ge=1, le=300)
+    executing_timeout_seconds: int = Field(ge=1, le=300)
+    decide_scope: NonEmptyStr
     transit_key_name: NonEmptyStr
     transit_key_type: Literal["ecdsa-p256", "ed25519"]
     require_distinct_approver: bool
@@ -279,6 +287,7 @@ class AppConfig(_StrictModel):
     oidc: OidcConfig
     apisix: ApisixConfig
     mcp_gateway: McpGatewayConfig
+    tickets: TicketsConfig
     hitl: HitlConfig
     rate_limits: RateLimitsConfig
     session: SessionConfig
@@ -572,45 +581,64 @@ class AppConfig(_StrictModel):
                         f"Non-lab APISIX route {route.id!r} references lab-only scope {sname!r}"
                     )
 
+        if self.hitl.decide_scope not in valid_scopes:
+            raise ValueError(
+                f"hitl.decide_scope references undeclared scope {self.hitl.decide_scope!r}"
+            )
+
         # ADR-1 per-client ceiling & hop reachability invariants
-        for req_client in ("web-app", "ai-agent", "mcp-gateway", "tickets-mcp-server"):
+        cids = self.oidc.client_ids
+        for req_client in (
+            cids.web_app,
+            cids.ai_agent,
+            cids.mcp_gateway,
+            cids.tickets_mcp_server,
+        ):
             if req_client not in client_all_scopes:
                 raise ValueError(f"Missing required OIDC client {req_client!r}")
 
-        forbidden_agent = client_all_scopes["ai-agent"] & {
+        forbidden_agent = client_all_scopes[cids.ai_agent] & {
             "tickets:refund",
             "tickets:delete",
-            "hitl:decide",
+            self.hitl.decide_scope,
         }
         if forbidden_agent:
-            raise ValueError(f"ai-agent must never hold privileged scopes: {sorted(forbidden_agent)}")
+            raise ValueError(
+                f"{cids.ai_agent} must never hold privileged scopes: {sorted(forbidden_agent)}"
+            )
 
         delete_holders = {
             cid for cid, scs in client_all_scopes.items() if "tickets:delete" in scs
         }
-        if delete_holders != {"web-app"}:
-            raise ValueError(f"tickets:delete must be held only by web-app, got {sorted(delete_holders)}")
+        if delete_holders != {cids.web_app}:
+            raise ValueError(
+                f"tickets:delete must be held only by {cids.web_app}, got {sorted(delete_holders)}"
+            )
 
         refund_holders = {
             cid for cid, scs in client_all_scopes.items() if "tickets:refund" in scs
         }
-        expected_refund_holders = {"web-app", "mcp-gateway", "tickets-mcp-server"}
+        expected_refund_holders = {
+            cids.web_app,
+            cids.mcp_gateway,
+            cids.tickets_mcp_server,
+        }
         if refund_holders != expected_refund_holders:
             raise ValueError(
                 f"tickets:refund holders must be {sorted(expected_refund_holders)}, got {sorted(refund_holders)}"
             )
 
         required_aud_edges = {
-            "web-app": {
-                "aud-web-app",
-                "aud-tickets-api",
-                "aud-mcp-gateway-hitl",
-                "aud-mcp-gateway-telemetry",
-                "aud-ai-agent",
+            cids.web_app: {
+                f"aud-{cids.web_app}",
+                f"aud-{cids.tickets_api}",
+                f"aud-{cids.mcp_gateway_hitl}",
+                f"aud-{cids.mcp_gateway_telemetry}",
+                f"aud-{cids.ai_agent}",
             },
-            "ai-agent": {"aud-mcp-gateway"},
-            "mcp-gateway": {"aud-tickets-mcp-server"},
-            "tickets-mcp-server": {"aud-tickets-api"},
+            cids.ai_agent: {f"aud-{cids.mcp_gateway}"},
+            cids.mcp_gateway: {f"aud-{cids.tickets_mcp_server}"},
+            cids.tickets_mcp_server: {f"aud-{cids.tickets_api}"},
         }
         for cid, needed in required_aud_edges.items():
             missing = needed - client_all_scopes[cid]

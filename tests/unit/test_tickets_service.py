@@ -63,18 +63,24 @@ class _InMemoryTicketRepo:
         self._consumed_jtis: set[str] = set()
         self._seq = 100
 
-    async def list_by_owner(self, owner_sub: str) -> list[TicketRecord]:
-        return sorted(
+    async def list_by_owner(
+        self, owner_sub: str, *, limit: int | None = None, offset: int = 0
+    ) -> list[TicketRecord]:
+        items = sorted(
             [t for t in self._tickets.values() if t.owner_sub == owner_sub],
             key=lambda t: t.created_at,
             reverse=True,
-        )
+        )[offset:]
+        return items[:limit] if limit is not None else items
 
-    async def list_all(self, status: str | None = None) -> list[TicketRecord]:
+    async def list_all(
+        self, status: str | None = None, *, limit: int | None = None, offset: int = 0
+    ) -> list[TicketRecord]:
         items = list(self._tickets.values())
         if status is not None:
             items = [t for t in items if t.status.value == status]
-        return sorted(items, key=lambda t: t.created_at, reverse=True)
+        sliced = sorted(items, key=lambda t: t.created_at, reverse=True)[offset:]
+        return sliced[:limit] if limit is not None else sliced
 
     async def get_by_id(self, ticket_id: str) -> TicketRecord | None:
         return self._tickets.get(ticket_id)
@@ -442,6 +448,30 @@ def test_tickets_list_all_and_get_idor_enforcement(
         assert r.status_code == expected_status
 
 
+@pytest.mark.parametrize(
+    ("path", "tok", "expected_status", "expected_code"),
+    [
+        ("/api/v1/tickets/mine?limit=1&offset=1", "alice-tok", 200, None),
+        ("/api/v1/tickets?limit=2&offset=0", "diana-tok", 200, None),
+        ("/api/v1/tickets/mine?limit=0", "alice-tok", 400, "INVALID_PAGINATION"),
+        ("/api/v1/tickets?limit=101", "diana-tok", 400, "INVALID_PAGINATION"),
+        ("/api/v1/tickets?offset=-1", "diana-tok", 400, "INVALID_PAGINATION"),
+    ],
+)
+def test_tickets_pagination_bounds_and_validation(
+    path: str, tok: str, expected_status: int, expected_code: str | None
+) -> None:
+    app, *_ = _make_ticket_harness()
+    with TestClient(app) as client:
+        r = client.get(path, headers={"Authorization": f"Bearer {tok}"})
+        assert r.status_code == expected_status
+        if expected_status == 200:
+            limit_val = 1 if "mine" in path else 2
+            assert len(r.json()["tickets"]) <= limit_val
+        else:
+            assert r.json()["error_code"] == expected_code
+
+
 def test_tickets_triage_rbac_and_status_transition() -> None:
     app, _repo, audit, *_ = _make_ticket_harness()
     triage_body = {
@@ -665,7 +695,9 @@ def test_hot_swappable_pool_max_lifetime_and_revocation_recovery(
             self.fail_first = fail_first
             self.closed = False
 
-        async def fetchval(self, _q: str, *_args: Any) -> Any:
+        async def fetchval(
+            self, _q: str, *_args: Any, **_kwargs: Any
+        ) -> Any:
             if self.fail_first:
                 raise asyncpg.AdminShutdownError("terminating connection due to administrator command")
             return self.name
@@ -708,7 +740,7 @@ def test_hot_swappable_pool_max_lifetime_and_revocation_recovery(
         assert created_calls[0]["max_inactive_connection_lifetime"] == 120.0
 
         # Query hits AdminShutdownError on lease-1 -> triggers lease-2 hot-swap and succeeds
-        res = await pool.fetchval("SELECT 1")
+        res = await pool.fetchval("SELECT 1", idempotent=True)
         assert res == "lease-2"
         assert refresh_count == 2
         await pool.close()

@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.mcp_gateway.main import create_app
+from src.mcp_gateway.pin_repository import InMemoryToolPinRepository, build_authoritative_tool_pins
 from src.mcp_gateway.repository import InMemoryHitlRepository
 from src.shared.config import AppConfig, load_config
 from src.shared.errors import (
@@ -32,6 +33,7 @@ from src.shared.schemas import (
     VerifiedPrincipal,
 )
 from tests.support.clocks import FrozenClock
+from tests.support.fake_jwt import make_unsigned_jwt
 
 
 class _FakeIdp:
@@ -60,9 +62,11 @@ class _FakeIdp:
         scope: str,
         requested_token_type: RequestedTokenType,
     ) -> ExchangedToken:
-        del subject_token, audience, requested_token_type
+        del subject_token, requested_token_type
         return ExchangedToken(
-            access_token="tok-g",
+            access_token=make_unsigned_jwt(
+                {"azp": "mcp-gateway", "aud": audience, "scope": scope, "exp": 1900000000}
+            ),
             expires_at=datetime(2026, 12, 12, 12, 5, 0, tzinfo=UTC),
             scope=scope,
         )
@@ -213,6 +217,7 @@ def test_hitl_routes_enforce_auth_pre_epoch_guard_audit_and_correlation_id() -> 
         hmac_key_provider=lambda: asyncio.sleep(0, result=b"h" * 32),
         gateway_reset_cb=_reset_cb,
         hitl_repo=repo,
+        tool_pin_repo=InMemoryToolPinRepository(initial_pins=build_authoritative_tool_pins(cfg)),
     )
 
     with TestClient(app) as client:
@@ -342,6 +347,7 @@ def test_pending_dedup_boundary_reject_and_lazy_expiry_via_clockport() -> None:
         audit=audit,
         hmac_key_provider=lambda: asyncio.sleep(0, result=b"h" * 32),
         hitl_repo=repo,
+        tool_pin_repo=InMemoryToolPinRepository(initial_pins=build_authoritative_tool_pins(cfg)),
     )
     with TestClient(app) as client:
         # At exact boundary now == expires_at, list_pending still returns p1 consistently
@@ -423,6 +429,7 @@ def test_fail_closed_audit_and_dependency_unavailable_propagation() -> None:
         audit=_InMemoryAudit(),
         hmac_key_provider=None,
         hitl_repo=repo_no_audit,
+        tool_pin_repo=InMemoryToolPinRepository(initial_pins=build_authoritative_tool_pins(cfg)),
     )
     with TestClient(app_no_audit) as client:
         r = client.get("/api/v1/hitl/pending", headers={"Authorization": "Bearer bob-hitl"})
@@ -456,6 +463,7 @@ def test_fail_closed_audit_and_dependency_unavailable_propagation() -> None:
         audit=audit,
         hmac_key_provider=lambda: asyncio.sleep(0, result=b"h" * 32),
         hitl_repo=_FailingRepo(clock=clock),
+        tool_pin_repo=InMemoryToolPinRepository(initial_pins=build_authoritative_tool_pins(cfg)),
     )
     with TestClient(app_fail_repo) as client:
         r = client.post(
@@ -487,6 +495,7 @@ def test_require_distinct_approver_and_execution_lifecycle_concurrency() -> None
         audit=_InMemoryAudit(),
         hmac_key_provider=lambda: asyncio.sleep(0, result=b"h" * 32),
         hitl_repo=repo,
+        tool_pin_repo=InMemoryToolPinRepository(initial_pins=build_authoritative_tool_pins(cfg)),
     )
     with TestClient(app) as client:
         assert (
@@ -588,3 +597,21 @@ def test_require_distinct_approver_and_execution_lifecycle_concurrency() -> None
     assert exc_exp.value.code == "HITL_EXPIRED"
     snap_exp = repo.get_snapshot(p_bind.approval_id)
     assert snap_exp is not None and snap_exp.status == HitlStatus.EXPIRED
+
+
+def test_in_memory_hitl_repo_stale_executing_reap() -> None:
+    clock = FrozenClock(datetime(2026, 12, 12, 12, 0, 0, tzinfo=UTC))
+    repo = InMemoryHitlRepository(clock=clock, executing_timeout_seconds=10)
+    pending = _create_pending(repo, clock, sub="bob-sub", ticket_id="T-009", ttl_seconds=60)
+    asyncio.run(repo.approve(pending.approval_id, "bob2-sub", clock.now(), True))
+    asyncio.run(repo.claim_for_execution(pending.approval_id, "bob-sub", "sid-bob-1", "ai-agent", clock.now()))
+
+    clock.advance(11.0)
+    with pytest.raises(ConflictError) as exc_stale:
+        asyncio.run(
+            repo.claim_for_execution(pending.approval_id, "bob-sub", "sid-bob-1", "ai-agent", clock.now())
+        )
+    assert exc_stale.value.code == "HITL_INVALID_STATE"
+    assert exc_stale.value.details == {"status": "FAILED"}
+    snap = repo.get_snapshot(pending.approval_id)
+    assert snap is not None and snap.status == HitlStatus.FAILED

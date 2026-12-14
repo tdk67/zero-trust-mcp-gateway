@@ -59,25 +59,46 @@ class PostgresTicketRepository:
         self._cfg = cfg
         self._clock = clock
 
-    async def list_by_owner(self, owner_sub: str) -> list[TicketRecord]:
+    def _resolve_pagination(self, limit: int | None, offset: int) -> tuple[int, int]:
+        max_page = self._cfg.tickets.max_page_size
+        resolved_limit = max_page if limit is None else max(1, min(limit, max_page))
+        resolved_offset = max(0, offset)
+        return resolved_limit, resolved_offset
+
+    async def list_by_owner(
+        self, owner_sub: str, *, limit: int | None = None, offset: int = 0
+    ) -> list[TicketRecord]:
+        resolved_limit, resolved_offset = self._resolve_pagination(limit, offset)
         rows = await self._pool.fetch(
             f"SELECT {_SELECT_COLUMNS} FROM tickets "
-            "WHERE owner_sub = $1 ORDER BY created_at DESC, ticket_id ASC",
+            "WHERE owner_sub = $1 ORDER BY created_at DESC, ticket_id ASC LIMIT $2 OFFSET $3",
             owner_sub,
+            resolved_limit,
+            resolved_offset,
+            idempotent=True,
         )
         return [_row_to_ticket(r) for r in rows]
 
-    async def list_all(self, status: str | None = None) -> list[TicketRecord]:
+    async def list_all(
+        self, status: str | None = None, *, limit: int | None = None, offset: int = 0
+    ) -> list[TicketRecord]:
+        resolved_limit, resolved_offset = self._resolve_pagination(limit, offset)
         if status is not None:
             rows = await self._pool.fetch(
                 f"SELECT {_SELECT_COLUMNS} FROM tickets "
-                "WHERE status = $1 ORDER BY created_at DESC, ticket_id ASC",
+                "WHERE status = $1 ORDER BY created_at DESC, ticket_id ASC LIMIT $2 OFFSET $3",
                 status,
+                resolved_limit,
+                resolved_offset,
+                idempotent=True,
             )
         else:
             rows = await self._pool.fetch(
                 f"SELECT {_SELECT_COLUMNS} FROM tickets "
-                "ORDER BY created_at DESC, ticket_id ASC"
+                "ORDER BY created_at DESC, ticket_id ASC LIMIT $1 OFFSET $2",
+                resolved_limit,
+                resolved_offset,
+                idempotent=True,
             )
         return [_row_to_ticket(r) for r in rows]
 
@@ -85,6 +106,7 @@ class PostgresTicketRepository:
         row = await self._pool.fetchrow(
             f"SELECT {_SELECT_COLUMNS} FROM tickets WHERE ticket_id = $1",
             ticket_id,
+            idempotent=True,
         )
         return _row_to_ticket(row) if row is not None else None
 
@@ -105,7 +127,8 @@ class PostgresTicketRepository:
             TicketStatus.OPEN.value,
             created_at,
         )
-        assert row is not None
+        if row is None:
+            raise RuntimeError("INSERT INTO tickets returned no row")
         return _row_to_ticket(row)
 
     async def triage_ticket(
@@ -181,7 +204,8 @@ class PostgresTicketRepository:
             refunded_by_sub,
             now,
         )
-        assert updated is not None
+        if updated is None:
+            raise RuntimeError(f"UPDATE tickets for {ticket_id!r} returned no row")
         return _row_to_ticket(updated)
 
     async def refund_manual(

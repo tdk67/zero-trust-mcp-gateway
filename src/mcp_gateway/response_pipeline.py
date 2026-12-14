@@ -25,6 +25,7 @@ _LOGGER = logging.getLogger(__name__)
 async def apply_response_policy(
     *,
     policy: GatewayPolicyPort | None,
+    max_response_bytes: int | None = None,
     correlation_id: str,
     server_id: str,
     tool_name: str,
@@ -33,7 +34,16 @@ async def apply_response_policy(
     descriptor: ToolDescriptor | None,
     raw_result: dict[str, Any],
 ) -> tuple[dict[str, Any], list[str], int, PolicyDecision | None]:
-    """Run response rules safely; capture unexpected exceptions and policy denials fail-closed."""
+    """Run response rules safely; enforce byte cap, catch exceptions, and handle denials."""
+    if max_response_bytes is not None:
+        payload_bytes = len(json.dumps(raw_result, ensure_ascii=False).encode("utf-8"))
+        if payload_bytes > max_response_bytes:
+            raise DependencyUnavailable(
+                f"Upstream response size {payload_bytes} exceeds max_response_bytes ({max_response_bytes})",
+                code="RESPONSE_TOO_LARGE",
+                public_message="Tool response exceeded allowed size limit.",
+            )
+
     if policy is None:
         return raw_result, [], 0, None
 
@@ -123,6 +133,7 @@ async def execute_standard_tool_call(
     """Execute standard (non-HITL) Hop 2 call, run response policy fail-closed, and audit."""
     try:
         token_g = await exchange_hop2()
+        token_g_summary = extract_token_summary(token_g)
     except ServiceError as exc:
         if not isinstance(exc, AuditUnavailable):
             await record_audit(
@@ -132,7 +143,6 @@ async def execute_standard_tool_call(
             )
         raise
 
-    token_g_summary = extract_token_summary(token_g)
     try:
         raw_result = await upstream.call_tool(
             target_server,

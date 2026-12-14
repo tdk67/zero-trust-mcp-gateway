@@ -52,6 +52,8 @@ def build_tickets_router(
     async def list_my_tickets(
         request: Request,
         response: Response,
+        limit: int | None = Query(default=None),
+        offset: int = Query(default=0),
         auth: tuple[VerifiedPrincipal, str] = Depends(_require_principal),
         x_correlation_id: str | None = Header(default=None),
     ) -> dict[str, Any]:
@@ -65,7 +67,7 @@ def build_tickets_router(
             )
         principal, _ = auth
         tickets = await get_service().list_my_tickets(
-            principal=principal, correlation_id=corr_id
+            principal=principal, correlation_id=corr_id, limit=limit, offset=offset
         )
         return {"tickets": [t.model_dump(mode="json") for t in tickets]}
 
@@ -88,6 +90,8 @@ def build_tickets_router(
     async def list_all_tickets(
         response: Response,
         status: Annotated[TicketStatus | None, Query()] = None,
+        limit: int | None = Query(default=None),
+        offset: int = Query(default=0),
         auth: tuple[VerifiedPrincipal, str] = Depends(_require_principal),
         x_correlation_id: str | None = Header(default=None),
     ) -> dict[str, Any]:
@@ -95,7 +99,11 @@ def build_tickets_router(
         response.headers["X-Correlation-Id"] = corr_id
         principal, _ = auth
         tickets = await get_service().list_all_tickets(
-            principal=principal, status_filter=status, correlation_id=corr_id
+            principal=principal,
+            status_filter=status,
+            correlation_id=corr_id,
+            limit=limit,
+            offset=offset,
         )
         return {"tickets": [t.model_dump(mode="json") for t in tickets]}
 

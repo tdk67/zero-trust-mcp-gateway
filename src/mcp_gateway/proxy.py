@@ -20,10 +20,10 @@ from src.mcp_gateway.response_pipeline import (
 from src.mcp_gateway.rules.tool_pin import ToolPinRule
 from src.mcp_gateway.upstream_client import (
     HttpMcpUpstreamClient,
-    extract_token_summary_from_jwt,
     parse_namespaced_tool,
+    require_token_summary_from_jwt,
 )
-from src.shared.audit_client import build_audit_event, build_token_summary
+from src.shared.audit_client import build_audit_event
 from src.shared.config import AppConfig, McpServerConfig
 from src.shared.errors import (
     AuditUnavailable,
@@ -121,16 +121,14 @@ class McpGatewayProxy:
                 return current_epoch
             if current_epoch != self._observed_epoch:
                 self._cache.clear()
-                self._descriptor_cache.clear()
+                if self._hitl_repo is not None:
+                    await self._hitl_repo.clear_all()
+                if self._tool_pin_repo is not None:
+                    await self._tool_pin_repo.reset_pins(
+                        build_authoritative_tool_pins(self._cfg)
+                    )
                 if self._gateway_reset_cb is not None:
                     await self._gateway_reset_cb()
-                else:
-                    if self._hitl_repo is not None:
-                        await self._hitl_repo.clear_all()
-                    if self._tool_pin_repo is not None:
-                        await self._tool_pin_repo.reset_pins(
-                            build_authoritative_tool_pins(self._cfg)
-                        )
                 self._descriptor_cache.clear()
                 self._observed_epoch = current_epoch
             return current_epoch
@@ -202,7 +200,8 @@ class McpGatewayProxy:
             if (self._audit is not None and hmac_key is not None and lab_run_id is not None)
             else await self._require_audit_ready(lab_run_id=lab_run_id)
         )
-        assert audit is not None
+        if audit is None:
+            raise AuditUnavailable("Audit repository is not configured for mcp-gateway")
         latency_ms = max(0, int((time.monotonic_ns() - started_ns) // 1_000_000))
         event = build_audit_event(
             lab_run_id=epoch,
@@ -478,6 +477,7 @@ class McpGatewayProxy:
     ) -> tuple[dict[str, Any], list[str], int, Any]:
         return await apply_response_policy(
             policy=self._policy,
+            max_response_bytes=self._cfg.mcp_gateway.max_response_bytes,
             correlation_id=correlation_id,
             server_id=server_id,
             tool_name=tool_name,
@@ -682,9 +682,7 @@ class McpGatewayProxy:
                     server_id=target_server,
                     op_scope=op_scope,
                 ),
-                extract_token_summary=lambda tok: (
-                    extract_token_summary_from_jwt(tok) or build_token_summary(principal)
-                ),
+                extract_token_summary=require_token_summary_from_jwt,
                 ensure_audit_ready=lambda: self._require_audit_ready(lab_run_id=resolved_epoch),
                 record_audit=_audit_call,
                 scan_response=_scan_call_response,
@@ -703,9 +701,7 @@ class McpGatewayProxy:
                     server_id=target_server,
                     op_scope=op_scope,
                 ),
-                extract_token_summary=lambda tok: (
-                    extract_token_summary_from_jwt(tok) or build_token_summary(principal)
-                ),
+                extract_token_summary=require_token_summary_from_jwt,
                 scan_response=_scan_call_response,
                 record_audit=_audit_call,
                 on_http_denial=self._raise_http_decision,

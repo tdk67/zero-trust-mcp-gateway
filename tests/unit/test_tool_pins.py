@@ -37,6 +37,7 @@ from src.shared.schemas import (
 )
 from src.tickets_mcp_server.tools import TicketToolRegistry
 from tests.support.clocks import FrozenClock
+from tests.support.fake_jwt import make_unsigned_jwt
 
 
 class _FakeIdp:
@@ -60,9 +61,11 @@ class _FakeIdp:
         scope: str,
         requested_token_type: RequestedTokenType,
     ) -> ExchangedToken:
-        del subject_token, audience, requested_token_type
+        del subject_token, requested_token_type
         return ExchangedToken(
-            access_token="tok-g",
+            access_token=make_unsigned_jwt(
+                {"azp": "mcp-gateway", "aud": audience, "scope": scope, "exp": 1900000000}
+            ),
             expires_at=datetime(2026, 12, 12, 12, 5, 0, tzinfo=UTC),
             scope=scope,
         )
@@ -210,6 +213,8 @@ def test_prm_metadata_and_namespacing_collision_prevention() -> None:
         upstream=upstream,
         audit=audit,
         hmac_key_provider=lambda: asyncio.sleep(0, result=b"h" * 32),
+        hitl_repo=InMemoryHitlRepository(clock=clock),
+        tool_pin_repo=InMemoryToolPinRepository(initial_pins=build_authoritative_tool_pins(cfg)),
     )
 
     with TestClient(app) as client:
@@ -288,6 +293,7 @@ def test_full_descriptor_rug_pull_non_dos_quarantine_unpinned_and_reset() -> Non
         upstream=upstream,
         audit=audit,
         hmac_key_provider=lambda: asyncio.sleep(0, result=b"h" * 32),
+        hitl_repo=InMemoryHitlRepository(clock=clock),
         tool_pin_repo=pin_repo,
     )
 
@@ -600,7 +606,10 @@ def test_postgres_tool_pin_repository_and_server_sync() -> None:
             del idempotent
             return await fn(_TxConn(self.pins, self.servers, self.queries))
 
-        async def fetchrow(self, _q: str, server_id: str, tool_name: str) -> Mapping[str, Any] | None:
+        async def fetchrow(
+            self, _q: str, server_id: str, tool_name: str, *, idempotent: bool = False
+        ) -> Mapping[str, Any] | None:
+            del idempotent
             row = self.pins.get((server_id, tool_name))
             return dict(row) if row is not None else None
 

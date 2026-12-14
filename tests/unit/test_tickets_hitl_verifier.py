@@ -144,12 +144,18 @@ class _InMemoryTicketRepo:
         }
         self.consumed_jtis: set[str] = set()
 
-    async def list_by_owner(self, owner_sub: str) -> list[TicketRecord]:
-        return [t for t in self.tickets.values() if t.owner_sub == owner_sub]
+    async def list_by_owner(
+        self, owner_sub: str, *, limit: int | None = None, offset: int = 0
+    ) -> list[TicketRecord]:
+        items = [t for t in self.tickets.values() if t.owner_sub == owner_sub][offset:]
+        return items[:limit] if limit is not None else items
 
-    async def list_all(self, status: str | None = None) -> list[TicketRecord]:
+    async def list_all(
+        self, status: str | None = None, *, limit: int | None = None, offset: int = 0
+    ) -> list[TicketRecord]:
         del status
-        return list(self.tickets.values())
+        items = list(self.tickets.values())[offset:]
+        return items[:limit] if limit is not None else items
 
     async def get_by_id(self, ticket_id: str) -> TicketRecord | None:
         return self.tickets.get(ticket_id)

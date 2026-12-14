@@ -1,7 +1,9 @@
-"""Canonical RFC 8785 (JCS-style) JSON serialization and SHA-256 helpers.
+"""Canonical deterministic sorted-key JSON (JCS-style) serialization and SHA-256 helpers.
 
 Single source of truth shared by HITL parameter binding (DESIGN §3.4)
-and full-descriptor MCP tool pinning (DESIGN §4.5).
+and full-descriptor MCP tool pinning (DESIGN §4.5). Uses Python `json.dumps`
+with sorted keys and compact separators (`allow_nan=False`), relying on string/int
+parameters for determinism (see DESIGN §1 ADR-7).
 """
 
 from __future__ import annotations

@@ -388,7 +388,8 @@ def build_bff_router(
         query_params: dict[str, str] | None = None,
     ) -> JSONResponse:
         web_cfg = cfg.oidc.clients[web_app_cid]
-        assert isinstance(web_cfg, ConfidentialOidcClientConfig)
+        if not isinstance(web_cfg, ConfidentialOidcClientConfig):
+            raise RuntimeError(f"Expected confidential client config for {web_app_cid!r}")
         api_aud = cfg.apisix.audience_client_id
         active_scopes = cfg.active_scopes()
         if required_op_scope is not None:
@@ -594,7 +595,8 @@ def build_bff_router(
         session = session_store.get_valid_session(zt_session)
         corr_id = sanitize_correlation_id(x_correlation_id)
         agent_cfg = cfg.oidc.clients[ai_agent_cid]
-        assert isinstance(agent_cfg, ConfidentialOidcClientConfig)
+        if not isinstance(agent_cfg, ConfidentialOidcClientConfig):
+            raise RuntimeError(f"Expected confidential client config for {ai_agent_cid!r}")
         active_scopes = cfg.active_scopes()
         baseline_candidates = [
             s

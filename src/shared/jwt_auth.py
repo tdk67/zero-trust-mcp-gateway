@@ -477,7 +477,11 @@ class JwtAuthAdapter:
     async def _resolve_client_secret(self) -> str:
         if self._client_secret is not None:
             return self._client_secret
-        assert self._client_secret_provider is not None
+        if self._client_secret_provider is None:
+            raise IdpUnavailable(
+                "OIDC client secret provider is not configured",
+                log_context={"client_id": self._client_id},
+            )
         async with self._secret_lock:
             if self._cached_client_secret is None:
                 secret = await self._client_secret_provider()

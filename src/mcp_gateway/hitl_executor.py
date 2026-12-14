@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -16,6 +17,8 @@ from src.shared.schemas import (
     TokenSummary,
     VerifiedPrincipal,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def build_hitl_assertion_claims(
@@ -95,7 +98,11 @@ async def execute_claimed_hitl_call(
                     token_summary_override=token_g_summary,
                 )
             except Exception:
-                pass
+                _LOGGER.exception(
+                    "Failed recording audit event after %s for approval %s",
+                    exc.code,
+                    claimed.approval_id,
+                )
         else:
             await record_audit(
                 decision=AuditDecision.DENY,

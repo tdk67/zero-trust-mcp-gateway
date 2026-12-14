@@ -130,28 +130,49 @@ class TicketService:
                 details={"required_scope": required_scope, "token_azp": principal.azp},
             )
 
+    def _validate_pagination(self, limit: int | None, offset: int) -> int:
+        max_page = self._cfg.tickets.max_page_size
+        if offset < 0:
+            raise BadRequestError(
+                "offset must be >= 0",
+                code="INVALID_PAGINATION",
+                public_message="Pagination offset must be non-negative.",
+            )
+        if limit is not None and (limit < 1 or limit > max_page):
+            raise BadRequestError(
+                f"limit must be between 1 and {max_page}",
+                code="INVALID_PAGINATION",
+                public_message=f"Pagination limit must be between 1 and {max_page}.",
+            )
+        return max_page if limit is None else limit
+
     async def list_my_tickets(
         self,
         *,
         principal: VerifiedPrincipal,
         correlation_id: str,
+        limit: int | None = None,
+        offset: int = 0,
     ) -> list[TicketRecord]:
         started = time.monotonic_ns()
         route = "GET /api/v1/tickets/mine"
+        resolved_limit = self._validate_pagination(limit, offset)
         await self._require_scope(
             principal=principal,
             required_scope="tickets:read_own",
             correlation_id=correlation_id,
             route=route,
-            arguments={},
+            arguments={"limit": resolved_limit, "offset": offset},
             started_ns=started,
         )
-        tickets = await self._repo.list_by_owner(principal.sub)
+        tickets = await self._repo.list_by_owner(
+            principal.sub, limit=resolved_limit, offset=offset
+        )
         await self._record_audit(
             principal=principal,
             correlation_id=correlation_id,
             route=route,
-            arguments={},
+            arguments={"limit": resolved_limit, "offset": offset},
             decision=AuditDecision.ALLOW,
             reason_code="LIST_OWN_OK",
             started_ns=started,
@@ -213,10 +234,15 @@ class TicketService:
         principal: VerifiedPrincipal,
         status_filter: TicketStatus | None,
         correlation_id: str,
+        limit: int | None = None,
+        offset: int = 0,
     ) -> list[TicketRecord]:
         started = time.monotonic_ns()
         route = "GET /api/v1/tickets"
-        args = {"status": status_filter.value} if status_filter is not None else {}
+        resolved_limit = self._validate_pagination(limit, offset)
+        args: dict[str, Any] = {"limit": resolved_limit, "offset": offset}
+        if status_filter is not None:
+            args["status"] = status_filter.value
         await self._require_scope(
             principal=principal,
             required_scope="tickets:read_all",
@@ -226,7 +252,9 @@ class TicketService:
             started_ns=started,
         )
         tickets = await self._repo.list_all(
-            status=status_filter.value if status_filter is not None else None
+            status=status_filter.value if status_filter is not None else None,
+            limit=resolved_limit,
+            offset=offset,
         )
         await self._record_audit(
             principal=principal,
