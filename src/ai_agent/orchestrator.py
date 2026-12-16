@@ -5,8 +5,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Protocol, runtime_checkable
 
-from src.ai_agent.adapters.adversarial import AdversarialAgentAdapter
-from src.ai_agent.adapters.deterministic import DeterministicAgentAdapter
 from src.shared.audit_client import build_token_summary
 from src.shared.config import AppConfig, ConfidentialOidcClientConfig
 from src.shared.errors import BadRequestError
@@ -48,21 +46,14 @@ class AgentOrchestrator:
         mcp_client: GatewayClientPort,
         token_cache: TokenExchangeCache,
         clock: ClockPort,
-        adapters: Mapping[AgentMode, LLMPort] | None = None,
+        adapters: Mapping[AgentMode, LLMPort],
     ) -> None:
         self._cfg = cfg
         self._idp = idp
         self._mcp = mcp_client
         self._cache = token_cache
         self._clock = clock
-        self._adapters: dict[AgentMode, LLMPort] = (
-            dict(adapters)
-            if adapters is not None
-            else {
-                AgentMode.DETERMINISTIC: DeterministicAgentAdapter(),
-                AgentMode.ADVERSARIAL: AdversarialAgentAdapter(),
-            }
-        )
+        self._adapters = dict(adapters)
 
     def _baseline_gateway_scope(self, principal: VerifiedPrincipal) -> str:
         agent_cid = self._cfg.oidc.client_ids.ai_agent

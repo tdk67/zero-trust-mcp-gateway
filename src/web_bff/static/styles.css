@@ -1,0 +1,80 @@
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: #0b1020;
+  color: #e2e8f0;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 14px;
+}
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 20px;
+  border-bottom: 1px solid #253150;
+}
+h1 { font-size: 18px; margin: 0; }
+h2 { font-size: 16px; margin: 0 0 10px; }
+h3 { font-size: 13px; margin: 14px 0 6px; color: #94a3b8; }
+main {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 16px;
+  padding: 16px 20px;
+}
+.panel {
+  background: #111a33;
+  border: 1px solid #253150;
+  border-radius: 8px;
+  padding: 14px;
+  min-width: 0;
+}
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.stack { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+input, select, textarea, button {
+  font: inherit;
+  color: inherit;
+  background: #0b1020;
+  border: 1px solid #334166;
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+textarea { min-height: 60px; resize: vertical; }
+button { cursor: pointer; background: #1d4ed8; border-color: #1d4ed8; }
+button:hover { filter: brightness(1.15); }
+button.danger { background: #b91c1c; border-color: #b91c1c; }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+.hidden { display: none !important; }
+.status { color: #94a3b8; min-height: 1.2em; }
+.error-msg { color: #fca5a5; padding: 0 20px; }
+.hint { color: #64748b; font-size: 12px; }
+.list { list-style: none; padding: 0; margin: 6px 0; display: flex; flex-direction: column; gap: 6px; }
+.list li {
+  background: #0b1020;
+  border: 1px solid #253150;
+  border-radius: 6px;
+  padding: 6px 8px;
+  overflow-wrap: anywhere;
+}
+.reply { white-space: pre-wrap; margin: 8px 0; }
+pre {
+  background: #0b1020;
+  border: 1px solid #253150;
+  border-radius: 6px;
+  padding: 8px;
+  overflow-x: auto;
+  font-size: 12px;
+  min-height: 2em;
+}
+.decision-ALLOW { border-left: 4px solid #16a34a !important; }
+.decision-DENY, .decision-RUG_PULL_BLOCKED, .decision-RATE_LIMITED { border-left: 4px solid #dc2626 !important; }
+.decision-HITL_PENDING, .decision-HITL_APPROVED, .decision-HITL_REJECTED { border-left: 4px solid #d97706 !important; }
+dialog {
+  background: #111a33;
+  color: #e2e8f0;
+  border: 1px solid #334166;
+  border-radius: 8px;
+  max-width: 420px;
+}
+dialog::backdrop { background: rgba(0, 0, 0, 0.6); }

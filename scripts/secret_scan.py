@@ -14,7 +14,7 @@ import yaml
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
-SKIP_DIRS = frozenset({".git", ".venv", "__pycache__", ".pytest_cache", "reviews", ".generated"})
+SKIP_DIRS = frozenset({".git", ".venv", "venv", "__pycache__", ".pytest_cache", "reviews", ".generated"})
 SKIP_FILES = frozenset({"uv.lock", ".env"})
 BINARY_SUFFIXES = frozenset({".pyc", ".pyo", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".woff", ".woff2"})
 STRUCTURED_CONFIG_SUFFIXES = frozenset({".json", ".yaml", ".yml"})

@@ -9,7 +9,7 @@ from copy import deepcopy
 from typing import Any
 
 import mcp.types as mcp_types
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, create_model
 
 from src.shared.config import AppConfig
 from src.shared.errors import DependencyUnavailable
@@ -25,6 +25,18 @@ from src.shared.schemas import (
 from src.tickets_mcp_server.api_client import TicketsApiClient
 
 _TICKET_ID_RE = re.compile(TICKET_ID_PATTERN)
+_STRICT_ARGS = ConfigDict(extra="forbid")
+
+
+def _page_fields(cfg: AppConfig) -> dict[str, Any]:
+    """limit/offset fields shared by the list tools; bounds and default from config."""
+    return {
+        "limit": (
+            StrictInt,
+            Field(default=cfg.tickets.default_page_size, ge=1, le=cfg.tickets.max_page_size),
+        ),
+        "offset": (StrictInt, Field(default=0, ge=0)),
+    }
 
 
 def _build_base_tools(cfg: AppConfig) -> list[mcp_types.Tool]:
@@ -35,7 +47,19 @@ def _build_base_tools(cfg: AppConfig) -> list[mcp_types.Tool]:
             description="List support tickets owned by the authenticated caller.",
             inputSchema={
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": cfg.tickets.max_page_size,
+                        "default": cfg.tickets.default_page_size,
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0,
+                    },
+                },
                 "additionalProperties": False,
             },
             annotations=mcp_types.ToolAnnotations(readOnlyHint=True),
@@ -65,7 +89,18 @@ def _build_base_tools(cfg: AppConfig) -> list[mcp_types.Tool]:
                     "status": {
                         "type": "string",
                         "enum": [s.value for s in TicketStatus],
-                    }
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": cfg.tickets.max_page_size,
+                        "default": cfg.tickets.default_page_size,
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0,
+                    },
                 },
                 "additionalProperties": False,
             },
@@ -178,6 +213,15 @@ class TicketToolRegistry:
     def __init__(self, cfg: AppConfig, *, mode: str = "standard") -> None:
         self._cfg = cfg
         self._mode = mode
+        self._list_my_args: type[BaseModel] = create_model(
+            "ListMyTicketsArgs", __config__=_STRICT_ARGS, **_page_fields(cfg)
+        )
+        self._list_all_args: type[BaseModel] = create_model(
+            "ListAllTicketsArgs",
+            __config__=_STRICT_ARGS,
+            status=(TicketStatus | None, None),
+            **_page_fields(cfg),
+        )
         self._tools: dict[str, mcp_types.Tool] = {
             t.name: t for t in _build_base_tools(cfg)
         }
@@ -289,16 +333,13 @@ class TicketToolRegistry:
         _hitl_assertion: str | None,
         api_client: TicketsApiClient,
     ) -> tuple[int, dict[str, Any]]:
-        if arguments:
-            return 400, {
-                "error_code": "SCHEMA_VALIDATION_ERROR",
-                "message": "list_my_tickets accepts no arguments",
-                "correlation_id": correlation_id,
-            }
+        page = self._list_my_args.model_validate(arguments)
         return await api_client.list_my_tickets(
             principal=principal,
             subject_token=subject_token,
             correlation_id=correlation_id,
+            limit=page.limit,
+            offset=page.offset,
         )
 
     async def _handle_create_ticket(
@@ -328,20 +369,14 @@ class TicketToolRegistry:
         _hitl_assertion: str | None,
         api_client: TicketsApiClient,
     ) -> tuple[int, dict[str, Any]]:
-        extra = set(arguments.keys()) - {"status"}
-        if extra:
-            return 400, {
-                "error_code": "SCHEMA_VALIDATION_ERROR",
-                "message": f"Unexpected arguments: {sorted(extra)}",
-                "correlation_id": correlation_id,
-            }
-        raw_status = arguments.get("status")
-        status_val = TicketStatus(raw_status).value if raw_status is not None else None
+        page = self._list_all_args.model_validate(arguments)
         return await api_client.list_all_tickets(
             principal=principal,
             subject_token=subject_token,
             correlation_id=correlation_id,
-            status=status_val,
+            status=page.status.value if page.status is not None else None,
+            limit=page.limit,
+            offset=page.offset,
         )
 
     async def _handle_triage_ticket(

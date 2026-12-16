@@ -181,10 +181,14 @@ class McpGatewayConfig(_StrictModel):
     injection_marker_patterns: list[NonEmptyStr]
     max_response_bytes: int = Field(ge=1024, le=10485760)
     response_scan_timeout_seconds: float = Field(gt=0.0, le=30.0)
+    response_scan_max_workers: int = Field(ge=1, le=32)
+    telemetry_see_all_roles: list[NonEmptyStr]
+    telemetry_scope: NonEmptyStr
 
 
 class TicketsConfig(_StrictModel):
     max_page_size: int = Field(ge=1, le=1000)
+    default_page_size: int = Field(ge=1, le=1000)
 
 
 class HitlConfig(_StrictModel):
@@ -223,6 +227,12 @@ class SessionConfig(_StrictModel):
     telemetry_token_max_age_seconds: int = Field(ge=10, le=300)
     csrf_header_name: NonEmptyStr
     csrf_header_value: NonEmptyStr
+    allowed_origins: list[NonEmptyStr] = Field(min_length=1)
+    content_security_policy: NonEmptyStr
+    cookie_secure: bool
+    post_login_redirect_path: NonEmptyStr
+    # FR-11 AC2: the audit feed must update within 2 s.
+    inspector_poll_interval_ms: int = Field(ge=250, le=2000)
 
 
 class OpenBaoDbRolesConfig(_StrictModel):
@@ -268,10 +278,30 @@ class TestingConfig(_StrictModel):
 
 class LlmConfig(_StrictModel):
     mode: Literal["deterministic", "adversarial", "live_llm"]
-    provider: NonEmptyStr
+    # When true, ai-agent builds LiveLLMAdapter at startup (fails fast if the
+    # provider needs an API key and the env var named by api_key_env is empty).
+    live_enabled: bool
+    provider: Literal["ollama", "openai", "openrouter"]
     base_url: NonEmptyStr
     model_name: NonEmptyStr
     timeout_seconds: int = Field(ge=1)
+    # Name of the .env variable holding the API key (never the key itself);
+    # null for providers that need no key (ollama).
+    api_key_env: NonEmptyStr | None
+    system_prompt: NonEmptyStr
+    temperature: float = Field(ge=0.0, le=2.0)
+    max_tool_rounds: int = Field(ge=1, le=20)
+    tool_result_max_chars: int = Field(ge=256, le=200000)
+
+    @model_validator(mode="after")
+    def _validate_key_requirement(self) -> LlmConfig:
+        if self.provider == "ollama" and self.api_key_env is not None:
+            raise ValueError("llm.api_key_env must be null for provider 'ollama'")
+        if self.provider != "ollama" and self.api_key_env is None:
+            raise ValueError(f"llm.api_key_env is required for provider {self.provider!r}")
+        if self.mode == "live_llm" and not self.live_enabled:
+            raise ValueError("llm.mode 'live_llm' requires llm.live_enabled = true")
+        return self
 
 
 class TimeoutsConfig(_StrictModel):
@@ -411,6 +441,14 @@ class AppConfig(_StrictModel):
                 raise ValueError(f"Seed user {uname!r} references unknown role: {ucfg.role!r}")
             if not ucfg.lab_only and ucfg.role in lab_roles_set:
                 raise ValueError(f"Non-lab seed user {uname!r} references lab-only role: {ucfg.role!r}")
+
+        if self.tickets.default_page_size > self.tickets.max_page_size:
+            raise ValueError("tickets.default_page_size must be <= tickets.max_page_size")
+        unknown_see_all = set(self.mcp_gateway.telemetry_see_all_roles) - set(self.oidc.roles)
+        if unknown_see_all:
+            raise ValueError(
+                f"mcp_gateway.telemetry_see_all_roles references unknown roles: {sorted(unknown_see_all)}"
+            )
 
         valid_clients = set(self.oidc.clients.keys())
         valid_scopes = set(self.oidc.scopes.keys())

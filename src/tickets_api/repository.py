@@ -60,10 +60,9 @@ class PostgresTicketRepository:
         self._clock = clock
 
     def _resolve_pagination(self, limit: int | None, offset: int) -> tuple[int, int]:
-        max_page = self._cfg.tickets.max_page_size
-        resolved_limit = max_page if limit is None else max(1, min(limit, max_page))
-        resolved_offset = max(0, offset)
-        return resolved_limit, resolved_offset
+        """Apply the configured default page size; bounds are validated by the service."""
+        resolved_limit = self._cfg.tickets.default_page_size if limit is None else limit
+        return resolved_limit, offset
 
     async def list_by_owner(
         self, owner_sub: str, *, limit: int | None = None, offset: int = 0

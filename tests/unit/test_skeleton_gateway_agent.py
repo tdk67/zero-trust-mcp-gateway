@@ -27,6 +27,7 @@ from src.shared.schemas import (
     VerifiedPrincipal,
 )
 from src.tickets_mcp_server.tools import TicketToolRegistry
+from tests.support.rate_limiters import UnlimitedRateLimiter
 from tests.support.clocks import FrozenClock
 from tests.support.fake_jwt import make_unsigned_jwt
 
@@ -183,6 +184,7 @@ def test_mcp_gateway_skeleton_prm_auth_and_hop2_exchange() -> None:
     audit = _InMemoryAudit()
 
     app = create_gateway_app(
+        rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=idp,
@@ -358,6 +360,7 @@ def test_gateway_per_server_audience_descriptor_cache_pull_reset_and_upstream_au
         resets.append("reset")
 
     app = create_gateway_app(
+        rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=idp,
@@ -441,8 +444,8 @@ def test_gateway_per_server_audience_descriptor_cache_pull_reset_and_upstream_au
 
 
 def test_web_bff_bounded_stores_exp_cap_manual_cache_and_safe_non_json() -> None:
-    """Verify web-bff L-1 (bounded PKCE/sessions), L-2 (exp cap), L-3 (non-JSON 503), & token cache."""
-    from src.web_bff.api_routes import InMemorySessionStore
+    """Verify web-bff L-1 (bounded PKCE/sessions), session max TTL, L-3 (non-JSON 503), & token cache."""
+    from src.web_bff.session_store import InMemorySessionStore
     from src.web_bff.main import create_app as create_bff_app
 
     cfg = load_config(profile="test")
@@ -461,7 +464,7 @@ def test_web_bff_bounded_stores_exp_cap_manual_cache_and_safe_non_json() -> None
         exp=bob_exp,
     )
 
-    # L-1 + L-2: bounded PKCE & session eviction + session expires_at <= principal.exp
+    # L-1: bounded PKCE & session eviction; the session lives max_ttl (User_Token is refreshed)
     store = InMemorySessionStore(
         idle_ttl_seconds=900,
         max_ttl_seconds=3600,
@@ -480,7 +483,7 @@ def test_web_bff_bounded_stores_exp_cap_manual_cache_and_safe_non_json() -> None
     assert st2 in store._pkce_states and st3 in store._pkce_states
 
     s1 = store.create_session(user_token="u1", refresh_token=None, principal=bob)
-    assert s1.expires_at == datetime.fromtimestamp(bob_exp, tz=UTC)
+    assert s1.expires_at == clock.now() + timedelta(seconds=3600)
     clock.advance(1)
     s2 = store.create_session(user_token="u2", refresh_token=None, principal=bob)
     clock.advance(1)
@@ -528,8 +531,11 @@ def test_web_bff_bounded_stores_exp_cap_manual_cache_and_safe_non_json() -> None
     with TestClient(bff) as client:
         login = client.get("/auth/login", follow_redirects=False)
         state = login.headers["location"].split("state=")[1].split("&")[0]
-        cb = client.get(f"/auth/callback?code=c1&state={state}")
-        assert cb.status_code == 200
+        cb = client.get(f"/auth/callback?code=c1&state={state}", follow_redirects=False)
+        assert cb.status_code == 303
+        client.headers.update(
+            {cfg.session.csrf_header_name: cfg.session.csrf_header_value, "Origin": cfg.session.allowed_origins[0]}
+        )
 
         # Cacheable tickets:read_own hits cache on 2nd request
         assert client.get("/api/tickets/mine").status_code == 200

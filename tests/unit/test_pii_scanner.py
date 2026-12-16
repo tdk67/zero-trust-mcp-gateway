@@ -256,6 +256,72 @@ def test_probe_p1_linear_card_scan_speed_and_spaced_pan() -> None:
     assert "[REDACTED:CARD]" in ctx.raw_result["structuredContent"]["tickets"][0]["body"]  # type: ignore[index]
 
 
+def test_linear_email_regex_no_explosion() -> None:
+    """Probe that the email regex does not exhibit quadratic behaviour on pathological inputs.
+
+    Uses 50,000+ char strings — large enough that an O(N²) regex would take seconds
+    while O(N) finishes in < 50ms.
+    """
+    cfg = load_config(profile="test")
+    rule = ResponseScanRule(cfg)
+
+    # "a.a.a..." pattern — 50_000 chars, no '@' so no email match, but previously quadratic local-part regex
+    pathological_local = "a." * 25_000 + "xyz"
+    ctx = PolicyContext(
+        correlation_id="corr-email-linear",
+        method="tools/call",
+        server_id="tickets-mcp-server",
+        tool_name="list_my_tickets",
+        arguments={},
+        raw_result={
+            "content": [{"type": "text", "text": pathological_local}],
+            "structuredContent": {"body": pathological_local},
+            "isError": False,
+        },
+    )
+    started = time.monotonic()
+    asyncio.run(rule.evaluate(ctx))
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.5, f"Email scan took {elapsed:.2f}s — possible quadratic backtracking"
+
+    # "1-1-1..." pattern — 50_000 chars, no '@' so no email match
+    pathological_dash = "1-" * 25_000 + "xyz"
+    ctx2 = PolicyContext(
+        correlation_id="corr-email-linear-2",
+        method="tools/call",
+        server_id="tickets-mcp-server",
+        tool_name="list_my_tickets",
+        arguments={},
+        raw_result={
+            "content": [{"type": "text", "text": pathological_dash}],
+            "structuredContent": {"body": pathological_dash},
+            "isError": False,
+        },
+    )
+    started = time.monotonic()
+    asyncio.run(rule.evaluate(ctx2))
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.5, f"Email scan took {elapsed:.2f}s — possible quadratic backtracking"
+
+    # Ensure legitimate emails in scan fields are still redacted
+    ctx3 = PolicyContext(
+        correlation_id="corr-email-legit",
+        method="tools/call",
+        server_id="tickets-mcp-server",
+        tool_name="list_my_tickets",
+        arguments={},
+        raw_result={
+            "content": [],
+            "structuredContent": {"subject": "Contact alice@example.com for help"},
+            "isError": False,
+        },
+    )
+    asyncio.run(rule.evaluate(ctx3))
+    assert ctx3.raw_result is not None
+    assert "[REDACTED:EMAIL]" in ctx3.raw_result["structuredContent"]["subject"]
+    assert ctx3.metadata["pii_redacted_count"] == 1
+
+
 def test_response_scan_timeout_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     cfg_raw = load_config(profile="test").model_dump(mode="json")
     cfg_raw["mcp_gateway"]["response_scan_timeout_seconds"] = 0.05

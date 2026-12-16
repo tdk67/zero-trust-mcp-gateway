@@ -26,3 +26,10 @@ tests/spikes/.generated/
 
 # Vercel local CLI link metadata
 .vercel/
+
+# Harness writer-reviewer state & local logs
+.write-review/
+logs/
+
+# Local Python virtualenv (old-style; project uses .venv/
+venv/

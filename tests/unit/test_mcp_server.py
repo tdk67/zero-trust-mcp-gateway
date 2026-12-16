@@ -117,7 +117,8 @@ def test_aud_validation_and_strict_schemas_and_lab_mode_gating() -> None:
         }
         for name, tool in tools.items():
             assert tool["inputSchema"]["additionalProperties"] is False, name
-        assert tools["list_my_tickets"]["inputSchema"]["properties"] == {}
+        assert {"limit", "offset"} <= set(tools["list_my_tickets"]["inputSchema"]["properties"].keys())
+        assert tools["list_my_tickets"]["inputSchema"]["properties"]["limit"]["default"] == 10
         assert tools["issue_refund"]["_meta"]["x-requires-hitl"] is True
 
     # Test profile includes delete_ticket

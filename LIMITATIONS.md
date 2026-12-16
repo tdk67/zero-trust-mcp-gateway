@@ -37,7 +37,7 @@
    - Network segmentation isolates Zones 1, 3, and 4 using per-group back-channel networks (`idp-edge`, `idp-agent`, `idp-mcp`, `idp-backend`), making `keycloak` and `openbao` the only shared hubs across zones.
 
 9. **Live-Mode LLM Outbound Egress & Headless Test Coupling:**
-   - In live LLM mode, `ai-agent` attaches to `llm-egress` (`internal: false`) solely to reach local Ollama or a configured external LLM provider.
+   - In live LLM mode, `ai-agent` attaches to `llm-egress` (`internal: false`) solely to reach the configured LLM provider (OpenRouter by default, or local Ollama).
    - Headless OIDC PKCE integration test scraping (`DESIGN §8.1`) is coupled to Keycloak 26.2.x's standard login HTML theme markup.
 
 10. **HITL Confirmation Default & Logical Audit Epoch Reset:**

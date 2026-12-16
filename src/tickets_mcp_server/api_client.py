@@ -126,8 +126,15 @@ class TicketsApiClient:
         return resp.status_code, data if isinstance(data, dict) else {"data": data}
 
     async def list_my_tickets(
-        self, *, principal: VerifiedPrincipal, subject_token: str, correlation_id: str
+        self,
+        *,
+        principal: VerifiedPrincipal,
+        subject_token: str,
+        correlation_id: str,
+        limit: int,
+        offset: int,
     ) -> tuple[int, dict[str, Any]]:
+        params: dict[str, str] = {"limit": str(limit), "offset": str(offset)}
         return await self._call_api(
             method="GET",
             path="/api/v1/tickets/mine",
@@ -135,6 +142,7 @@ class TicketsApiClient:
             subject_token=subject_token,
             op_scope=self._cfg.mcp_gateway.tool_scopes["list_my_tickets"],
             correlation_id=correlation_id,
+            params=params,
         )
 
     async def create_ticket(
@@ -163,8 +171,12 @@ class TicketsApiClient:
         subject_token: str,
         correlation_id: str,
         status: str | None = None,
+        limit: int,
+        offset: int,
     ) -> tuple[int, dict[str, Any]]:
-        params = {"status": status} if status is not None else None
+        params: dict[str, str] = {"limit": str(limit), "offset": str(offset)}
+        if status is not None:
+            params["status"] = status
         return await self._call_api(
             method="GET",
             path="/api/v1/tickets",

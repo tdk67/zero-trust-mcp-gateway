@@ -6,7 +6,6 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -17,152 +16,20 @@ from src.mcp_gateway.repository import InMemoryHitlRepository
 from src.mcp_gateway.rules.jwt_auth import JwtAuthRule
 from src.shared.config import load_config
 from src.shared.errors import (
-    AudienceMismatch,
-    EmailNotVerified,
     RateLimitExceededError,
-    TokenInvalid,
 )
-from src.shared.mcp_session import mcp_tool_to_descriptor
 from src.shared.ports import PolicyContext
 from src.shared.schemas import (
     AuditDecision,
-    AuditEventRecord,
-    ExchangedToken,
     PolicyDecision,
-    RequestedTokenType,
-    ToolDescriptor,
-    VerifiedPrincipal,
 )
-from src.tickets_mcp_server.tools import TicketToolRegistry
+from tests.support.gateway_harness import FakeIdp as _FakeIdp
+from tests.support.gateway_harness import InMemoryAudit as _InMemoryAudit
+from tests.support.gateway_harness import UpstreamWithRealSchemas as _UpstreamWithRealSchemas
+from tests.support.gateway_harness import make_principal as _principal
+from tests.support.gateway_harness import mcp_rpc as _rpc
+from tests.support.rate_limiters import UnlimitedRateLimiter
 from tests.support.clocks import FrozenClock
-from tests.support.fake_jwt import make_unsigned_jwt
-
-
-class _FakeIdp:
-    def __init__(self, tokens: dict[str, VerifiedPrincipal]) -> None:
-        self._tokens = tokens
-
-    async def verify_access_token(
-        self, token: str, expected_audience: str
-    ) -> VerifiedPrincipal:
-        p = self._tokens.get(token)
-        if p is None:
-            raise TokenInvalid("Unknown token")
-        if p.aud != [expected_audience]:
-            raise AudienceMismatch(
-                "Audience mismatch",
-                details={"expected_audience": expected_audience},
-            )
-        if not p.email_verified:
-            raise EmailNotVerified("Email not verified")
-        return p
-
-    async def exchange_token(
-        self,
-        subject_token: str,
-        audience: str,
-        scope: str,
-        requested_token_type: RequestedTokenType,
-    ) -> ExchangedToken:
-        del subject_token, requested_token_type
-        return ExchangedToken(
-            access_token=make_unsigned_jwt(
-                {"azp": "mcp-gateway", "aud": audience, "scope": scope, "exp": 1900000000}
-            ),
-            expires_at=datetime(2026, 12, 12, 12, 5, 0, tzinfo=UTC),
-            scope=scope,
-        )
-
-
-class _UpstreamWithRealSchemas:
-    def __init__(self) -> None:
-        self.called: list[tuple[str, str, dict[str, Any]]] = []
-        self._registry = TicketToolRegistry(load_config(profile="test"), mode="standard")
-
-    async def list_tools(self, server_id: str, _bearer_token: str) -> list[ToolDescriptor]:
-        return [mcp_tool_to_descriptor(server_id, tool) for tool in self._registry.list_tools()]
-
-    async def call_tool(
-        self,
-        server_id: str,
-        tool_name: str,
-        arguments: dict[str, Any],
-        _bearer_token: str,
-        _correlation_id: str,
-        hitl_assertion: str | None = None,
-    ) -> dict[str, Any]:
-        del hitl_assertion
-        self.called.append((server_id, tool_name, arguments))
-        return {
-            "content": [{"type": "text", "text": '{"ok": true}'}],
-            "structuredContent": {"ok": True},
-            "isError": False,
-        }
-
-
-class _InMemoryAudit:
-    def __init__(self) -> None:
-        self.events: list[AuditEventRecord] = []
-
-    async def append_event(self, event: AuditEventRecord) -> None:
-        self.events.append(event)
-
-    async def query_events(
-        self,
-        lab_run_id: int,
-        correlation_id: str | None = None,
-        human_sub: str | None = None,
-    ) -> list[AuditEventRecord]:
-        del lab_run_id, correlation_id, human_sub
-        return self.events
-
-    async def current_lab_run_id(self) -> int:
-        return 1
-
-    async def advance_lab_run_id(self) -> int:
-        return 2
-
-
-def _rpc(
-    client: TestClient,
-    token: str | None,
-    method: str,
-    params: dict[str, Any] | None = None,
-    path: str = "/mcp",
-) -> httpx.Response:
-    headers: dict[str, str] = {
-        "Content-Type": "application/json",
-        "Accept": "application/json, text/event-stream",
-        "MCP-Protocol-Version": "2025-11-25",
-    }
-    if token is not None:
-        headers["Authorization"] = f"Bearer {token}"
-    payload: dict[str, Any] = {"jsonrpc": "2.0", "id": 1, "method": method}
-    if params is not None:
-        payload["params"] = params
-    return client.post(path, json=payload, headers=headers)
-
-
-def _principal(
-    role: str,
-    perms: set[str],
-    exp_ts: int,
-    *,
-    aud: str = "mcp-gateway",
-    email_verified: bool = True,
-) -> VerifiedPrincipal:
-    return VerifiedPrincipal(
-        sub=f"{role}-sub",
-        azp="ai-agent",
-        aud=[aud],
-        sid="sid-1",
-        email=f"{role}@support.local",
-        email_verified=email_verified,
-        roles=frozenset({role}),
-        scopes=frozenset(perms),
-        effective_permissions=frozenset(perms),
-        exp=exp_ts,
-    )
 
 
 def _build_gateway_harness() -> tuple[Any, _UpstreamWithRealSchemas, _InMemoryAudit]:
@@ -186,6 +53,7 @@ def _build_gateway_harness() -> tuple[Any, _UpstreamWithRealSchemas, _InMemoryAu
     upstream = _UpstreamWithRealSchemas()
     audit = _InMemoryAudit()
     app = create_app(
+        rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_FakeIdp(tokens),
@@ -405,6 +273,7 @@ def test_policy_registry_response_rules_and_rate_limit_decision() -> None:
 
     assert issubclass(RateLimitExceededError, Exception)
     app = create_app(
+        rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_FakeIdp({"alice": _principal("customer", {"tickets:read_own"}, exp_ts)}),

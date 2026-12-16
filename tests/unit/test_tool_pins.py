@@ -36,6 +36,7 @@ from src.shared.schemas import (
     VerifiedPrincipal,
 )
 from src.tickets_mcp_server.tools import TicketToolRegistry
+from tests.support.rate_limiters import UnlimitedRateLimiter
 from tests.support.clocks import FrozenClock
 from tests.support.fake_jwt import make_unsigned_jwt
 
@@ -207,6 +208,7 @@ def test_prm_metadata_and_namespacing_collision_prevention() -> None:
     audit = _MutableEpochAudit()
 
     app = create_app(
+        rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_FakeIdp({"alice": _alice_principal(exp_ts)}),
@@ -287,6 +289,7 @@ def test_full_descriptor_rug_pull_non_dos_quarantine_unpinned_and_reset() -> Non
     pin_repo = InMemoryToolPinRepository(initial_pins=build_authoritative_tool_pins(cfg))
 
     app = create_app(
+        rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_FakeIdp({"alice": _alice_principal(exp_ts)}),
@@ -460,6 +463,7 @@ def test_duplicate_descriptors_cold_cache_order_and_fail_closed_audit() -> None:
     hitl_repo = InMemoryHitlRepository(clock=clock)
 
     app = create_app(
+        rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg_live,
         clock=clock,
         idp=_FakeIdp({"alice": _alice_principal(exp_ts), "bob": _bob_principal(exp_ts)}),

@@ -55,7 +55,7 @@ flowchart TD
 
 | Component | Responsibility | Source |
 |---|---|---|
-| **Web BFF** | PKCE `S256` login, server-side sessions, manual API & `/api/chat` proxy *(HITL/Telemetry fan-out, CSRF & static UI in Milestone C)* | [`src/web_bff/`](./src/web_bff) |
+| **Web BFF** | PKCE `S256` login, server-side sessions with refresh rotation, manual API, `/api/chat`, HITL & Telemetry proxies, CSRF/CSP, static UI + Inspector | [`src/web_bff/`](./src/web_bff) |
 | **AI Agent** | Hop 1 exchange (`Token_A`), MCP client pooling, `Deterministic` / `Adversarial` adapters *(+ `LiveLLM` in Milestone C)* | [`src/ai_agent/`](./src/ai_agent) |
 | **MCP Gateway** | Stateless MCP Streamable HTTP proxy, RFC 9728 PRM, Hop 2 exchange (`Token_G`), Open-Closed `PolicyRegistry` | [`src/mcp_gateway/`](./src/mcp_gateway) |
 | **Tickets MCP Server** | Low-level MCP tool server (`2025-11-25`), Hop 3 exchange (`Token_B`), strict `additionalProperties: false` schemas, `--mode=mutable` lab fixture | [`src/tickets_mcp_server/`](./src/tickets_mcp_server) |
@@ -80,6 +80,7 @@ flowchart TD
 | **FastAPI & Uvicorn** | https://fastapi.tiangolo.com/ | Async Python ASGI web framework (`FastAPI`) and ASGI server (`Uvicorn`) using Pydantic validation. | Powers all five non-blocking backend microservices (`web-bff`, `ai-agent`, `mcp-gateway`, `tickets-mcp-server`, `tickets-api`). |
 | **Alembic & `asyncpg`** | https://alembic.sqlalchemy.org/ | Schema migration tool (`Alembic`) and high-throughput async PostgreSQL driver (`asyncpg`). | Applies strict role-owned DDL (`SET ROLE <db>_owner`) across `tickets`, `gateway`, and `audit` DBs and powers hot-swappable DB pools. |
 | **`uv` (`0.8+`)** | https://docs.astral.sh/uv/ | Fast Python package and lockfile (`uv.lock`) manager. | Guarantees reproducible dependency installation across local dev, runtime images, and the `tester` container. |
+| **OpenRouter *(optional live LLM)*** | https://openrouter.ai/ | OpenAI-compatible hosted model gateway, reached from `ai-agent` over the `llm-egress` network. | Default live-mode provider: no local GPU needed, tool-capable models, key kept in `.env`. |
 | **Ollama *(optional live LLM)*** | https://ollama.com/ | Local LLM inference server attached only on the `llm-egress` network *(Milestone C live mode)*. | Runs open-source models locally for interactive UI chat without adding third-party SaaS dependencies. |
 
 ### Glossary & Abbreviations
@@ -224,11 +225,65 @@ docker compose -f docker-compose.yml -f docker-compose.test.yml down -v
 
 </details>
 
+### 4. Web UI & Live Security Inspector
+
+Open `http://localhost:3000/` after `docker compose up -d --build --wait`. The `web-bff` serves the
+static UI (strict CSP, no inline script, `textContent` rendering only), runs the PKCE `S256` login
+and keeps every token server-side. The page shows:
+
+- **Manual actions:** list, create, triage, refund and delete. Each control is shown only for the
+  scopes your role allows, and the request goes through a per-operation `Manual_API_Token` via APISIX.
+- **Agent chat:** `POST /api/chat` with mode `deterministic`, `live_llm` or `adversarial`. The BFF
+  mints a fresh `Agent_Handoff_Token` per turn.
+- **HITL approvals** (Support Manager): a refund opens a modal showing the stored ticket, amount, reason
+  and requester. Approve and reject go through a fresh `HITL_Token`.
+- **Inspector:** decoded `User_Token` and `Agent_Handoff_Token` claims, the role-filtered `tools/list` and
+  the audit feed for the last correlation id. Polling uses `session.inspector_poll_interval_ms` with a
+  fresh `Telemetry_Token`.
+
+Every state-changing request needs `X-Requested-With: ZeroTrustUI` plus an allowed `Origin` (or
+`Sec-Fetch-Site: same-origin`). Otherwise it is rejected with `403 CSRF_REJECTED`.
+
+### 5. Live LLM Mode (OpenRouter, with tool calling)
+
+The live adapter speaks the OpenAI-compatible chat-completions dialect (`provider` `openrouter` or
+`openai`) and the Ollama `/api/chat` dialect (`provider` `ollama`). It runs a bounded tool-calling loop:
+
+1. The model sees the role-filtered tools from the gateway's `tools/list`.
+2. Each tool call it makes goes through `mcp-gateway` with `Token_A`, so the full policy chain,
+   HITL and response scanning still apply.
+3. Results and denials go back to the model, which answers within `llm.max_tool_rounds` rounds.
+4. Results are truncated to `llm.tool_result_max_chars`.
+
+1. Put your OpenRouter key in `.env` (never in `config.json`):
+   ```bash
+   EXTERNAL_LLM_API_KEY=sk-or-...
+   ```
+2. In [`config.json`](./config.json), set `"llm": {"live_enabled": true, ...}`. The shipped block already
+   points to `https://openrouter.ai/api` with `anthropic/claude-haiku-5.5` and `api_key_env`
+   `EXTERNAL_LLM_API_KEY`. With `live_enabled: true`, a missing key stops `ai-agent` at startup.
+   `mode` stays `deterministic` (the default for chat turns that send no mode). The UI's `live_llm`
+   option selects the live adapter for each turn.
+3. Restart `ai-agent` and pick **live_llm** in the chat box.
+
+Run the opt-in provider test from the host (real network call, a few cents at most):
+
+```bash
+uv run --env-file .env pytest tests/live -m live_llm -v
+```
+
+It fails rather than skips when `EXTERNAL_LLM_API_KEY` is missing. For a local model instead,
+start `docker compose --profile live-llm up -d`, then set `provider` `ollama`, `base_url`
+`http://ollama:11434`, `api_key_env` `null` and a tool-capable model.
+
 ---
 
 ## Status & Accepted Local-Lab Limitations
 
-- **Verified Milestones A & B Baseline (post-`review_12`):** `177` unit tests passing (`16.21s`), `0` static-hygiene findings (`ruff check`, `secret_scan.py`, `generate_infra.py --check`, `pin_tools.py --check` with `12` tool pins), `37 passed, 1 skipped` live integration tests in `49.70s` after `review_12` remediation (Milestone B original run: `1m24s` (`84s <= 120s` budget) full-stack build & cold boot, `37 passed, 1 skipped` in `66.41s` (`test_at4_hitl.py` + `test_at5_gateway_governance.py` `9 passed in 33.72s`, `test_shipping_apisix_whoami_header_stripping_and_delete_route` skipped against real `tickets-api`)), plus Milestone A `reset_lab.py` reset (`0.05s`) and `20` allowed / `13` blocked 14-network `AT-2.5` probes + `2` L7 `401` checks recorded in [`tests/integration/RESULTS.md`](./tests/integration/RESULTS.md).
+- **Current verification (post-`review_14` remediation):** `236` unit tests pass with `uv run pytest` in about 19 s. There are `0` static-hygiene findings (`ruff check`, `secret_scan.py`, `generate_infra.py --check`, `pin_tools.py --check` with `12` tool pins).
+  - The live compose suite has been updated for the rebuilt `web-bff` (303 callback, CSRF headers) and the rewritten `AT-6`/`AT-7`. It has **not yet been re-run** since then.
+  - The last recorded live run is the Milestone B baseline in [`tests/integration/RESULTS.md`](./tests/integration/RESULTS.md).
+  - `tests/live` (real OpenRouter call) runs only on request.
 - **Localhost & Dev-Mode Ceilings:** Container traffic uses plaintext HTTP on `localhost` / internal Docker networks, OpenBao runs in dev mode (`bao server -dev`) with one-shot `openbao-init`, and `web-bff` keeps sessions in process memory.
 - **Synchronous v1 Agent Model:** v1 supports user-initiated browser sessions (`SAME_SESSION` + `sid`); scheduled/unattended background actions on behalf of absent users are tracked separately in Milestone D. See [`LIMITATIONS.md`](./LIMITATIONS.md) for the full ceiling list.
 
@@ -238,7 +293,7 @@ docker compose -f docker-compose.yml -f docker-compose.test.yml down -v
 
 - [x] **Milestone A (`T-03a`–`T-08a`):** Shared JWT/OpenBao/Audit clients, Alembic migrations, `tickets-api`, `tickets-mcp-server`, `mcp-gateway`, `ai-agent`, `web-bff` walking skeleton, and `AT-1`–`AT-3` suite
 - [x] **Milestone B (`T-09a`–`T-11`):** Stored-parameter HITL state machine + Transit `ES256` assertions, full-descriptor tool pinning, field-aware dual-channel PII scanning, and `AT-4`–`AT-5` suite
-- [ ] **Milestone C (`T-12`–`T-15`):** Telemetry API, fixed-window rate limits, `LiveLLMAdapter`, full CSRF/XSS-hardened BFF + Live Security Inspector UI, `AT-6`–`AT-7`, and NFR benchmarks
+- [ ] **Milestone C (`T-12`–`T-15`):** ~~Telemetry API, fixed-window rate limits, `LiveLLMAdapter`~~ (**`T-12` components implemented and unit-tested** — telemetry route, fixed-window rate limiter and `LiveLLMAdapter`; the rate limiter and telemetry API are now wired into `mcp-gateway` (`main.py`): `RateLimitRule` after `JwtAuthRule`, `GET /api/v1/telemetry` mounted), full CSRF/XSS-hardened BFF + Live Security Inspector UI, `AT-6`–`AT-7`, and NFR benchmarks
 - [ ] **Milestone D (`T-16a`–`T-19`, Post-v1 TODO):** Design-first track (`12h–16h` spike & ADRs) + implementation (`~20h–28h`) for scheduled/unattended agent actions on behalf of absent users (offline delegation grants, revocation kill-switch, async HITL without `sid`, and `AT-8` attack suite)
 
 ---

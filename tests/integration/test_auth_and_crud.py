@@ -358,3 +358,22 @@ def test_t_disc_1_dynamic_role_filtered_tools_list(
         "aud-mcp-gateway tickets:delete",
     )
     assert r_ex.status_code == 400
+
+
+def test_t_nfr_5_bff_csrf_csp_and_static_ui(
+    app_cfg: AppConfig,
+    bff_base_url: str,
+    bff_login: Callable[[str, str | None], httpx.Client],
+) -> None:
+    """T-NFR-5: web-bff serves the UI under CSP and rejects cross-site state changes."""
+    c = bff_login("alice", None)
+    index = c.get(f"{bff_base_url}/")
+    assert index.status_code == 200 and "app.js" in index.text
+    assert index.headers["Content-Security-Policy"] == app_cfg.session.content_security_policy
+    cross_site = c.post(
+        f"{bff_base_url}/api/chat",
+        json={"prompt": "List my tickets"},
+        headers={"Origin": "https://evil.example"},
+    )
+    assert cross_site.status_code == 403, cross_site.text
+    assert cross_site.json()["error_code"] == "CSRF_REJECTED"

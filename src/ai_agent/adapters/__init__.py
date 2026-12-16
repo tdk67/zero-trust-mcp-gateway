@@ -1,1 +1,1 @@
-"""LLMPort planner adapters (Deterministic, Adversarial, and future LiveLLM)."""
+"""LLMPort planner adapters (deterministic, adversarial, live LLM with tool calling)."""

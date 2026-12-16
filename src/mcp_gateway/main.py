@@ -27,9 +27,14 @@ from src.mcp_gateway.pin_repository import (
 from src.mcp_gateway.policy_registry import PolicyRegistry
 from src.mcp_gateway.proxy import HttpMcpUpstreamClient, McpGatewayProxy
 from src.mcp_gateway.repository import PostgresHitlRepository
+from src.mcp_gateway.telemetry_routes import (
+    TelemetryService,
+    build_telemetry_router,
+)
 from src.mcp_gateway.rules.allowlist import AllowlistRule
 from src.mcp_gateway.rules.hitl import HitlRule
 from src.mcp_gateway.rules.jwt_auth import JwtAuthRule
+from src.mcp_gateway.rules.rate_limit import RateLimiter, RateLimiterPort, RateLimitRule
 from src.mcp_gateway.rules.privilege_ceiling import (
     PrivilegeCeilingRule,
     filter_tools_for_principal,
@@ -48,6 +53,7 @@ from src.shared.errors import (
     DependencyUnavailable,
     ServiceError,
     TokenInvalid,
+    service_error_headers,
     service_error_to_http,
 )
 from src.shared.jwt_auth import JwtAuthAdapter
@@ -122,6 +128,7 @@ class _RuntimeState:
         self.secrets = secrets
         self.tool_pin_repo = tool_pin_repo
         self.openbao_client: OpenBaoClient | None = None
+        self.telemetry_service: TelemetryService | None = None
         self.gateway_pool: HotSwappableAsyncpgPool | None = None
         self.audit_writer_pool: AsyncpgAuditPool | None = None
         self.audit_reader_pool: AsyncpgAuditPool | None = None
@@ -145,6 +152,7 @@ def create_app(
     hitl_repo: HitlRepositoryPort | None = None,
     secrets: SecretsPort | None = None,
     tool_pin_repo: ToolPinRepositoryPort | None = None,
+    rate_limiter: RateLimiterPort | None = None,
 ) -> FastAPI:
     """Create the mcp-gateway FastAPI + low-level MCP Streamable HTTP app."""
     resolved_cfg = cfg if cfg is not None else load_config()
@@ -305,7 +313,21 @@ def create_app(
 
         tool_pin_rule = ToolPinRule(cfg=resolved_cfg, pin_repo=state.tool_pin_repo)
 
+        owns_policy = state.policy is None
         if state.policy is None:
+            limiter = rate_limiter
+            if limiter is None:
+                if state.gateway_pool is None:
+                    raise RuntimeError(
+                        "rate_limiter must be configured when gateway_pool is not initialized"
+                    )
+                rate_cfg = resolved_cfg.rate_limits.mcp_gateway
+                limiter = RateLimiter(
+                    pool=state.gateway_pool,
+                    clock=resolved_clock,
+                    count=rate_cfg.count,
+                    time_window_seconds=rate_cfg.time_window_seconds,
+                )
             state.policy = PolicyRegistry(
                 request_rules=[
                     JwtAuthRule(
@@ -314,6 +336,7 @@ def create_app(
                         clock=resolved_clock,
                         leeway_seconds=resolved_cfg.oidc.jwt_leeway_seconds,
                     ),
+                    RateLimitRule(limiter=limiter),
                     AllowlistRule(resolved_cfg),
                     PrivilegeCeilingRule(resolved_cfg),
                     tool_pin_rule,
@@ -361,6 +384,16 @@ def create_app(
             hmac_key_provider=state.hmac_key_provider,
             sync_lab_epoch=state.proxy.sync_lab_epoch,
         )
+        if state.audit is None:
+            raise RuntimeError("mcp-gateway requires an audit repository")
+        state.telemetry_service = TelemetryService(
+            idp=state.idp,
+            audit=state.audit,
+            telemetry_audience=resolved_cfg.oidc.client_ids.mcp_gateway_telemetry,
+            web_app_azp=resolved_cfg.oidc.client_ids.web_app,
+            see_all_roles=frozenset(resolved_cfg.mcp_gateway.telemetry_see_all_roles),
+            host_scope=resolved_cfg.mcp_gateway.telemetry_scope,
+        )
         state.ready = True
         async with session_manager.run():
             try:
@@ -379,11 +412,14 @@ def create_app(
                     await state.audit_reader_pool.close()
                 if state.openbao_client is not None:
                     await state.openbao_client.aclose()
+                if owns_policy and isinstance(state.policy, PolicyRegistry):
+                    await state.policy.aclose()
 
     app = FastAPI(title=mcp_gw_cid, lifespan=lifespan)
     register_service_error_handler(app)
 
     app.include_router(build_hitl_router(get_service=lambda: state.hitl_service))
+    app.include_router(build_telemetry_router(get_service=lambda: state.telemetry_service))
 
     @app.get("/healthz")
     async def healthz() -> JSONResponse:
@@ -407,6 +443,8 @@ def create_app(
             },
         )
 
+    www_authenticate = f'Bearer resource_metadata="{resolved_cfg.mcp_gateway.prm_metadata_url}"'
+
     class _GatewayMcpAsgiEndpoint:
         async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
             corr_id = sanitize_correlation_id(asgi_header_value(scope, b"x-correlation-id"))
@@ -428,11 +466,9 @@ def create_app(
                     )
             except ServiceError as exc:
                 status, body = service_error_to_http(exc, corr_id)
-                headers = {"X-Correlation-Id": corr_id}
+                headers = service_error_headers(exc, corr_id)
                 if status == 401:
-                    headers["WWW-Authenticate"] = (
-                        f'Bearer resource_metadata="{resolved_cfg.mcp_gateway.prm_metadata_url}"'
-                    )
+                    headers["WWW-Authenticate"] = www_authenticate
                 resp = JSONResponse(status_code=status, content=body, headers=headers)
                 await resp(scope, receive, send)
                 return
@@ -452,6 +488,7 @@ def create_app(
                     send,
                     corr_id=corr_id,
                     get_captured_error=lambda: gw_ctx.service_error,
+                    unauthorized_challenge=www_authenticate,
                 )
             finally:
                 _CURRENT_GW_CTX.reset(ctx_token)

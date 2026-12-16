@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import httpx
 from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
 
 from src.shared.config import AppConfig, load_config, validate_required_env
 from src.shared.errors import DependencyUnavailable
@@ -19,7 +21,14 @@ from src.shared.service_runtime import (
     startup_openbao_from_config,
 )
 from src.shared.token_cache import TokenExchangeCache
-from src.web_bff.api_routes import InMemorySessionStore, build_bff_router
+from src.web_bff.api_routes import build_api_router
+from src.web_bff.auth_routes import build_auth_router
+from src.web_bff.auth_service import BffAuthService
+from src.web_bff.gateway_routes import build_gateway_router
+from src.web_bff.security import install_browser_security
+from src.web_bff.session_store import InMemorySessionStore
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 class _RuntimeState:
@@ -99,8 +108,12 @@ def create_app(
             if state.openbao_client is not None:
                 await state.openbao_client.aclose()
 
-    app = FastAPI(title=web_app_cid, lifespan=lifespan)
+    # Browser-facing edge: no interactive API docs or schema endpoints.
+    app = FastAPI(
+        title=web_app_cid, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
+    )
     register_service_error_handler(app)
+    install_browser_security(app, resolved_cfg.session)
 
     def _get_idp() -> IdentityProviderPort:
         if state.idp is None:
@@ -124,15 +137,34 @@ def create_app(
             return state.openbao_client.healthy
         return True
 
+    auth = BffAuthService(
+        cfg=resolved_cfg,
+        sessions=state.session_store,
+        clock=resolved_clock,
+        get_idp=_get_idp,
+        get_client_secret=_get_secret,
+        get_http=_get_http,
+        token_cache=state.token_cache,
+    )
     app.include_router(
-        build_bff_router(
-            cfg=resolved_cfg,
-            session_store=state.session_store,
-            get_idp=_get_idp,
-            get_client_secret=_get_secret,
-            get_http=_get_http,
-            is_healthy=_is_healthy,
-            token_cache=state.token_cache,
+        build_auth_router(
+            cfg=resolved_cfg, sessions=state.session_store, auth=auth, is_healthy=_is_healthy
         )
     )
+    app.include_router(
+        build_api_router(
+            cfg=resolved_cfg,
+            sessions=state.session_store,
+            auth=auth,
+            get_idp=_get_idp,
+            get_http=_get_http,
+        )
+    )
+    app.include_router(
+        build_gateway_router(
+            cfg=resolved_cfg, sessions=state.session_store, auth=auth, get_http=_get_http
+        )
+    )
+    # Static UI last so API routes take precedence; html=True serves index.html at "/".
+    app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="ui")
     return app

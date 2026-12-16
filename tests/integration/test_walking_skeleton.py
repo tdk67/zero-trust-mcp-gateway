@@ -43,13 +43,19 @@ def test_alice_4hop_walking_skeleton_via_web_bff(
         callback_url = kc_submit.headers["location"]
         assert callback_url.startswith(app_cfg.oidc.web_app_redirect_uri)
 
-        # 4. Complete BFF callback -> sets HttpOnly zt_session cookie
+        # 4. Complete BFF callback -> sets HttpOnly zt_session cookie, redirects to the UI
         cb_resp = c.get(callback_url)
-        assert cb_resp.status_code == 200, cb_resp.text
-        cb_body = cb_resp.json()
-        assert cb_body["authenticated"] is True
-        assert cb_body["user"]["email"] == "alice@support.local"
+        assert cb_resp.status_code == 303, cb_resp.text
         assert "zt_session" in c.cookies
+        me = c.get(f"{bff_front}/api/me")
+        assert me.status_code == 200, me.text
+        assert me.json()["email"] == "alice@support.local"
+        c.headers.update(
+            {
+                app_cfg.session.csrf_header_name: app_cfg.session.csrf_header_value,
+                "Origin": app_cfg.session.allowed_origins[0],
+            }
+        )
 
         # 5. Execute 4-hop chat request via web-bff -> ai-agent -> mcp-gateway -> tickets-mcp-server -> apisix -> tickets-api
         chat_resp = c.post(

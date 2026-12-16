@@ -3,9 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Protocol, runtime_checkable
 
 from src.shared.ports import PolicyContext, PolicyRule
 from src.shared.schemas import AuditDecision, PolicyDecision
+
+
+@runtime_checkable
+class ClosableRule(Protocol):
+    """A PolicyRule that owns resources released at shutdown."""
+
+    async def aclose(self) -> None: ...
 
 
 class PolicyRegistry:
@@ -41,3 +49,9 @@ class PolicyRegistry:
             decision=AuditDecision.ALLOW,
             reason_code="ALLOW",
         )
+
+    async def aclose(self) -> None:
+        """Release rule-owned resources (the response scanner's worker threads)."""
+        for rule in self._response_rules:
+            if isinstance(rule, ClosableRule):
+                await rule.aclose()

@@ -37,6 +37,7 @@ from src.shared.schemas import (
 )
 from src.tickets_api.seed import build_seed_tickets
 from src.tickets_mcp_server.tools import TicketToolRegistry
+from tests.support.rate_limiters import UnlimitedRateLimiter
 from tests.support.clocks import FrozenClock
 from tests.support.fake_jwt import make_unsigned_jwt
 
@@ -124,6 +125,7 @@ class _StubUpstream:
         self._cfg = cfg
         self._payloads = list(payload_by_call)
         self._idx = 0
+        self.received_arguments: list[dict[str, Any]] = []
 
     async def list_tools(self, server_id: str, _bearer_token: str) -> list[ToolDescriptor]:
         reg = TicketToolRegistry(self._cfg, mode="standard")
@@ -138,7 +140,8 @@ class _StubUpstream:
         correlation_id: str,
         hitl_assertion: str | None = None,
     ) -> dict[str, Any]:
-        del server_id, tool_name, arguments, bearer_token, correlation_id, hitl_assertion
+        del server_id, tool_name, bearer_token, correlation_id, hitl_assertion
+        self.received_arguments.append(dict(arguments))
         res = self._payloads[self._idx]
         self._idx += 1
         return res
@@ -220,6 +223,7 @@ def test_mcp_gateway_end_to_end_response_scan_and_fail_closed_audit() -> None:
         ],
     )
     app = create_app(
+        rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_StubIdp(_alice_principal(exp_ts)),
@@ -358,6 +362,7 @@ def test_response_pipeline_size_cap_and_fail_fast_wiring() -> None:
     with pytest.raises(RuntimeError, match="tool_pin_repo"):
         with TestClient(
             create_app(
+                rate_limiter=UnlimitedRateLimiter(),
                 cfg=cfg,
                 clock=clock,
                 idp=_StubIdp(_alice_principal(exp_ts)),
@@ -371,6 +376,7 @@ def test_response_pipeline_size_cap_and_fail_fast_wiring() -> None:
     # 2. Oversized upstream payload fails closed BEFORE ResponseScanRule with 503 RESPONSE_TOO_LARGE
     audit_big = _RecordingAudit()
     app_big = create_app(
+        rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_StubIdp(_alice_principal(exp_ts)),
@@ -393,6 +399,7 @@ def test_response_pipeline_size_cap_and_fail_fast_wiring() -> None:
     # 3. Unparseable Hop 2 JWT fails closed 401 TOKEN_INVALID instead of synthesizing fallback TokenSummary
     audit_jwt = _RecordingAudit()
     app_bad_jwt = create_app(
+        rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_StubIdp(_alice_principal(exp_ts), opaque_hop2=True),
@@ -493,6 +500,7 @@ def test_hitl_resume_response_scan_and_executor_guards() -> None:
 
     toggler = _ToggleResponseRule(ResponseScanRule(cfg))
     app = create_app(
+        rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_StubIdp(_bob_principal(exp_ts)),
@@ -593,3 +601,169 @@ def test_hitl_resume_response_scan_and_executor_guards() -> None:
         assert audit.events[-1].reason_code == "RESPONSE_SCAN_FAILED"
 
     asyncio.run(_run_executor_guard())
+
+
+def test_pagination_limit_offset_works() -> None:
+    """Verify that limit/offset arguments are accepted and forwarded for list tools."""
+    cfg = load_config(profile="test")
+    clock = FrozenClock(datetime(2026, 12, 12, 12, 0, 0, tzinfo=UTC))
+    exp_ts = int((clock.now() + timedelta(minutes=5)).timestamp())
+    audit = _RecordingAudit()
+
+    tickets = build_seed_tickets(cfg)
+    upstream = _StubUpstream(
+        cfg,
+        [
+            _ticket_payload(tickets, "T-004"),
+            _ticket_payload(tickets, "T-003"),
+            _ticket_payload(tickets, "T-004"),
+        ],
+    )
+    app = create_app(
+        rate_limiter=UnlimitedRateLimiter(),
+        cfg=cfg,
+        clock=clock,
+        idp=_StubIdp(_bob_principal(exp_ts)),  # Bob has read_all permission for list_all_tickets
+        upstream=upstream,
+        audit=audit,
+        hmac_key_provider=lambda: asyncio.sleep(0, result=b"h" * 32),
+        hitl_repo=InMemoryHitlRepository(clock=clock),
+        tool_pin_repo=InMemoryToolPinRepository(initial_pins=build_authoritative_tool_pins(cfg)),
+    )
+
+    with TestClient(app) as client:
+        # list_my_tickets with limit/offset
+        r1 = _call_mcp(client, "tickets-mcp-server.list_my_tickets", {"limit": 5, "offset": 0})
+        assert r1.status_code == 200
+        result1 = r1.json()["result"]
+        assert not result1["isError"]
+
+        # list_all_tickets with limit/offset and status
+        r2 = _call_mcp(client, "tickets-mcp-server.list_all_tickets", {"limit": 10, "offset": 0, "status": "OPEN"})
+        assert r2.status_code == 200
+        result2 = r2.json()["result"]
+        assert not result2["isError"]
+
+        # list_all_tickets with only offset (default limit should be forwarded)
+        r3 = _call_mcp(client, "tickets-mcp-server.list_all_tickets", {"offset": 3})
+        assert r3.status_code == 200
+        result3 = r3.json()["result"]
+        assert not result3["isError"]
+
+        # Verify limit/offset forwarding — raw arguments are forwarded as-is
+        # (the upstream MCP tool handler fills in defaults internally)
+        assert len(upstream.received_arguments) >= 3
+        assert upstream.received_arguments[0] == {"limit": 5, "offset": 0}
+        assert upstream.received_arguments[1] == {"limit": 10, "offset": 0, "status": "OPEN"}  # status is upcased via TicketStatus enum
+        assert upstream.received_arguments[2] == {"offset": 3}  # no limit passed; default filled by upstream tool handler
+
+        # list_my_tickets with unexpected arg -> SCHEMA_VALIDATION_ERROR (returns isError=True, not HTTP 400)
+        r4 = _call_mcp(client, "tickets-mcp-server.list_my_tickets", {"unknown": True})
+        assert r4.status_code == 200
+        result4 = r4.json()["result"]
+        assert result4["isError"] is True
+        assert result4.get("structuredContent", {}).get("error_code") == "SCHEMA_VALIDATION_ERROR"
+
+        # list_all_tickets with unexpected arg -> SCHEMA_VALIDATION_ERROR
+        r5 = _call_mcp(client, "tickets-mcp-server.list_all_tickets", {"unknown": True})
+        assert r5.status_code == 200
+        result5 = r5.json()["result"]
+        assert result5["isError"] is True
+        assert result5.get("structuredContent", {}).get("error_code") == "SCHEMA_VALIDATION_ERROR"
+
+
+def _max_size_ticket_payload() -> dict[str, Any]:
+    """Build a single worst-case ticket payload approaching max typical ticket size."""
+    return {
+        "content": [
+            {
+                "type": "text",
+                "text": json.dumps({
+                    "tickets": [{
+                        "id": "T-WORST",
+                        "subject": "X" * 200,
+                        "body": "Y" * 4000,
+                        "internal_note": "Z" * 2000,
+                        "draft_reply": "W" * 2000,
+                        "status": "open",
+                        "owner_email": "alice@support.local",
+                        "created_at": "2026-01-01T00:00:00+00:00",
+                    }]
+                }),
+            }
+        ],
+        "structuredContent": {
+            "tickets": [{
+                "id": "T-WORST",
+                "subject": "X" * 200,
+                "body": "Y" * 4000,
+                "internal_note": "Z" * 2000,
+                "draft_reply": "W" * 2000,
+                "status": "open",
+                "owner_email": "alice@support.local",
+                "created_at": "2026-01-01T00:00:00+00:00",
+            }]
+        },
+        "isError": False,
+    }
+
+
+def test_pagination_page_size_within_max_response_bytes() -> None:
+    """Verify that a page of default_limit worst-case tickets fits under max_response_bytes."""
+    cfg_raw = load_config(profile="test").model_dump(mode="json")
+    cfg = AppConfig.model_validate(cfg_raw)
+    clock = FrozenClock(datetime(2026, 12, 12, 12, 0, 0, tzinfo=UTC))
+    exp_ts = int((clock.now() + timedelta(minutes=5)).timestamp())
+    audit = _RecordingAudit()
+
+    # A page of the configured default size, every ticket at its schema maximums
+    default_limit = cfg.tickets.default_page_size
+    ticket_list = []
+    for i in range(default_limit):
+        ticket_list.append({
+            "id": f"T-WORST-{i}",
+            "subject": "X" * 200,
+            "body": "Y" * 4000,
+            "internal_note": "Z" * 2000,
+            "draft_reply": "W" * 2000,
+            "status": "open",
+            "owner_email": "alice@support.local",
+            "created_at": "2026-01-01T00:00:00+00:00",
+        })
+    big_payload = {
+        "content": [
+            {
+                "type": "text",
+                "text": json.dumps({"tickets": ticket_list}),
+            }
+        ],
+        "structuredContent": {"tickets": ticket_list},
+        "isError": False,
+    }
+
+    upstream = _StubUpstream(cfg, [big_payload])
+    app = create_app(
+        rate_limiter=UnlimitedRateLimiter(),
+        cfg=cfg,
+        clock=clock,
+        idp=_StubIdp(_alice_principal(exp_ts)),
+        upstream=upstream,
+        audit=audit,
+        hmac_key_provider=lambda: asyncio.sleep(0, result=b"h" * 32),
+        hitl_repo=InMemoryHitlRepository(clock=clock),
+        tool_pin_repo=InMemoryToolPinRepository(initial_pins=build_authoritative_tool_pins(cfg)),
+    )
+
+    with TestClient(app) as client:
+        r = _call_mcp(client, "tickets-mcp-server.list_my_tickets", {"limit": default_limit, "offset": 0})
+        assert r.status_code == 200
+        payload = r.json()
+        assert "result" in payload
+        result = payload["result"]
+        assert result["structuredContent"] is not None
+        # Ensure serialized response body fits under max_response_bytes
+        serialized = json.dumps(payload).encode("utf-8")
+        max_bytes = cfg.mcp_gateway.max_response_bytes
+        assert len(serialized) < max_bytes, (
+            f"Response {len(serialized)} bytes exceeds max {max_bytes}"
+        )

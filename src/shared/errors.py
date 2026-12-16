@@ -148,6 +148,14 @@ class ConflictError(ServiceError):
     default_public_message = "Resource state conflict."
 
 
+class LLMTimeoutError(ServiceError):
+    """Live LLM request exceeded timeout (HTTP 504)."""
+
+    default_code = "LLM_TIMEOUT"
+    default_http_status = 504
+    default_public_message = "LLM request timed out."
+
+
 class RateLimitExceededError(ServiceError):
     """Fixed-window request quota exceeded (HTTP 429)."""
 
@@ -159,3 +167,13 @@ class RateLimitExceededError(ServiceError):
 def service_error_to_http(err: ServiceError, correlation_id: str) -> tuple[int, dict[str, Any]]:
     """Map any ServiceError consistently to a client-safe (http_status, json_body) pair."""
     return err.http_status, err.to_envelope(correlation_id).model_dump()
+
+
+def service_error_headers(err: ServiceError, correlation_id: str) -> dict[str, str]:
+    """Return client-safe response headers for a ServiceError (Retry-After on 429)."""
+    headers = {"X-Correlation-Id": correlation_id}
+    if isinstance(err, RateLimitExceededError):
+        retry_after = err.details.get("retry_after_seconds")
+        if isinstance(retry_after, int) and retry_after >= 0:
+            headers["Retry-After"] = str(retry_after)
+    return headers

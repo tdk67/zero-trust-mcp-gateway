@@ -32,6 +32,7 @@ from src.shared.schemas import (
     ToolDescriptor,
     VerifiedPrincipal,
 )
+from tests.support.rate_limiters import UnlimitedRateLimiter
 from tests.support.clocks import FrozenClock
 from tests.support.fake_jwt import make_unsigned_jwt
 
@@ -209,6 +210,7 @@ def test_hitl_routes_enforce_auth_pre_epoch_guard_audit_and_correlation_id() -> 
         resets.append("reset")
 
     app = create_app(
+        rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_FakeIdp(tokens),
@@ -340,6 +342,7 @@ def test_pending_dedup_boundary_reject_and_lazy_expiry_via_clockport() -> None:
     audit = _InMemoryAudit()
     bob_tok = _principal(sub="bob-sub", role="support_manager", exp_ts=exp_ts)
     app = create_app(
+        rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_FakeIdp({"bob-hitl": bob_tok}),
@@ -422,6 +425,7 @@ def test_fail_closed_audit_and_dependency_unavailable_propagation() -> None:
     repo_no_audit = InMemoryHitlRepository(clock=clock)
     pending_no_audit = _create_pending(repo_no_audit, clock, sub="bob-sub", ttl_seconds=10)
     app_no_audit = create_app(
+        rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_FakeIdp({"bob-hitl": bob_tok}),
@@ -456,6 +460,7 @@ def test_fail_closed_audit_and_dependency_unavailable_propagation() -> None:
 
     audit = _InMemoryAudit()
     app_fail_repo = create_app(
+        rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_FakeIdp({"bob-hitl": bob_tok}),
@@ -488,6 +493,7 @@ def test_require_distinct_approver_and_execution_lifecycle_concurrency() -> None
         "bob2-hitl": _principal(sub="bob2-sub", role="support_manager", exp_ts=exp_ts),
     }
     app = create_app(
+        rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_FakeIdp(tokens),

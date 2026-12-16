@@ -44,6 +44,7 @@ from src.shared.schemas import (
     VerifiedPrincipal,
 )
 from src.tickets_mcp_server.tools import TicketToolRegistry
+from tests.support.rate_limiters import UnlimitedRateLimiter
 from tests.support.clocks import FrozenClock
 from tests.support.fake_jwt import make_unsigned_jwt
 
@@ -281,6 +282,7 @@ def _build_gateway_bundle() -> tuple[Any, InMemoryHitlRepository, _RealEs256Tran
     upstream = _RecordingUpstream()
     audit = _InMemoryAudit()
     app = create_gateway_app(
+        rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=idp,
@@ -556,6 +558,7 @@ def test_hitl_execution_failures_and_fail_closed_audit_503_guards() -> None:
     audit2 = _ToggleAudit()
     upstream2 = _RecordingUpstream()
     app2 = create_gateway_app(
+        rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=idp,
@@ -585,6 +588,7 @@ def test_hitl_execution_failures_and_fail_closed_audit_503_guards() -> None:
             return res
 
     app2_flip = create_gateway_app(
+        rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=idp,

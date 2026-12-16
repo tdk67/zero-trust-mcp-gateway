@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from typing import Any
@@ -10,6 +11,8 @@ from fastapi import FastAPI, Header, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from src.ai_agent.adapters.factory import build_agent_adapters
+from src.ai_agent.adapters.live_llm import LiveLLMAdapter
 from src.ai_agent.mcp_client import GatewayMcpClient
 from src.ai_agent.orchestrator import AgentOrchestrator, GatewayClientPort
 from src.shared.audit_client import sanitize_correlation_id
@@ -80,6 +83,9 @@ def create_app(
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         owns_idp = state.idp is None
         owns_mcp = state.mcp_client is None
+        owns_adapters = state.adapters is None
+        if state.adapters is None:
+            state.adapters = build_agent_adapters(resolved_cfg, os.environ)
         if owns_idp:
             bao = await startup_openbao_from_config(resolved_cfg, resolved_clock)
             state.openbao_client = bao
@@ -113,6 +119,10 @@ def create_app(
                 await state.mcp_client.aclose()
             if owns_idp and state.idp is not None and hasattr(state.idp, "aclose"):
                 await state.idp.aclose()
+            if owns_adapters:
+                for adapter in state.adapters.values():
+                    if isinstance(adapter, LiveLLMAdapter):
+                        await adapter.aclose()
             if state.openbao_client is not None:
                 await state.openbao_client.aclose()
 

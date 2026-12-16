@@ -364,6 +364,29 @@ services:
       - data-gateway
       - idp-mcp
 
+  # ------------------------------------------------------------------ #
+  # Optional Ollama LLM for live_llm mode (Milestone C, §2.3).
+  # Provide a model at http://ollama:11434.  Enable with:
+  #   docker compose --profile live-llm up -d
+  # ------------------------------------------------------------------ #
+  ollama:
+    profiles: ["live-llm"]
+    image: ollama/ollama:0.5.7
+    command: ["serve"]
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "ollama list >/dev/null 2>&1 || exit 1",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    networks:
+      - llm-egress
+    volumes:
+      - ollama_data:/root/.ollama
+
   ai-agent:
     image: ztmcp-python:local
     command:
@@ -378,6 +401,10 @@ services:
       ]
     environment:
       APP_PROFILE: default
+      # Pass-through (no interpolation): set it in .env or the shell. Only read when
+      # config.json llm.live_enabled is true with an external provider; ai-agent then
+      # fails fast at startup if it is missing or empty.
+      EXTERNAL_LLM_API_KEY:
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -519,6 +546,9 @@ volumes:
       type: tmpfs
       device: tmpfs
       o: "size=1m,uid=1000,gid=1000,mode=0700"
+  ollama_data:
+    driver: local
+
   secrets_tester:
     driver: local
     driver_opts:

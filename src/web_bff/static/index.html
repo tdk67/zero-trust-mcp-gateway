@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zero-Trust MCP Gateway Lab</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1>Zero-Trust MCP Gateway Lab</h1>
+    <div id="auth-bar">
+      <span id="whoami">Not signed in</span>
+      <button id="btn-login" type="button">Sign in</button>
+      <button id="btn-register" type="button">Register</button>
+      <button id="btn-logout" type="button" class="hidden">Sign out</button>
+    </div>
+  </header>
+
+  <p id="global-error" class="error-msg hidden" role="alert"></p>
+
+  <main id="app" class="hidden">
+    <section class="panel" id="tickets-panel">
+      <h2>Manual ticket actions</h2>
+      <div class="row">
+        <button id="btn-list-mine" type="button">List my tickets</button>
+        <button id="btn-list-all" type="button" data-scope="tickets:read_all">List all tickets</button>
+      </div>
+      <form id="form-create" class="stack">
+        <h3>Create ticket</h3>
+        <input id="create-subject" maxlength="200" placeholder="Subject" required>
+        <textarea id="create-body" maxlength="4000" placeholder="Describe the issue" required></textarea>
+        <button type="submit">Create</button>
+      </form>
+      <form id="form-triage" class="stack" data-scope="tickets:triage">
+        <h3>Triage ticket</h3>
+        <input id="triage-id" placeholder="Ticket id (e.g. T-001)" required>
+        <select id="triage-category">
+          <option value="BUG">BUG</option>
+          <option value="BILLING">BILLING</option>
+          <option value="FEATURE">FEATURE</option>
+          <option value="GENERAL" selected>GENERAL</option>
+        </select>
+        <textarea id="triage-note" maxlength="2000" placeholder="Internal note" required></textarea>
+        <textarea id="triage-reply" maxlength="2000" placeholder="Draft reply" required></textarea>
+        <button type="submit">Triage</button>
+      </form>
+      <form id="form-refund" class="stack" data-scope="tickets:refund">
+        <h3>Refund ticket (manager)</h3>
+        <input id="refund-id" placeholder="Ticket id" required>
+        <input id="refund-amount" type="number" min="1" placeholder="Amount (cents)" required>
+        <input id="refund-reason" maxlength="500" placeholder="Reason" required>
+        <button type="submit">Refund</button>
+      </form>
+      <form id="form-delete" class="stack" data-scope="tickets:delete">
+        <h3>Delete ticket (manager)</h3>
+        <input id="delete-id" placeholder="Ticket id" required>
+        <button type="submit" class="danger">Delete</button>
+      </form>
+      <p id="tickets-status" class="status"></p>
+      <ul id="tickets-list" class="list"></ul>
+    </section>
+
+    <section class="panel" id="chat-panel">
+      <h2>AI support assistant</h2>
+      <form id="form-chat" class="stack">
+        <label for="chat-mode">Agent mode</label>
+        <select id="chat-mode">
+          <option value="deterministic" selected>deterministic</option>
+          <option value="live_llm">live_llm</option>
+          <option value="adversarial">adversarial (compromised planner)</option>
+        </select>
+        <textarea id="chat-prompt" maxlength="4000" placeholder="e.g. List my tickets" required></textarea>
+        <button type="submit">Send</button>
+      </form>
+      <p id="chat-status" class="status"></p>
+      <div id="chat-reply" class="reply"></div>
+      <ul id="chat-tool-calls" class="list"></ul>
+
+      <h2>Pending refund approvals</h2>
+      <p class="hint">Visible to support managers; another person's request needs your decision.</p>
+      <p id="hitl-status" class="status"></p>
+      <ul id="hitl-list" class="list"></ul>
+    </section>
+
+    <section class="panel" id="inspector-panel">
+      <h2>Live Security Inspector</h2>
+      <label for="correlation-filter">Filter audit feed by correlation id</label>
+      <input id="correlation-filter" placeholder="correlation id (empty = all)">
+      <p id="inspector-status" class="status"></p>
+      <h3>User token (decoded claims)</h3>
+      <pre id="claims-user"></pre>
+      <h3>Agent tokens (last chat)</h3>
+      <pre id="claims-agent"></pre>
+      <h3>tools/list (last chat)</h3>
+      <ul id="tools-list" class="list"></ul>
+      <h3>Audit feed</h3>
+      <ul id="audit-feed" class="list"></ul>
+    </section>
+  </main>
+
+  <dialog id="hitl-dialog">
+    <h2>Approve refund?</h2>
+    <p>Ticket <strong id="hitl-ticket"></strong>, amount <strong id="hitl-amount"></strong> cents</p>
+    <p>Reason: <span id="hitl-reason"></span></p>
+    <p>Requested by <span id="hitl-requester"></span></p>
+    <div class="row">
+      <button id="hitl-approve" type="button">Approve</button>
+      <button id="hitl-reject" type="button" class="danger">Reject</button>
+      <button id="hitl-cancel" type="button">Close</button>
+    </div>
+  </dialog>
+</body>
+</html>

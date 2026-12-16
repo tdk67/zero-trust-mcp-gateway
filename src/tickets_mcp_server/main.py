@@ -263,6 +263,7 @@ def create_app(
                     send,
                     corr_id=corr_id,
                     get_captured_error=lambda: req_ctx.service_error,
+                    unauthorized_challenge=None,
                 )
             finally:
                 _CURRENT_CTX.reset(ctx_token)

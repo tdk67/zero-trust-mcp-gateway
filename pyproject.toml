@@ -29,11 +29,15 @@ dev = [
 [tool.ruff.lint]
 select = ["F", "B", "ARG"]
 
+[tool.ruff]
+exclude = ["venv", ".venv", "src/web_bff/static/*.js"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests/unit"]
 pythonpath = ["."]
 markers = [
     "spike: Phase 0 live infrastructure spike tests",
     "integration: Tier 2 full-stack integration tests running inside tester container",
+    "live_llm: opt-in calls to the real configured LLM provider (tests/live, needs the API key)",
 ]
 addopts = "-m 'not spike'"

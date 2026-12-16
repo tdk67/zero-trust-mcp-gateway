@@ -34,6 +34,17 @@ def app_cfg() -> AppConfig:
 
 @pytest.fixture(scope="session")
 def tester_openbao_auth(app_cfg: AppConfig) -> tuple[str, dict[str, Any]]:
+    return openbao_approle_login(app_cfg)
+
+
+@pytest.fixture
+def fresh_openbao_login(app_cfg: AppConfig) -> Callable[[], tuple[str, dict[str, Any]]]:
+    """A new, independent tester AppRole token (safe to revoke inside one test)."""
+    return lambda: openbao_approle_login(app_cfg)
+
+
+def openbao_approle_login(app_cfg: AppConfig) -> tuple[str, dict[str, Any]]:
+    """Log in with the tester AppRole; returns (client_token, lookup-self data)."""
     approle_path = Path(app_cfg.openbao.secrets_dir) / "approle.json"
     assert approle_path.exists(), f"Missing tester AppRole credentials at {approle_path}"
     creds = json.loads(approle_path.read_text(encoding="utf-8"))
@@ -225,8 +236,16 @@ def bff_login(
         )
         assert kc_submit.status_code in (302, 303), kc_submit.text[:300]
         cb_r = c.get(kc_submit.headers["location"])
-        assert cb_r.status_code == 200, cb_r.text
+        assert cb_r.status_code == 303, cb_r.text
+        assert cb_r.headers["location"] == app_cfg.session.post_login_redirect_path
         assert "zt_session" in c.cookies
+        # Same-origin proof web-bff requires on state-changing requests (DESIGN §3.6).
+        c.headers.update(
+            {
+                app_cfg.session.csrf_header_name: app_cfg.session.csrf_header_value,
+                "Origin": app_cfg.session.allowed_origins[0],
+            }
+        )
         return c
 
     try:

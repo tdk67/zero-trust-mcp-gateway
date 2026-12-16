@@ -27,6 +27,7 @@ from src.shared.audit_client import build_audit_event
 from src.shared.config import AppConfig, McpServerConfig
 from src.shared.errors import (
     AuditUnavailable,
+    AuthError,
     DependencyUnavailable,
     ForbiddenError,
     RateLimitExceededError,
@@ -58,6 +59,13 @@ from src.shared.token_cache import TokenExchangeCache
 
 __all__ = ["HttpMcpUpstreamClient", "McpGatewayProxy", "parse_namespaced_tool"]
 
+
+# Policy denials keep their HTTP status: 401 (missing/expired token) stays 401 so the
+# edge adds WWW-Authenticate; 429 carries Retry-After; everything else is 403.
+_DECISION_ERRORS: dict[int, type[ServiceError]] = {
+    401: AuthError,
+    429: RateLimitExceededError,
+}
 
 class McpGatewayProxy:
     """Coordinates discovery, policy rules, per-server Hop 2 exchange, caching, and audit."""
@@ -233,16 +241,11 @@ class McpGatewayProxy:
         message: str,
         details: dict[str, Any],
     ) -> NoReturn:
-        if http_status == 429:
-            raise RateLimitExceededError(
-                message,
-                code=decision_reason,
-                public_message=message,
-                details=details,
-            )
-        raise ForbiddenError(
+        error_cls = _DECISION_ERRORS.get(http_status, ForbiddenError)
+        raise error_cls(
             message,
             code=decision_reason,
+            http_status=http_status,
             public_message=message,
             details=details,
         )

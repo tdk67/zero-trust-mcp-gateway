@@ -13,7 +13,12 @@ from starlette.types import Message, Receive, Scope, Send
 
 from src.shared.audit_client import sanitize_correlation_id
 from src.shared.config import AppConfig
-from src.shared.errors import ServiceError, TokenInvalid, service_error_to_http
+from src.shared.errors import (
+    ServiceError,
+    TokenInvalid,
+    service_error_headers,
+    service_error_to_http,
+)
 from src.shared.openbao_client import OpenBaoClient
 from src.shared.ports import ClockPort
 
@@ -33,7 +38,7 @@ def register_service_error_handler(app: FastAPI) -> None:
         return JSONResponse(
             status_code=status,
             content=body,
-            headers={"X-Correlation-Id": corr_id},
+            headers=service_error_headers(exc, corr_id),
         )
 
 
@@ -117,8 +122,13 @@ async def handle_stateless_mcp_request(
     *,
     corr_id: str,
     get_captured_error: Callable[[], ServiceError | None],
+    unauthorized_challenge: str | None,
 ) -> None:
-    """Run stateless MCP handle_request while surfacing raised ServiceErrors with proper HTTP status."""
+    """Run stateless MCP handle_request while surfacing raised ServiceErrors with proper HTTP status.
+
+    ``unauthorized_challenge`` is the ``WWW-Authenticate`` value added to 401 responses
+    (the gateway's RFC 9728 resource-metadata hint), or None for services without one.
+    """
     buffered: list[Message] = []
 
     async def _capturing_send(message: Message) -> None:
@@ -128,11 +138,10 @@ async def handle_stateless_mcp_request(
     captured = get_captured_error()
     if captured is not None:
         status, body = service_error_to_http(captured, corr_id)
-        resp = JSONResponse(
-            status_code=status,
-            content=body,
-            headers={"X-Correlation-Id": corr_id},
-        )
+        headers = service_error_headers(captured, corr_id)
+        if status == 401 and unauthorized_challenge is not None:
+            headers["WWW-Authenticate"] = unauthorized_challenge
+        resp = JSONResponse(status_code=status, content=body, headers=headers)
         await resp(scope, receive, send)
         return
 

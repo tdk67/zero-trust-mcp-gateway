@@ -308,13 +308,20 @@ flowchart TD
 
 ### Milestone C — Audit Telemetry, Rate Limiting, Dynamic Secrets, Web UI & NFRs
 
+> **Status (post-`review_14` remediation):** `T-12`, `T-13a`, `T-13b` and the unit-tier parts of
+> `T-15` pass in `uv run pytest`. `T-14` and the live parts of `T-15` (cold boot, 3 same-stack runs,
+> UI refresh on the real stack) are written but **not yet verified on live Compose**.
+>
+> **Scope decision:** `LiveLLMAdapter` includes tool calling (v1). The default live provider is
+> OpenRouter (OpenAI-compatible dialect); Ollama is the optional local dialect.
+
 #### `T-12` — `mcp-gateway` Rate Limiter, `GET /api/v1/telemetry` & `ai-agent` `LiveLLMAdapter`
 - **Estimate:** `4h`
 - **Dependencies:** `T-11`
 - **Traces To:** `FR-9, FR-11, NFR-2` / `DESIGN §1 (ADR-8, ADR-9), §3.5, §3.6, §5.2`
-- **Scope:** `src/mcp_gateway/rules/rate_limit.py`, `src/mcp_gateway/telemetry_routes.py`, `src/ai_agent/adapters/live_llm.py`, `tests/unit/test_telemetry_and_llm.py`
-- **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_telemetry_and_llm.py` fails (`exit != 0`).
-- **Post-Task Verification:** `uv run pytest tests/unit/test_telemetry_and_llm.py -v` passes (`exit 0`): confirms fixed `60s` Postgres rate limiter keyed on `(human_sub, agent_client_id)`, `GET /api/v1/telemetry` enforcing `aud == "mcp-gateway-telemetry"` + `human_sub` RBAC + `token_summary` payloads, and `LiveLLMAdapter` mocking Ollama/external endpoints.
+- **Scope:** `src/mcp_gateway/rules/rate_limit.py`, `src/mcp_gateway/telemetry_routes.py`, `src/mcp_gateway/main.py` (wiring: `RateLimitRule` after `JwtAuthRule` in the request chain, counting `tools/call` only; `TelemetryService` + router mounted in lifespan), `src/ai_agent/adapters/live_llm.py`, `src/ai_agent/adapters/factory.py`, `tests/unit/test_rate_limit_and_telemetry.py`, `tests/unit/test_live_llm.py`, `tests/live/test_live_llm_provider.py`
+- **Pre-Task Check (Fails Before):** `uv run pytest tests/unit/test_rate_limit_and_telemetry.py tests/unit/test_live_llm.py` fails (`exit != 0`).
+- **Post-Task Verification:** `uv run pytest tests/unit/test_rate_limit_and_telemetry.py tests/unit/test_live_llm.py -v` passes (`exit 0`): confirms fixed `60s` Postgres rate limiter keyed on `(human_sub, agent_client_id)`, `GET /api/v1/telemetry` enforcing `aud == "mcp-gateway-telemetry"` + `human_sub` RBAC + public event payloads (`token_summary`, no `args_hmac_sha256`), and `LiveLLMAdapter` running a bounded tool-calling loop against mocked OpenRouter/Ollama endpoints. Opt-in real-provider check: `uv run --env-file .env pytest tests/live -m live_llm`.
 - **Definition of Done:** Gateway limiter, telemetry API, and `LiveLLMAdapter` verified.
 
 #### `T-13a` — `web-bff` (`:8005`) Full OIDC PKCE, Refresh Rotation, Multi-Exchange & CSRF/CSP
@@ -341,14 +348,14 @@ flowchart TD
 - **Traces To:** `FR-9, FR-10` / `DESIGN §3.5, §4.6, §6.2, §8.3`
 - **Scope:** `tests/integration/test_at6_audit_ratelimit.py`, `tests/integration/test_at7_dynamic_secrets.py`
 - **Pre-Task Check (Fails Before):** `docker compose run --rm tester uv run pytest tests/integration/test_at6_audit_ratelimit.py tests/integration/test_at7_dynamic_secrets.py` fails (`exit != 0`).
-- **Post-Task Verification:** `docker compose run --rm tester uv run pytest tests/integration/test_at6_audit_ratelimit.py tests/integration/test_at7_dynamic_secrets.py -v` passes (`exit 0`): verifies `AT-6a` correlation trace + `token_summary`, `AT-6b` `mcp-gateway` `429` isolation, `AT-6b-apigw` ephemeral-`sub` throttling, `AT-7.1` leases `<= 300s`, `AT-7.2` `pg_terminate_backend` DB lease revocation & hot-swap recovery + periodic AppRole soak (`> 2x` period with DB queries succeeding throughout) + AppRole token revocation cascading child DB termination and failing closed (`503`), and `AT-7.3` `secret_scan.py = 0` hits.
+- **Post-Task Verification:** `docker compose run --rm tester uv run pytest tests/integration/test_at6_audit_ratelimit.py tests/integration/test_at7_dynamic_secrets.py -v` passes (`exit 0`): verifies `AT-6a` correlation trace + `token_summary`, `AT-6b` `mcp-gateway` `429` isolation, `AT-6b-apigw` ephemeral-`sub` throttling, `AT-7.1` leases `<= 300s`, `AT-7.2` OpenBao lease revocation (revocation statements run `pg_terminate_backend`) killing open sessions, with `tickets-api` failing closed (`503`) or hot-swapping to a fresh lease + periodic AppRole soak (`> 2x` period with DB queries succeeding throughout) + AppRole token revocation cascading to its child DB leases (service-side fail-closed `503` on lost secrets is covered by unit tests), and `AT-7.3` `secret_scan.py = 0` hits.
 - **Definition of Done:** All `AT-6` and `AT-7` tests pass on live Compose.
 
 #### `T-15` — UI Walkthrough, NFR Benchmarks, Negative Security Suite (`T-UI-1`, `T-NFR-3`–`6`) & Final `README.md`
 - **Estimate:** `4h`
 - **Dependencies:** `T-14`
 - **Traces To:** `FR-11, NFR-1, NFR-2, NFR-3, NFR-4, NFR-5, NFR-6` / `DESIGN §2.4, §3.6, §6, §7.2, §8.3`
-- **Scope:** `tests/integration/test_ui_inspector.py`, `tests/integration/test_nfr_suite.py`, `README.md`
+- **Scope:** `tests/unit/test_web_bff.py` (`T-UI-1` walkthrough at the HTTP level), `tests/unit/test_nfr_benchmarks.py` (in-process `NFR-3`/`4`/`6` budgets), `tests/unit/test_negative_security.py` (`NFR-5` gateway negatives), `tests/integration/test_auth_and_crud.py` (live CSRF/CSP/static UI), `README.md`
 - **Pre-Task Check (Fails Before):** `docker compose run --rm tester uv run pytest tests/integration/test_ui_inspector.py tests/integration/test_nfr_suite.py` fails (`exit != 0`).
 - **Post-Task Verification:** Measure cold boot once (`<= 120s`), then run `docker compose run --rm tester uv run pytest tests/integration/ -v` **3 consecutive times offline on the same stack with `NFR-6` reset between runs** -> all 3 runs pass (`exit 0`, `0%` flakiness): verifies `T-UI-1` (`<= 2s` inspector refresh), `T-NFR-3` (steady-state GW `<= 100ms` p95, HITL step-up `<= 400ms` p95, suite `<= 60s`), `T-NFR-4` (fail-fast config + `secret_scan.py`), `T-NFR-5` (`redirect_uri`, `state`, CSRF, `test-short-ttl` expired JWT, fail-closed `503`), and `T-NFR-6` (`<= 2s` reset).
 - **Definition of Done:** Full catalog passes 3 consecutive same-stack runs cleanly and final `README.md` is complete.

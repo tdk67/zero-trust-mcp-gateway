@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from src.shared.config import AppConfig
@@ -50,6 +51,12 @@ class ResponseScanRule:
         self._email_re = re.compile(mg.pii_patterns.email_regex)
         self._injection_res = [re.compile(pat, re.IGNORECASE) for pat in mg.injection_marker_patterns]
         self._scan_timeout = float(mg.response_scan_timeout_seconds)
+        self._executor = ThreadPoolExecutor(
+            max_workers=mg.response_scan_max_workers, thread_name_prefix="response-scan"
+        )
+
+    async def aclose(self) -> None:
+        self._executor.shutdown(wait=False)
 
     def _scan_space_separated_run(self, run: str, counts: PiiCounter) -> str:
         """Scan a multi-token space-separated digit run in O(T) linear bounded windows."""
@@ -267,9 +274,10 @@ class ResponseScanRule:
         if ctx.raw_result is None:
             return None
 
+        loop = asyncio.get_running_loop()
         try:
             sanitized_result, pii_redacted_count, injection_flags = await asyncio.wait_for(
-                asyncio.to_thread(self._evaluate_sync, ctx.raw_result),
+                loop.run_in_executor(self._executor, self._evaluate_sync, ctx.raw_result),
                 timeout=self._scan_timeout,
             )
         except TimeoutError as exc:
