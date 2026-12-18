@@ -1,7 +1,7 @@
 # Implementation Plan: ZeroTrustMCPGateway
 
 **Document Altitude:** `IN WHAT ORDER, VERIFIED HOW` only (P1, P3, P5). Product requirements live in `PRD.md`; architecture, contracts, and ADRs live in `DESIGN.md`; accepted local-lab trade-offs live in `LIMITATIONS.md`.  
-**Total Effort:** `26` v1 tasks (`96.5h` nominal / ~`100–120h` realistic human-engineer baseline across **Phase 0 Spikes** and **Milestones A, B, and C** — task estimates predict human engineering time rather than AI-assisted runs), plus **Milestone D** appended as a post-v1 TODO/design roadmap (`12h–16h` design & spike phase + `~20h–28h` implementation estimate) after Milestone C so Milestones B and C stay unchanged.  
+**Total Effort:** `26` v1 tasks (`96.5h` nominal / ~`100–120h` realistic human-engineer baseline across **Phase 0 Spikes** and **Milestones A, B, and C** — task estimates predict human engineering time rather than AI-assisted runs), plus **Milestone D** (designed: spikes and design done, `~56h` implementation in 15 tasks `T-17a`–`T-19d`), and planned **Milestone E** (persistence) and **Milestone F** (decision quality).  
 **Execution Environment Note:** Python unit tests and Phase 0 spikes run from repository root via `uv run pytest` (`-m spike` for spikes). On a fresh clone, enable repo hooks once via `git config core.hooksPath .githooks` (runs `scripts/secret_scan.py` and `scripts/generate_infra.py --check` on commit). Tier 2 full-stack integration tests run inside the Compose `tester` container (`docker compose run --rm tester uv run pytest tests/integration`). Container commands run via `docker compose` natively on Linux/macOS or inside your WSL2 Docker distro (e.g., `wsl -d <WSL_DISTRO> -- ...`) on Windows without machine-specific paths.
 
 ---
@@ -91,11 +91,20 @@ flowchart TD
         T14 --> T15["T-15: T-UI-1, NFRs & Final README"]
     end
 
-    subgraph MD["Milestone D: Scheduled / Unattended Agent Actions (Post-v1 TODO)"]
-        T15 --> T16a["T-16a: Spike — Offline Delegation (4h)"]
-        T16a --> T16b["T-16b: Design — PRD FR-12 & ADRs (4-6h)"]
-        T16b --> T16c["T-16c: Design Review & AT-8 Spec (4h)"]
-        T16c --> T17["T-17..T-19: Impl & AT-8 Suite (TODO, ~20-28h)"]
+    subgraph MD["Milestone D: Scheduled / Unattended Agent Actions (Designed)"]
+        T15 --> T16a["T-16a: Spikes 0D/0E (done)"]
+        T16a --> T16b["T-16b: PRD FR-12 + ADR-10..14 (done)"]
+        T16b --> T16c["T-16c: Contract freeze + AT-8 (done)"]
+        T16c --> T17a["T-17a: Keycloak 26.7.x upgrade (4h)"]
+        T17a --> T17b["T-17b..T-17d: Realm/infra, idempotency, refund invariants (11h)"]
+        T17b --> T18a["T-18a..T-18g: Gateway rules, async HITL, agent-scheduler, grants, dispatcher, actions, Jev (27h)"]
+        T18a --> T19a["T-19a..T-19d: BFF, UI, AT-8 suite, docs (14h)"]
+    end
+    subgraph ME["Milestone E: Persistence (Planned)"]
+        T19a --> T20["T-20a..T-20d: Volumes, OpenBao storage/unseal, restart tests"]
+    end
+    subgraph MF["Milestone F: Decision Quality (Planned)"]
+        T19a --> T21["Eval set, threshold sweep, shadow/auto, monitoring"]
     end
 
     T00a & T00b --> T01
@@ -362,19 +371,58 @@ flowchart TD
 
 ---
 
-### Milestone D — Scheduled / Unattended Delegated Agent Actions (Post-v1 TODO — Design First)
+### Milestone D — Scheduled / Unattended Delegated Agent Actions (Designed — Ready for Implementation)
 
 > [!NOTE]
-> **Placement Rationale:** Milestone D is intentionally scheduled **after Milestone C** rather than right after Milestone A so **Milestones B (`T-09a`–`T-11`) and C (`T-12`–`T-15`) remain untouched** and cleanly finish the v1 synchronous user-initiated lab. Unattended execution builds directly on Milestone B (HITL state machine, Transit JWS, tool pinning) and Milestone C (Web UI consent/revocation controls, telemetry, and live revocation tests).
+> **Status:** Design phase complete. `T-16a` spikes passed (`tests/spikes/RESULTS.md`: Spike `0D` 8/8 on Keycloak `26.7.5`, 7/8 on `26.2.5`; Spike `0E` 5/5). The design is `DESIGN §10` (`ADR-10`–`ADR-14`) and the requirement is `PRD FR-12`. **No implementation has started.** Tasks are ordered and each is `<= 4h`. Every task ends green (`uv run pytest -q`, `ruff`, `secret_scan`, `generate_infra --check`, arch guard) before commit.
 
-- **Phase 1 — Design & Spike Effort (`12h–16h` / ~`1.5–2` engineer-days before writing service code):**
-  - `T-16a` (`4h`) — **Keycloak `26.2.x` Offline Delegation Spike (`tests/spikes/`):** Verify how `offline_access` (narrowed to explicit delegation scopes) vs. persisted delegation grants vs. CIBA behave under Standard Token Exchange V2 without an active browser `sid`, verify subject-role changes on exchange, test token/session revocation propagation, and benchmark latency.
-  - `T-16b` (`4h–6h`) — **Requirements & Architecture Design (`PRD.md` `FR-12`, `DESIGN.md` `ADR-10`+):** Define explicit user consent, grant TTL/schedule bounds, narrower unattended privilege ceilings, encrypted grant storage (keyed via OpenBao), instant user kill-switch & offboarding cutoff, `sid`-decoupled async HITL (longer approval TTLs + pre-execution role/state re-validation), idempotency keys, circuit breakers, and `trigger_type`/`grant_id`/`schedule_id` audit extensions.
-  - `T-16c` (`4h`) — **Design & Threat-Model Review + `AT-8` Contract Freeze:** Freeze the `config.json` & Alembic schema contracts and specify deterministic attack tests (`AT-8`: revoked-grant replay, user role-downgrade drift, compromised scheduler credential, indirect prompt injection in unattended runs, and stale/race async HITL execution).
-- **Phase 2 — Post-Design Implementation & Verification Backlog (`TODO` — rough estimate `20h–28h`, to be decomposed into half-day `<= 4h` tasks after `T-16c`):**
-  - `T-17` (`~8h–12h`): Encrypted delegation grant repository, scheduler worker service/job runner, Keycloak offline token exchange integration, and revocation hooks.
-  - `T-18` (`~6h–8h`): Asynchronous `sid`-optional HITL extension + stale-state re-validation, unattended `PolicyRule` privilege ceiling, and unattended rate-limit/circuit breaker.
-  - `T-19` (`~6h–8h`): Web UI delegation/schedule consent & kill-switch screens, async HITL approval inbox, and live `AT-8` unattended attack suite.
+**Phase 1 — Design (done):**
+- `T-16a` (done) — Spikes `0D` (Keycloak offline delegation, both Keycloak versions) and `0E` (DBOS durable runs, lease rotation, dispatcher semantics, durable approval wait).
+- `T-16b` (done) — `PRD FR-12`; `DESIGN §10` (`ADR-10` delegation grant + Keycloak upgrade, `ADR-11` separate workload, `ADR-12` DBOS + dispatcher + idempotency, `ADR-13` async HITL + refund invariants, `ADR-14` DecisionPort).
+- `T-16c` (done) — Contract freeze: config keys (`§10.6`), data model (`§10.4`), `AT-8.1`–`AT-8.9` (`§10.7`).
+
+**Phase 2 — Implementation (`~56h`, 15 tasks):**
+
+| Task | Est. | Scope | Verification |
+|---|---|---|---|
+| `T-17a` | 4h | **Upgrade Keycloak `26.2.5` → `26.7.x`** (Compose, spike compose, docs pins). Re-run Spikes `0A`/`0B`/`0D` and the integration suite. Decide (with evidence) whether the interactive chain can drop `SAME_SESSION` refresh hops | Spike `0A` 12/12, `0D` 8/8, integration green on `26.7.x`; `RESULTS.md` updated |
+| `T-17b` | 4h | Realm + infra generator: `agent-scheduler` client (consent, offline lifespans), staff-only `offline_access` composite, `agent-scheduler-api` + `grants:manage`, networks `idp-scheduler`/`data-scheduler`, AppRole `scheduler-role`, Transit `delegation-grant`, DB `scheduler` + dynamic role; second seed manager `erin`; realm parity test extended from the spike overlay | `generate_infra --check`; realm parity unit test; `AT-2.5` matrix rows added |
+| `T-17c` | 4h | `tickets-api`: `Idempotency-Key` middleware + `tickets.idempotency_keys` (replay / `422` / `400`), `charge_amount_cents` + seeds, refund `<= charge`, customer projection without `internal_note`/`draft_reply` | Unit tests for all three idempotency outcomes, the refund limit and the projection |
+| `T-17d` | 3h | MCP `_meta.idempotency_key` propagation (`ai-agent` → `mcp-gateway` → `tickets-mcp-server` header); web UI sends a UUID key per action; audit migration (`trigger_type`, `grant_id`, `schedule_id`, `run_id`) | Unit + walking-skeleton integration tests |
+| `T-18a` | 4h | Gateway `UnattendedCeilingRule` (`azp == agent-scheduler`: RFC 7662 introspection `active`, action tool allowlist, create/delete deny, refund only via HITL) + `mcp_rate_limit_unattended` | Unit tests per rule branch; `GRANT_REVOKED` code |
+| `T-18b` | 4h | Async HITL: forced distinct approver for unattended, window from `_meta` clamped to config and grant expiry, `HITL_AWAITING_DECISION`, assertion claims `trigger_type`/`grant_sid`, `tickets-api` `$100` unattended cap | Unit tests incl. `AT-4` regressions |
+| `T-18c` | 4h | `agent-scheduler` skeleton: config schema, AppRole + leases, DBOS with custom engine (`run_migrations=False`), `db-migrate` runs Alembic + `dbos migrate`, health endpoint, Compose service | Service boots fail-fast; unit tests with doubles |
+| `T-18d` | 4h | Grant lifecycle: create (`PENDING_CONSENT`, PKCE, authorize URL), callback (code exchange, `typ == Offline`, `sub`/scope checks, Transit encryption), revoke (RFC 7009 + `cancel_workflow`), expiry, `INVALIDATED` on refresh failure | Unit tests; consent flow integration test via headless harness |
+| `T-18e` | 4h | Dispatcher (overlap skip, coalesced late run, `schedule:slot` IDs), schedules API, run-now, run records + reports, failure pause | Unit tests with `ClockPort`; ports Spike `0E` E4 as an integration test |
+| `T-18f` | 4h | Extract the shared orchestration library from `ai-agent` (no behaviour change); action registry (`triage_new_open_tickets`, `propose_billing_refunds`); `ScriptedDecisionAdapter`; templates; amount extraction | Existing `ai-agent` tests unchanged; new action unit tests |
+| `T-18g` | 3h | `JevDecisionAdapter` (OpenRouter, pinned model, verify endpoint), fuzzy-min gating, `tests/live` contract check (`live_decision`) | Live check green with the OpenRouter key (opt-in) |
+| `T-19a` | 4h | `web-bff`: `Scheduler_API_Token` exchange, `/api/grants`, `/api/schedules`, `/api/runs`, `/grants/callback` (state ↔ session binding), CSRF | `test_web_bff.py` extensions |
+| `T-19b` | 4h | UI: schedule form, grants list + Revoke, run history/report, approval inbox with expiry warning; Inspector shows `trigger_type` | Unit walkthrough + `T-UI-1` extension |
+| `T-19c` | 4h | `AT-8.1`–`AT-8.9` integration suite (deterministic) | 3 consecutive green runs |
+| `T-19d` | 2h | README, LIMITATIONS, demo, traceability, final review | Docs consistent with code |
+
+**Definition of Done:** all `AT-8` tests and the full v1 catalog pass 3 consecutive times on the same stack (Keycloak `26.7.x`); `FR-12` traceable from PRD to tests.
+
+### Milestone E — Durable Persistence & Restart Safety (Planned — Design First)
+- **Goal:** Grants, schedules, pending approvals, in-flight runs, audit and tickets survive `docker compose down`/`up` and a host reboot. In-flight runs continue from their last checkpoint.
+- **Scope:**
+  - Postgres on named volumes;
+  - OpenBao out of dev mode (persistent storage and an unseal strategy, decided in E's design);
+  - idempotent `openbao-init` that keeps existing keys, client secrets and Transit keys (incl. `delegation-grant`);
+  - realm imported once, with a migration path for later realm changes;
+  - an `NFR-6` reset that remains logical.
+- **Outline (to be decomposed after its design):** `T-20a` design + spike (OpenBao storage/unseal), `T-20b` volumes + init idempotency, `T-20c` realm migration path, `T-20d` restart test suite (kill/`down`/`up` mid-run and mid-approval).
+
+### Milestone F — Decision Quality (Planned)
+- **Goal:** Measure and control the quality of automatic decisions.
+- **Scope:**
+  - ~150 synthetic labelled tickets (reviewed by the owner);
+  - opt-in measurement suite against real Jev;
+  - cost-weighted threshold sweep (`20:1`, precision lower bound `>= 0.98`);
+  - 5% audit sample;
+  - correction capture;
+  - `SHADOW`/`AUTO` modes with a circuit breaker (`>5%` corrections over the last 50 decisions, only after `>= 50` decisions);
+  - Inspector metrics.
 
 ---
 
@@ -393,6 +441,7 @@ flowchart TD
 | `FR-9` | `DESIGN §1 (ADR-2, ADR-3, ADR-9), §3.5, §3.6, §5.2, §8.3` | `T-00b, T-03b, T-04, T-12, T-14` | `AT-6a`, `AT-6b`, `AT-6b-apigw` |
 | `FR-10` | `DESIGN §1 (ADR-4), §2.2, §4.6, §6.2, §8.3` | `T-02b-1, T-02b-2, T-03a, T-04, T-14` | `AT-7.1`..`AT-7.3` |
 | `FR-11` | `DESIGN §1 (ADR-5, ADR-8, ADR-9), §2.2, §3.6, §8.3` | `T-12, T-13a, T-13b, T-15` | `T-UI-1` |
+| `FR-12` | `DESIGN §10 (ADR-10..ADR-14)` | `T-16a`–`T-19d` | `AT-8.1`..`AT-8.9`, Spikes `0D`/`0E` |
 | `NFR-1` | `DESIGN §2.1–2.3, §8` | `T-01, T-02a, T-02b-1, T-02b-2, T-02c, T-15` | `tests/integration/` (offline `tester` run) |
 | `NFR-2` | `DESIGN §1 (ADR-8), §3.6–3.7, §8` | `T-07a, T-12, T-15` | `test_agent_adapters.py`, `3x` same-stack reset runs |
 | `NFR-3` | `DESIGN §2.4, §8.2, §8.3` | `T-00a, T-00b, T-02c, T-15` | `T-NFR-3` |

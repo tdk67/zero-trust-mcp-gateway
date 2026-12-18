@@ -16,7 +16,11 @@
     "tickets_mcp_server": "tickets-mcp-server",
     "tickets_api": "tickets-api"
   },
-  "roles": ["customer", "support_agent", "support_manager"],
+  "roles": [
+    "customer",
+    "support_agent",
+    "support_manager"
+  ],
   "scopes": [
     "tickets:read_own",
     "tickets:create",
@@ -28,14 +32,38 @@
     "audit:read"
   ],
   "scope_roles": {
-    "tickets:read_own": ["customer", "support_agent", "support_manager"],
-    "tickets:create": ["customer", "support_agent", "support_manager"],
-    "tickets:read_all": ["support_agent", "support_manager"],
-    "tickets:triage": ["support_agent", "support_manager"],
-    "tickets:refund": ["support_manager"],
-    "tickets:delete": ["support_manager"],
-    "hitl:decide": ["support_manager"],
-    "audit:read": ["customer", "support_agent", "support_manager"]
+    "tickets:read_own": [
+      "customer",
+      "support_agent",
+      "support_manager"
+    ],
+    "tickets:create": [
+      "customer",
+      "support_agent",
+      "support_manager"
+    ],
+    "tickets:read_all": [
+      "support_agent",
+      "support_manager"
+    ],
+    "tickets:triage": [
+      "support_agent",
+      "support_manager"
+    ],
+    "tickets:refund": [
+      "support_manager"
+    ],
+    "tickets:delete": [
+      "support_manager"
+    ],
+    "hitl:decide": [
+      "support_manager"
+    ],
+    "audit:read": [
+      "customer",
+      "support_agent",
+      "support_manager"
+    ]
   },
   "client_access_token_lifespans_seconds": {
     "web_app": 300,
@@ -44,9 +72,18 @@
     "tickets_mcp_server": 60
   },
   "users": {
-    "alice": { "email": "alice@support.local", "role": "customer" },
-    "diana": { "email": "diana@support.local", "role": "support_agent" },
-    "bob": { "email": "bob@support.local", "role": "support_manager" }
+    "alice": {
+      "email": "alice@support.local",
+      "role": "customer"
+    },
+    "diana": {
+      "email": "diana@support.local",
+      "role": "support_agent"
+    },
+    "bob": {
+      "email": "bob@support.local",
+      "role": "support_manager"
+    }
   },
   "apisix_rate_limit": {
     "count": 3,
@@ -64,5 +101,47 @@
     "mailpit_poll_attempts": 15,
     "mailpit_poll_interval_seconds": 0.5,
     "readiness_connect_grace_seconds": 5
+  },
+  "delegation": {
+    "client_id": "agent-scheduler",
+    "access_token_lifespan_seconds": 300,
+    "offline_role": "offline_access",
+    "offline_scope": "offline_access",
+    "offline_eligible_roles": [
+      "support_agent",
+      "support_manager"
+    ],
+    "unattended_scopes": [
+      "tickets:read_own",
+      "tickets:read_all",
+      "tickets:triage"
+    ],
+    "offline_session_max_lifespan_seconds": 604800,
+    "offline_session_idle_timeout_seconds": 604800,
+    "latency_samples": 20,
+    "latency_budget_ms": {
+      "refresh_plus_hop1_p95_max": 300
+    }
+  },
+  "durable": {
+    "postgres_host_url": "127.0.0.1",
+    "postgres_host_port": 55432,
+    "postgres_internal_host": "spike-postgres",
+    "postgres_db": "scheduler",
+    "openbao_url": "http://127.0.0.1:8200",
+    "bao_db_mount": "database",
+    "bao_db_connection": "scheduler-db",
+    "bao_runtime_role": "scheduler-runtime",
+    "lease_default_ttl_seconds": 60,
+    "lease_max_ttl_seconds": 300,
+    "dbos_schema": "dbos",
+    "app_schema": "spike_app",
+    "worker_ready_timeout_seconds": 60,
+    "workflow_timeout_seconds": 90,
+    "schedule_run_seconds": 5,
+    "downtime_seconds": 12,
+    "recv_timeout_seconds": 6,
+    "schedule_interval_seconds": 3,
+    "dispatcher_poll_seconds": 0.5
   }
 }

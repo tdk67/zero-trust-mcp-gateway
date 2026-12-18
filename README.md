@@ -10,7 +10,7 @@ Enterprise AI agents connected via MCP inherit excessive human privileges, leak 
 ![Milestone B](https://img.shields.io/badge/Milestone%20B-Verified-16A34A)
 
 > [!TIP]
-> **Explore First:** Open the interactive 3D architecture & threat-flow visualizer at [`demo/index.html`](./demo/index.html) (`python -m http.server --directory demo 8088`) before booting the full 14-network container stack. **Milestones A & B** (all five microservices, 4-hop exchange, stored-parameter HITL with Transit `ES256` assertions, full-descriptor tool pinning, dual-channel PII/injection scanning, and `AT-1`–`AT-5` attack checks) are complete and verified; **Milestone C** (telemetry UI, rate limiting, live LLM agent) and **Milestone D** (scheduled agent actions) follow.
+> **Explore First:** Open the interactive 3D architecture & threat-flow visualizer at [`demo/index.html`](./demo/index.html) (`python -m http.server --directory demo 8088`) before booting the full 14-network container stack. Scenarios 1–8 show what is implemented; scenarios 9–11 (marked *Planned · Milestone D*) show the designed scheduled/unattended flows: consented offline grant, durable scheduled triage, async second-manager refund approval and the AT-8 containment cases. **Milestones A & B** (all five microservices, 4-hop exchange, stored-parameter HITL with Transit `ES256` assertions, full-descriptor tool pinning, dual-channel PII/injection scanning, and `AT-1`–`AT-5` attack checks) are complete and verified; **Milestone C** (telemetry UI, rate limiting, live LLM agent) and **Milestone D** (scheduled agent actions) follow.
 
 ---
 
@@ -294,7 +294,9 @@ start `docker compose --profile live-llm up -d`, then set `provider` `ollama`, `
 - [x] **Milestone A (`T-03a`–`T-08a`):** Shared JWT/OpenBao/Audit clients, Alembic migrations, `tickets-api`, `tickets-mcp-server`, `mcp-gateway`, `ai-agent`, `web-bff` walking skeleton, and `AT-1`–`AT-3` suite
 - [x] **Milestone B (`T-09a`–`T-11`):** Stored-parameter HITL state machine + Transit `ES256` assertions, full-descriptor tool pinning, field-aware dual-channel PII scanning, and `AT-4`–`AT-5` suite
 - [ ] **Milestone C (`T-12`–`T-15`):** ~~Telemetry API, fixed-window rate limits, `LiveLLMAdapter`~~ (**`T-12` components implemented and unit-tested** — telemetry route, fixed-window rate limiter and `LiveLLMAdapter`; the rate limiter and telemetry API are now wired into `mcp-gateway` (`main.py`): `RateLimitRule` after `JwtAuthRule`, `GET /api/v1/telemetry` mounted), full CSRF/XSS-hardened BFF + Live Security Inspector UI, `AT-6`–`AT-7`, and NFR benchmarks
-- [ ] **Milestone D (`T-16a`–`T-19`, Post-v1 TODO):** Design-first track (`12h–16h` spike & ADRs) + implementation (`~20h–28h`) for scheduled/unattended agent actions on behalf of absent users (offline delegation grants, revocation kill-switch, async HITL without `sid`, and `AT-8` attack suite)
+- [ ] **Milestone D (`T-16a`–`T-19d`, designed, not implemented):** scheduled and "Run now" agent actions on behalf of absent staff users. Covers consented Keycloak offline grants (needs the Keycloak `26.7.x` upgrade), a separate `agent-scheduler` workload, durable DBOS runs, idempotency keys, asynchronous approval by a second manager, refund limits and the `AT-8` attack suite. Design: `DESIGN §10`; spikes: `tests/spikes/RESULTS.md`; plan: ~56h in 15 tasks.
+- [ ] **Milestone E (planned):** persistence and restart safety (volumes, OpenBao storage/unseal, restart tests).
+- [ ] **Milestone F (planned):** decision quality (evaluation set, threshold tuning, shadow/auto modes, monitoring).
 
 ---
 
@@ -302,7 +304,7 @@ start `docker compose --profile live-llm up -d`, then set `provider` `ollama`, `
 
 - [PRD.md](./PRD.md) — Product requirements, personas, and acceptance criteria (`FR-1`–`FR-11`, `NFR-1`–`NFR-6`)
 - [DESIGN.md](./DESIGN.md) — Architecture decision log, trust boundaries, protocol contracts, and secret inventory
-- [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md) — Ordered task breakdown (`T-00a`–`T-19` across Milestones A–D)
+- [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md) — Ordered task breakdown (`T-00a`–`T-19d` across Milestones A–D, plus planned E and F)
 - [LIMITATIONS.md](./LIMITATIONS.md) — Accepted local-lab trade-offs and deferred scope
 - [tests/spikes/RESULTS.md](./tests/spikes/RESULTS.md) — Phase 0 spike latency and conformance records
 - [tests/integration/RESULTS.md](./tests/integration/RESULTS.md) — Milestones A & B live integration verification records

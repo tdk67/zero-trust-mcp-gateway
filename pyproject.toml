@@ -25,6 +25,9 @@ dev = [
     "pyyaml>=6.0.2",
     "ruff>=0.11.0",
 ]
+spike = [
+    "dbos>=3.8.0",
+]
 
 [tool.ruff.lint]
 select = ["F", "B", "ARG"]

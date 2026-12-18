@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -25,25 +26,39 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
             item.add_marker(pytest.mark.spike)
 
 
+class RedactedSecrets(dict[str, str]):
+    """Secret map whose repr never shows values (pytest prints call arguments on failures)."""
+
+    def __repr__(self) -> str:
+        return f"RedactedSecrets(keys={sorted(self)})"
+
+
 @pytest.fixture(scope="session")
 def spike_cfg() -> dict[str, Any]:
     load_dotenv(ROOT_DIR / ".env")
     cfg_path = SPIKE_DIR / "spike_config.json"
     if not cfg_path.exists():
         raise RuntimeError(f"Missing spike config: {cfg_path}")
-    return json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    # Optional comparison run against a second Keycloak version (Spike 0D only).
+    front = os.environ.get("SPIKE_KEYCLOAK_FRONT_URL")
+    if front:
+        cfg["keycloak_front_url"] = front
+        cfg["expected_issuer"] = f"{front}/realms/{cfg['realm']}"
+    return cfg
 
 
 @pytest.fixture(scope="session")
 def spike_secrets(spike_cfg: dict[str, Any]) -> dict[str, str]:
     c = spike_cfg["clients"]
-    return {
+    return RedactedSecrets({
         "user_password": require_env("SPIKE_USER_PASSWORD"),
         c["web_app"]: require_env("SPIKE_WEB_APP_SECRET"),
         c["ai_agent"]: require_env("SPIKE_AI_AGENT_SECRET"),
         c["mcp_gateway"]: require_env("SPIKE_MCP_GW_SECRET"),
         c["tickets_mcp_server"]: require_env("SPIKE_TMCP_SECRET"),
-    }
+        spike_cfg["delegation"]["client_id"]: require_env("SPIKE_SCHEDULER_SECRET"),
+    })
 
 
 @pytest.fixture(scope="session", autouse=True)

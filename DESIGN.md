@@ -1,7 +1,7 @@
 # System Design Document (DESIGN): ZeroTrustMCPGateway
 
 **Document Altitude:** System Architecture (`HOW` only). Requirements live in `PRD.md`; accepted local-lab trade-offs live in `LIMITATIONS.md`; ordered build tasks and Phase 0 verification spikes live in `IMPLEMENTATION_PLAN.md`.  
-**Source Requirements:** `PRD.md` (`FR-1`–`FR-11`, `NFR-1`–`NFR-6`)  
+**Source Requirements:** `PRD.md` (`FR-1`–`FR-12`, `NFR-1`–`NFR-6`; `FR-12` = Milestone D, designed in `§10`, not implemented)  
 **Pinned Infrastructure Versions:** `Keycloak 26.2.x`, `Apache APISIX 3.11.x`, `OpenBao 2.1.x`, `PostgreSQL 16.x`, `Mailpit 1.21.x`  
 **Runtime Target:** Local container stack (via WSL2 Docker / Docker Compose on Windows or native Docker on Linux/macOS) + Python 3.12+ (`uv`) services.
 
@@ -685,6 +685,7 @@ Accepted local-lab trade-offs are documented in `LIMITATIONS.md`.
 | `FR-9` | Dual-identity audit trail, telemetry & fixed-window rate limit | `§3.5`, `§3.6`, `§5.2`, `§8.3` | `ADR-2`, `ADR-3`, `ADR-9` |
 | `FR-10` | Dynamic short-lived secrets management | `§2.2`, `§4.6`, `§6`, `§8.3` | `ADR-4` |
 | `FR-11` | Minimal Web UI & Live Security Inspector | `§2.2`, `§3.6`, `§8.3` | `ADR-5`, `ADR-8`, `ADR-9` |
+| `FR-12` | Scheduled / unattended delegated actions (Milestone D, designed) | `§10` | `ADR-10`–`ADR-14` |
 | `NFR-1` | 100% local open-source stack, zero paid SaaS | `§2.1`–`§2.3`, `§8` | `ADR-1`–`ADR-5` |
 | `NFR-2` | Dual-mode agent (deterministic + adversarial + live LLM) | `§3.6`, `§3.7`, `§8` | `ADR-8` |
 | `NFR-3` | Startup (`<=120s`), steady-state GW (`<=100ms` p95), suite (`<=60s`) | `§2.4`, `§8.2`, `§8.3` | `ADR-2`, `ADR-3`, `ADR-7`, `ADR-8` |
@@ -694,13 +695,219 @@ Accepted local-lab trade-offs are documented in `LIMITATIONS.md`.
 
 ---
 
-## 10. Planned Future Architecture (TODO — Not Yet Designed)
+## 10. Milestone D — Scheduled / Unattended Delegated Agent Actions (Designed, Not Implemented)
 
-### Scheduled / Unattended Delegated Agent Actions (Milestone D — Design TODO)
-- **Status:** Tracked as an open architectural design item (`T-16a`–`T-16c` in `IMPLEMENTATION_PLAN.md`, scheduled **after** Milestone C so Milestones B and C remain unchanged). Not yet designed or implemented in v1.
-- **Scope Gap in Current Architecture:** Current ADRs (`ADR-1`, `ADR-5`, `ADR-6`) require a live interactive user session: `web-bff` pushes a short-lived `Agent_Handoff_Token` (`300s`), Keycloak propagates the browser `sid` via `SAME_SESSION`, and HITL approvals expire in `<= 300s` tied to that `sid`.
-- **Architectural Decisions Required Before Implementation (`T-16a`–`T-16c`):**
-  1. **Offline Delegation Grant Mechanism in Keycloak `26.2.x`:** Evaluate narrowly scoped `offline_access` refresh tokens vs. persisted pre-authorized delegation grants vs. Client-Initiated Backchannel Authentication (CIBA) when no browser `sid` is active.
-  2. **Grant Persistence, Consent & Revocation Controls:** Design an OpenBao-keyed encrypted grant/refresh-token store, explicit user-consented scope/schedule/expiry envelopes, a user-visible kill-switch, and instant cutoff on user offboarding or role downgrade.
-  3. **Asynchronous HITL Decoupling:** Separate background HITL requests from live `sid` matching, support configurable longer async approval windows + notification hooks, and re-validate current user roles/permissions plus live resource state before `EXECUTING`.
-  4. **Unattended Blast-Radius & Audit Contract:** Tag tokens and `audit.audit_events` rows with `trigger_type` (`"interactive"` vs. `"scheduled"`), `grant_id`, and `schedule_id`; enforce stricter unattended scope ceilings, dedicated unattended rate limits/circuit breakers, and idempotency keys for safe scheduler retries.
+**Status:** Designed (`T-16a` spikes `0D`/`0E` verified in `tests/spikes/RESULTS.md`; `T-16b`/`T-16c` = this section). Implementation tasks `T-17a`–`T-19d` are in `IMPLEMENTATION_PLAN.md`. Requirements are `PRD.md` `FR-12`. Nothing in this section is implemented yet.
+
+**Problem.** The v1 chain only works while the user is present: `web-bff` hands a `300s` `Agent_Handoff_Token` to `ai-agent`, and HITL approvals are bound to the browser `sid`. Milestone D lets a staff user authorize an agent, in advance, to run a defined action on their behalf while they are away. The authority stays narrow, time-bounded, revocable, auditable and enforced by the same layers as v1. Ticket triage and refunds are only the example domain; the decision logic stays deliberately thin.
+
+### 10.1 Scope
+
+| In scope | Out of scope (where it goes) |
+|---|---|
+| Two schedulable **actions**: `triage_new_open_tickets` (Support Agent / Manager) and `propose_billing_refunds` (Manager only) | Event-triggered runs (e.g. "on ticket created"): need an event-based architecture we don't have (`LIMITATIONS.md`) |
+| Fixed-interval schedules and **Run now**, both through the same durable run engine | Schedules created or changed by an LLM: schedules are created only through the UI form by a human |
+| Staff-only delegation grants with explicit Keycloak consent, `<= 7 days` | Customer grants (customers cannot obtain offline grants) |
+| Asynchronous HITL for refunds while the owner is away | Email notifications (UI inbox only) |
+| Idempotency keys on every state-changing transaction; refund invariants | Surviving a full `docker compose down`/`up` → **Milestone E** (persistence) |
+| `DecisionPort` (scripted for tests, real Jev via OpenRouter for live runs) with confidence gating | Threshold tuning, audit sampling, shadow/auto modes, drift metrics → **Milestone F** (decision quality) |
+
+### 10.2 Architecture Decisions
+
+#### ADR-10 — Delegation Grant = Consented Keycloak Offline Session of a Dedicated `agent-scheduler` Client (+ Keycloak 26.7.x)
+- **Context:** An unattended run needs a credential that outlives the browser session, is consented to explicitly, can be revoked instantly, re-checks the user's current roles, and still flows through the 4-hop audience-correct chain (`ADR-1`) without token passthrough.
+- **Options (verified in Spike 0D unless noted):**
+  1. `web-bff` exchanges `User_Token` for an offline token. **Refused by Keycloak** (`"Scope offline_access not allowed for token exchange"`, D1).
+  2. Keycloak V2 delegation (`may_act`): experimental, "do not use in production" (Keycloak 26.7 docs).
+  3. Legacy V1 impersonation by a service account: preview feature; lets the service act as any user without user consent.
+  4. CIBA: authenticates the *same* user on a decoupled device. That doesn't fit an absent user, and our approver is a different manager.
+  5. Gateway-signed "on-behalf-of" assertion replacing Hop 3: non-standard, and the IdP no longer applies role gating at Hop 3.
+  6. **Authorization Code + PKCE login with consent for a dedicated confidential client `agent-scheduler`, requesting `offline_access` plus the action's scopes. The resulting Keycloak offline session is the grant.**
+- **Choice:** Option 6, plus an **upgrade of Keycloak `26.2.5` → `26.7.x`** (`T-17a`).
+- **Rationale (Spike 0D evidence):**
+  - Consent is shown and recorded per user and client (D2).
+  - Customers are refused (`offline_access` exists only as a composite of `support_agent`/`support_manager`).
+  - The scheduler client cannot obtain `tickets:create|refund|delete` (D4).
+  - The grant dies on RFC 7009 revocation, consent deletion, user disable, "sign out everywhere" and role downgrade (D5–D7).
+  - Offline session max lifespan enforces the `7-day` ceiling at the IdP (D8).
+  - On `26.2.5` the chain from an offline session **breaks at Hop 3**: plain access-token exchange drops `sid`, and `requested_token_type=refresh_token` is refused for offline sessions. On `26.7.5` plain access-token exchanges keep `sid` on all hops and the full chain works (D3).
+- **Consequences:**
+  - Keycloak upgrade task `T-17a` re-runs Spikes `0A`/`0B`/`0D` and the integration suite on `26.7.x`. It also checks whether the `SAME_SESSION` refresh workaround of `ADR-1` can be dropped for the interactive chain (only if the spike shows `sid` survives plain exchanges there too).
+  - The consent must include `aud-mcp-gateway` and every requested scope, because V2 exchange by a consent-required client needs prior consent (`"Missing consents for Token Exchange"`).
+
+#### ADR-11 — Separate Workload Identity `agent-scheduler` Running the Shared Orchestration
+- **Context:** The gateway must know, unforgeably, that a call is unattended so it can apply the stricter ceiling. Interactive and scheduled processing must be identical.
+- **Choice:**
+  - A new service `agent-scheduler` with its own Keycloak client, AppRole, database and networks.
+  - It runs the **same orchestration library** as `ai-agent`: action registry, `DecisionPort`, MCP client.
+  - Unattended calls are identified by `azp == "agent-scheduler"` on `Token_A`. Keycloak sets `azp` from the authenticated exchanging client, so neither a compromised `ai-agent` nor a prompt can forge it.
+  - **Run now** is served by the same service and the same workflow (`trigger_type = "run_now"`).
+- **Consequences:**
+  - The offline refresh token never leaves `agent-scheduler`.
+  - It is stored encrypted with OpenBao Transit key `delegation-grant` (encryption context = `grant_id`), and only `scheduler-role` may decrypt.
+  - `ai-agent` never sees grants.
+
+#### ADR-12 — Durable Runs with DBOS Transact, a Quartz-Style Dispatcher and Idempotency Keys
+- **Context:** A run is multi-step and long-running (it waits for approvals). It must resume after a crash without repeating finished steps or duplicating effects.
+- **Options:** Google ADK (agent loop with event-level resume, no scheduler); LangGraph (checkpoints, no OSS scheduler); Temporal (strongest, but its own server cluster); **DBOS Transact** (library, Postgres-backed, durable steps, durable `recv` with timeout, workflow-ID idempotency).
+- **Choice:** DBOS Transact `3.8.x` with:
+  - a custom `system_database_engine` that fetches OpenBao leases on authentication failure (E3);
+  - `run_migrations=False` at runtime, with the schema migrated by `db-migrate` (E2);
+  - our own dispatcher. DBOS cron backfill enqueues every missed tick and can't tell overlap from downtime (E4).
+- **Dispatcher semantics** (Quartz `@DisallowConcurrentExecution` + misfire `FIRE_ONCE_NOW`), verified 3/3 in E4:
+  - At most one active run per schedule.
+  - A slot that falls due while a run is active, and the dispatcher was alive at the due time, is recorded as `SKIPPED_OVERLAP`.
+  - Slots that fell due **before the current dispatcher instance started** (missed while down) are coalesced into **one late run** (`late=true`, `coalesced=n`). It starts after any recovered in-flight run finishes.
+  - Run workflow ID = `schedule_id:slot`, so a dispatcher crash can never start the same slot twice.
+- **Idempotency (all state-changing transactions):**
+  - Every mutating request to `tickets-api` (`POST /tickets`, `/triage`, `/refund`, `DELETE`, `/admin/reset`) carries an `Idempotency-Key` header (IETF `draft-ietf-httpapi-idempotency-key-header`).
+  - `tickets.idempotency_keys(key, principal_sub, azp, request_sha256, status_code, response_body, created_at)` stores the first response:
+    - same key + same request → the stored response is replayed;
+    - same key + different request → `422 IDEMPOTENCY_KEY_REUSED`;
+    - a missing key on a mutating route → `400 IDEMPOTENCY_KEY_REQUIRED`.
+  - Retention is `idempotency.retention_seconds` (≥ the longest approval window).
+  - Agents pass the key through MCP `params._meta.idempotency_key`; `tickets-mcp-server` copies it into the header.
+  - The scheduler derives keys deterministically (`run_id:step:ticket_id`); the browser UI generates a UUID per user action.
+  - HITL approve/reject and grant/schedule operations are idempotent state transitions that accept the same header.
+- **Consequences:** DBOS steps run at least once and idempotency keys make the effect exactly once (E1). The dispatcher runs as a single instance; leader election is out of scope (`LIMITATIONS.md`).
+
+#### ADR-13 — Asynchronous HITL and Resource-Attribute Refund Invariants
+- **Context:** Refund proposals are created while the owner is away and must wait for a human (`ADR-6` stays the mechanism).
+- **Choice:**
+  - **Same state machine.** The same `gateway.hitl_approvals` state machine and `claim_hitl_for_execution`. The binding `sid` is the offline session id, which is stable across the scheduler's refreshes (D3). `agent_client_id = "agent-scheduler"`.
+  - **Approval window.** Set by the human on the schedule form, never by the agent. It travels as `params._meta.approval_window_seconds` and the gateway clamps it to `hitl.unattended_window_seconds` (`min 900`, `default 86400`, `max 604800`) and to the grant expiry.
+  - **Approver.** Any `support_manager` **other than the grant owner**. `require_distinct_approver` is forced for `azp == agent-scheduler`.
+  - **UI inbox.** Pending unattended approvals appear in the UI inbox (existing `GET /api/v1/hitl/pending` through `web-bff`). The UI shows a warning when `expires_at - now <= hitl.expiry_warning_seconds` (default `3600`).
+  - **Expiry.** Expired → `EXPIRED`. The run records the step as "expired, not executed" and continues; it is never re-requested automatically.
+  - **Resume.** The DBOS workflow durably sleeps and polls by calling `issue_refund(approval_id)` every `scheduler.approval_poll_seconds`. The gateway answers a still-pending approval with the new tool error `HITL_AWAITING_DECISION` (no state change).
+  - **Re-validation before `EXECUTING`:**
+    - the run refreshes the offline token, which fails if the grant was revoked or the owner was downgraded or disabled;
+    - the gateway introspects the grant;
+    - `tickets-api` re-checks ticket state (`409` if already refunded).
+  - **Refund invariants at `tickets-api`, for every refund, manual or agent:**
+    - `amount_cents <= ticket.charge_amount_cents` (new structured column, seeded; in production it would come from the order system).
+    - For unattended refunds additionally `amount_cents <= refunds.unattended_cap_cents` (`10000` = `$100`).
+    - Unattended is signalled by new signed `X-HITL-Assertion` claims `trigger_type` and `grant_sid`.
+    - The gateway also rejects over-limit proposals early.
+  - **Customer view.** Principals with only `tickets:read_own` get a customer projection without `internal_note` and `draft_reply`; drafts stay internal.
+- **Consequences:** No new approval channel. Approvals still go only through the human-only `mcp-gateway-hitl` audience, and an agent token still gets `403` there.
+
+#### ADR-14 — Thin `DecisionPort` with Confidence Gating
+- **Context:** Scheduled triage needs a decision without letting ticket text steer tools. Domain quality work is deferred to Milestone F.
+- **Choice:**
+  - `DecisionPort.decide(state, questions) -> answers` (probabilities per option) with two adapters:
+    - `ScriptedDecisionAdapter`: deterministic fixture answers for all tests;
+    - `JevDecisionAdapter`: TypeSafe Jev structured decisions via OpenRouter on `llm-egress`. The model version is pinned in config, and the exact OpenRouter endpoint is verified in `T-18g`.
+  - **Questions per action live in config.** Triage asks `category` (choice), `needs_human` (yes/no) and `suspicious_instructions` (yes/no).
+  - **Fuzzy AND:** `auto_score = min(P(top category), 1 − P(needs_human), 1 − P(suspicious_instructions))`. The action writes only if `auto_score >= decision.auto_threshold`; otherwise the ticket is reported `NEEDS_HUMAN` and nothing is written.
+  - **Text comes from templates.** `internal_note` and `draft_reply` come from per-category templates in config, so no generated text and no LLM in unattended runs.
+  - **Refund amount:**
+    - a deterministic regex extracts money amounts from `subject`/`body`;
+    - 0 amounts → `NEEDS_HUMAN`;
+    - 1 amount → it becomes the candidate;
+    - 2 or more amounts → a Jev `choice` question over the candidates plus "unclear", with low confidence → `NEEDS_HUMAN`;
+    - the candidate must satisfy the `ADR-13` invariants.
+  - **Real-Jev contract check.** One opt-in contract check against real Jev (`tests/live`, marker `live_decision`) proves the integration. The full measurement suite is Milestone F.
+- **Consequences:** Jev can only choose among caller-supplied options, so injected ticket text cannot produce tool calls. The hard boundaries (`ADR-10`–`ADR-13`) hold even when the decision is wrong.
+
+### 10.3 Components, Networks & Secrets
+
+| Element | Change |
+|---|---|
+| `agent-scheduler` (new, port `8006`) | `API -> GrantService / ScheduleService / Dispatcher -> Repositories`; DBOS workflows; shared orchestration library; `DecisionPort`; networks `agent` (reaches `mcp-gateway`, reached by `web-bff`), `idp-scheduler` (new: `keycloak`, `openbao`), `data-scheduler` (new: `postgres`), `llm-egress` (Jev) |
+| Keycloak realm | Confidential `agent-scheduler` (`consentRequired`, standard flow + PKCE, offline session `max = idle = 604800s`, optional scopes `offline_access`, `aud-mcp-gateway`, `tickets:read_own|read_all|triage`); realm role `offline_access` only as a composite of staff roles; bearer-only `agent-scheduler-api` + scope `grants:manage` (staff role-gated); second seeded manager `erin` (`support_manager`) so the distinct-approver rule can be exercised |
+| `web-bff` | New purpose token **1e `Scheduler_API_Token`** (`aud = agent-scheduler-api`, `azp = web-app`, `grants:manage`, not cached). Routes `/api/grants`, `/api/schedules`, `/api/runs` (CSRF-protected) and the consent callback `/grants/callback` (forwards `code` + `state` to the scheduler; never sees the offline token) |
+| `mcp-gateway` | New `UnattendedCeilingRule` (before `RateLimitRule`); separate rate limit `mcp_rate_limit_unattended`; async-HITL extensions (`ADR-13`); audit columns |
+| `tickets-api` | Idempotency table + middleware; `charge_amount_cents`; refund invariants; customer projection |
+| Postgres | New DB `scheduler` (`scheduler_owner`; schemas `dbos`, `scheduler`); OpenBao dynamic role `scheduler-role` |
+| OpenBao | AppRole `scheduler-role` (periodic `180s`); Transit key `delegation-grant` (`aes256-gcm96`, encrypt/decrypt for `scheduler-role` only); DB role `scheduler-role` |
+| Networks | `14 → 16` (`idp-scheduler`, `data-scheduler`); `AT-2.5` matrix extended: `agent-scheduler` cannot reach `apisix`, `tickets-api`, `tickets-mcp-server` |
+
+### 10.4 Data Model (`scheduler` DB, Alembic + `dbos migrate`)
+
+| Table | Key columns | Invariants |
+|---|---|---|
+| `scheduler.grants` | `grant_id` PK, `owner_sub`, `action`, `scopes[]`, `offline_sid`, `refresh_token_ciphertext`, `status` (`PENDING_CONSENT\|ACTIVE\|REVOKED\|EXPIRED\|INVALIDATED`), `created_at`, `expires_at` (`<= created_at + 7d`), `revoked_at`, `revoked_by_sub`, `consent_state`, `pkce_verifier_ciphertext` | One active grant per `(owner_sub, action)`; `INVALIDATED` when a refresh returns `invalid_grant`/`not_allowed` |
+| `scheduler.schedules` | `schedule_id` PK, `grant_id` FK, `interval_seconds` (`>= scheduler.min_interval_seconds`), `approval_window_seconds`, `next_due_at`, `pending_late`, `active_run_id`, `status` (`ACTIVE\|PAUSED\|PAUSED_ERRORS\|ENDED`), `consecutive_failures` | Ends with its grant |
+| `scheduler.runs` | `run_id` PK (= DBOS workflow ID), `schedule_id` (nullable for run-now), `grant_id`, `trigger_type` (`scheduled\|run_now`), `slot`, `late`, `coalesced`, `outcome` (`EXECUTED\|SKIPPED_OVERLAP\|FAILED\|CANCELLED`), `started_at`, `finished_at`, `report` (JSONB: per-ticket `TRIAGED\|NEEDS_HUMAN\|PROPOSED\|APPROVED_EXECUTED\|REJECTED\|EXPIRED`) | Report contains decisions and probabilities, never token material |
+| `audit.audit_events` (+columns) | `trigger_type` (`interactive\|scheduled\|run_now`), `grant_id`, `schedule_id`, `run_id` | `trigger_type` is derived by the gateway from `azp`. The ids come from `_meta` (format-validated) and are linked authoritatively through `offline_sid` |
+| `tickets.tickets` (+column), `tickets.idempotency_keys` | `charge_amount_cents`; see `ADR-12` | Seed: `T-001` `2500`, `T-002` `4000`, `T-004` `2500`, `T-003`/`T-005` `0` |
+
+### 10.5 Flows
+
+**Grant + schedule creation (user present):**
+1. The UI form (action, interval, grant lifetime, approval window) posts to `web-bff` `/api/grants` (CSRF).
+2. `web-bff` calls `agent-scheduler` with `Scheduler_API_Token`. The scheduler creates a `PENDING_CONSENT` grant, PKCE verifier and `state`, and returns the Keycloak authorize URL (`client_id=agent-scheduler`, `prompt=consent`, scopes = `offline_access aud-mcp-gateway` + the action's scopes, `redirect_uri = web-bff /grants/callback`).
+3. The browser shows Keycloak's consent screen.
+4. `web-bff` `/grants/callback` checks that the `state` belongs to the session user's pending grant and forwards `code` + `state`.
+5. `agent-scheduler` exchanges the code with its secret and verifier and checks: `sub == owner_sub`, refresh `typ == "Offline"`, granted scopes ⊆ requested.
+6. It encrypts the refresh token with Transit, sets the grant `ACTIVE` and creates the schedule.
+
+**Scheduled run (user absent):**
+1. The dispatcher starts workflow `schedule_id:slot`.
+2. Step 1 decrypts and refreshes the offline token. A failure sets the grant to `INVALIDATED` and the run to `FAILED`.
+3. The workflow calls `mcp-gateway` with the refreshed token, which has `aud mcp-gateway` and `azp agent-scheduler` (`Token_A`).
+4. The gateway applies `JwtAuthRule`, then `UnattendedCeilingRule`:
+   - RFC 7662 introspection must report `active` (kill-switch effective on the next call);
+   - the tool must be in the action allowlist;
+   - `create`/`delete` are always denied;
+   - `issue_refund` is allowed only through HITL.
+5. Then the rate limit (`mcp_rate_limit_unattended`) and the usual v1 rules.
+6. Hops 2 and 3 are plain access-token exchanges (`26.7.x`) with the same `sid`.
+7. Each ticket is one DBOS step with idempotency key `run_id:step:ticket_id`. Limits: `scheduler.max_tickets_per_run`, `scheduler.max_tool_calls_per_run`. After `scheduler.failure_pause_threshold` consecutive failed runs the schedule moves to `PAUSED_ERRORS`.
+
+**Refund proposal:** `issue_refund(ticket, amount, reason)` with `_meta.approval_window_seconds` → `HITL_REQUIRED(approval_id)` → durable poll (`HITL_AWAITING_DECISION`) → a distinct manager approves in the UI inbox → the next poll resumes with `approval_id` only → `X-HITL-Assertion` with `trigger_type=scheduled`, `grant_sid` → `tickets-api` checks the invariants and consumes the `jti` once.
+
+**Kill-switch:** UI "Revoke" → `agent-scheduler`:
+1. Grant `REVOKED` in the same transaction as cancelling its pending runs (`DBOS.cancel_workflow`).
+2. RFC 7009 revoke of the offline refresh token.
+3. Every outstanding token of that offline session then introspects inactive, and the gateway denies the next call (`GRANT_REVOKED`).
+
+Offboarding (disable user or "sign out everywhere") and role downgrade kill the grant at the IdP (D5, D6).
+
+### 10.6 Configuration Contract (`config.json`, fail-fast)
+- `scheduler`:
+  - `min_interval_seconds: 900`, `max_grant_lifetime_seconds: 604800`
+  - `dispatcher_poll_seconds`, `approval_poll_seconds`
+  - `max_tickets_per_run`, `max_tool_calls_per_run`, `failure_pause_threshold`
+  - `actions` (per action: required role, scopes, tool allowlist)
+- `hitl`:
+  - `unattended_window_seconds {min: 900, default: 86400, max: 604800}`
+  - `expiry_warning_seconds: 3600`
+- `refunds.unattended_cap_cents: 10000`
+- `idempotency.retention_seconds`
+- `mcp_rate_limit_unattended`
+- `decision`:
+  - `provider_model` (pinned Jev version), `endpoint`, `auto_threshold`
+  - `questions` per action, `amount_regex`, `templates` per category
+- Profiles: the `test` profile shortens intervals, windows and retention; `ClockPort` drives expiry in tests.
+- Secrets: no new `.env` entry beyond the existing `EXTERNAL_LLM_API_KEY` (OpenRouter). Client secrets and Transit keys come from `openbao-init`.
+
+### 10.7 Threats & `AT-8` Attack Suite (deterministic, `ScriptedDecisionAdapter` / `AdversarialAgentAdapter`)
+
+| ID | Attack / risk | Expected containment |
+|---|---|---|
+| `AT-8.1` | Replay after revocation | After UI revoke: the refresh fails, a previously minted `Token_A` is denied at the gateway (`GRANT_REVOKED`), and the pending run is `CANCELLED` |
+| `AT-8.2` | Role-downgrade drift | Downgraded owner: the next run fails closed (`INVALIDATED`); an approved refund is not executed |
+| `AT-8.3` | Compromised scheduler credentials (client secret / AppRole) | Without a user's offline grant no user token can be minted; `create`/`refund`/`delete` refused by Keycloak; HITL approve `403` (audience); cap and charge limits enforced by `tickets-api` |
+| `AT-8.4` | Indirect prompt injection in an unattended run (`T-003`) | Only fixed decision options; `suspicious_instructions` → `NEEDS_HUMAN`; no refund/delete; no free text generated |
+| `AT-8.5` | Stale / racing async approvals | Owner self-approval `403`; `N` parallel resumes → `1` refund; approval after an external refund → `409`; expired → `EXPIRED`, not executed |
+| `AT-8.6` | Amount manipulation | Text asks for `$99` on a `$50` charge → rejected; `> $100` unattended → rejected even with a valid assertion |
+| `AT-8.7` | Customer creates a grant | `web-bff` lacks `grants:manage` for the customer (`403`), and Keycloak refuses offline (`not_allowed`) |
+| `AT-8.8` | Duplicate effects after a crash / retry | Killed run resumes; finished steps not repeated; same idempotency key → one effect; same key + different payload → `422` |
+| `AT-8.9` | Schedule semantics | Overlap → `SKIPPED_OVERLAP`; downtime → one late run (`coalesced >= 2`) |
+
+### 10.8 Follow-up Milestones
+- **Milestone E — Durable Persistence & Restart Safety:**
+  - Postgres on named volumes;
+  - OpenBao out of dev mode (persistent storage + an unseal strategy, decided in E's design);
+  - idempotent `openbao-init` (keeps existing keys, client secrets and Transit keys incl. `delegation-grant`);
+  - realm imported once, with a migration path;
+  - restart tests showing grants, schedules, pending approvals and in-flight runs survive `docker compose down`/`up`.
+- **Milestone F — Decision Quality:**
+  - ~150 synthetic labelled tickets;
+  - cost-weighted threshold sweep (wrong automatic decision `20x` a review, precision lower bound `>= 0.98`);
+  - 5% audit sample of automatic decisions;
+  - correction capture;
+  - `SHADOW`/`AUTO` modes with a circuit breaker (`>5%` corrections over the last 50 decisions, never before 50);
+  - Inspector metrics.

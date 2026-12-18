@@ -51,6 +51,17 @@
 - **Full Helpdesk Features:** SLA timers, file attachments, rich email threads, CSAT surveys, analytics dashboards, and multi-agent CSV batch ETL pipelines.
 - **External Identity & Email Delivery:** Social login ("Sign in with Google") and production SMTP DNS configuration (`SPF`/`DKIM`/`DMARC`).
 - **Cloud Production Readiness:** Kubernetes manifests, multi-region replication, external SIEM log shipping, and automated secret/certificate rotation pipelines.
-- **Scheduled / Unattended User-Delegated Agent Execution *(Planned — Milestone D TODO)*:** v1 supports synchronous, interactive user-initiated agent requests only (`SAME_SESSION` + `sid` propagation, in-memory `web-bff` sessions, and `<= 300s` `sid`-bound HITL approvals). Autonomous, cron/event-triggered, or background agent execution on behalf of an absent user is deferred to **Milestone D** (post-Milestone C) in `IMPLEMENTATION_PLAN.md` as a design-first track because it requires offline delegation grants, async HITL without `sid`, and unattended blast-radius controls.
+- **Scheduled / Unattended Delegated Agent Execution *(Milestone D — designed in `DESIGN §10`, not implemented)*:** v1 still runs only interactive, user-initiated agent sessions. Planned limits of the Milestone D design:
+  - no event-triggered runs (no event-based architecture yet);
+  - schedules only through the UI form, never created by an LLM;
+  - no customer grants;
+  - UI-only notifications (no email);
+  - a single dispatcher instance (no leader election);
+  - unattended delegation needs Keycloak `26.7.x` (on `26.2.5` the offline-session chain breaks at Hop 3, Spike `0D`);
+  - the revocation check introspects every unattended tool call (one extra IdP round-trip);
+  - the refund amount is parsed from customer-written text, contained by mandatory human approval, the `$100` unattended cap and the structured `charge_amount_cents` limit, which in production would come from an order system;
+  - Jev is a hosted, closed-weight decision model reached via OpenRouter, so it is optional and every automated test uses the scripted adapter.
+- **No restart persistence *(Milestone E)*:** Postgres runs on `tmpfs` and OpenBao in dev mode, so `docker compose down` loses tickets, audit, grants, schedules, pending approvals, in-flight runs and the `delegation-grant` Transit key. Single-service crashes are survived (DBOS resumes runs from their last step); a full stack restart is not.
+- **No decision-quality controls *(Milestone F)*:** no labelled evaluation set, threshold tuning, audit sampling, shadow mode or drift monitoring yet; the confidence threshold is a config value, not a measured one.
 - **Deferred User & Business Governance Capabilities:** User-facing delegation grant dashboards and instant kill-switches, immediate session/grant cutoff on employee offboarding or role downgrade (beyond the `<= 300s` JWKS stateless window), cumulative/tiered monetary approval ceilings and four-eyes enforcement, multi-tenant organization isolation, multi-agent sub-delegation chains, idempotent mutation keys, and durable WORM/GDPR audit compliance workflows.
 - **Lab-Only Fixtures:** `POST /api/v1/admin/reset`, `lab-admin`, `tickets-mcp-mutable` (`/_lab/mutate-tool`), and upstream `delete_ticket` exposure are active ONLY when `config.lab_mode == true` and must remain disabled (`false`) outside local lab/CI runs.

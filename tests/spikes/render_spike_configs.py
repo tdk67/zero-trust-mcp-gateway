@@ -313,6 +313,79 @@ def build_realm_export(cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def apply_delegation_overlay(realm: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    """Spike 0D (Milestone D) additions on top of the verified Spike 0A realm.
+
+    Adds the dedicated `agent-scheduler` client (consent required, offline grants), the
+    `offline_access` scope/role granted only through staff roles, and offline session bounds.
+    Kept separate so the Spike 0A realm stays the parity baseline for the shipping realm.
+    """
+    deleg = cfg["delegation"]
+    c = cfg["clients"]
+    sched, offline = deleg["client_id"], deleg["offline_role"]
+    realm["clientScopes"] += [
+        {
+            "name": deleg["offline_scope"],
+            "protocol": "openid-connect",
+            "attributes": {"include.in.token.scope": "true", "display.on.consent.screen": "true"},
+            "protocolMappers": [],
+        },
+        {
+            "name": f"aud-{sched}",
+            "protocol": "openid-connect",
+            "attributes": {"include.in.token.scope": "false"},
+            "protocolMappers": [
+                {
+                    "name": f"aud-mapper-{sched}",
+                    "protocol": "openid-connect",
+                    "protocolMapper": "oidc-audience-mapper",
+                    "config": {"included.client.audience": sched, "id.token.claim": "false", "access.token.claim": "true"},
+                }
+            ],
+        },
+    ]
+    web_app = next(cl for cl in realm["clients"] if cl["clientId"] == c["web_app"])
+    web_app["optionalClientScopes"] += [f"aud-{sched}", deleg["offline_scope"]]  # D1 probe only
+    realm["clients"].append(
+        {
+            "clientId": sched,
+            "enabled": True,
+            "publicClient": False,
+            "clientAuthenticatorType": "client-secret",
+            "secret": require_env("SPIKE_SCHEDULER_SECRET"),
+            "standardFlowEnabled": True,
+            "consentRequired": True,
+            "directAccessGrantsEnabled": False,
+            "serviceAccountsEnabled": False,
+            "fullScopeAllowed": False,
+            "redirectUris": [cfg["web_app_redirect_uri"]],
+            "defaultClientScopes": ["lab-claims", f"aud-{sched}"],
+            "optionalClientScopes": [deleg["offline_scope"], *deleg["unattended_scopes"], f"aud-{c['mcp_gateway']}"],
+            "attributes": {
+                "access.token.lifespan": str(deleg["access_token_lifespan_seconds"]),
+                "standard.token.exchange.enabled": "true",
+                "pkce.code.challenge.method": "S256",
+                "client.offline.session.max.lifespan": str(deleg["offline_session_max_lifespan_seconds"]),
+                "client.offline.session.idle.timeout": str(deleg["offline_session_idle_timeout_seconds"]),
+            },
+        }
+    )
+    roles = realm["roles"]["realm"]
+    roles.append({"name": offline})
+    for role in roles:
+        if role["name"] in deleg["offline_eligible_roles"]:
+            role["composite"] = True
+            role["composites"] = {"realm": [offline]}
+    realm["scopeMappings"] += [
+        {"client": sched, "roles": [*cfg["roles"], offline]},
+        {"clientScope": deleg["offline_scope"], "roles": [offline]},
+    ]
+    realm["offlineSessionMaxLifespanEnabled"] = True
+    realm["offlineSessionMaxLifespan"] = deleg["offline_session_max_lifespan_seconds"]
+    realm["offlineSessionIdleTimeout"] = deleg["offline_session_idle_timeout_seconds"]
+    return realm
+
+
 def build_apisix_yaml(cfg: dict[str, Any]) -> str:
     session_secret = require_env("APISIX_SESSION_SECRET")
     kc_discovery = f"{cfg['keycloak_internal_url']}/realms/{cfg['realm']}/.well-known/openid-configuration"
@@ -433,7 +506,7 @@ def main() -> None:
     cfg = load_spike_config()
     GEN_DIR.mkdir(parents=True, exist_ok=True)
     (GEN_DIR / "realm-spike.json").write_text(
-        json.dumps(build_realm_export(cfg), indent=2), encoding="utf-8"
+        json.dumps(apply_delegation_overlay(build_realm_export(cfg), cfg), indent=2), encoding="utf-8"
     )
     (GEN_DIR / "apisix.yaml").write_text(build_apisix_yaml(cfg), encoding="utf-8")
     print(f"Rendered spike configs into {GEN_DIR.relative_to(ROOT_DIR)}")
