@@ -259,8 +259,11 @@ def test_openbao_core_provisioning_default_and_idempotency() -> None:
     assert "transit/decrypt/delegation-grant" in sched_pol
     assert "hitl-assertion" not in sched_pol
     assert "audit/hmac-key" not in sched_pol
+    assert "secret/data/internal/gateway-scheduler-key" in sched_pol
     for other_pol_name in ("web-bff-policy", "ai-agent-policy", "mcp-gateway-policy", "tickets-mcp-policy", "tickets-api-policy"):
         assert "delegation-grant" not in fake.store[f"sys/policies/acl/{other_pol_name}"]["policy"]
+    for no_internal_auth_pol in ("web-bff-policy", "ai-agent-policy", "tickets-mcp-policy", "tickets-api-policy"):
+        assert "gateway-scheduler-key" not in fake.store[f"sys/policies/acl/{no_internal_auth_pol}"]["policy"]
 
     tmcp_pol = fake.store["sys/policies/acl/tickets-mcp-policy"]["policy"]
     assert "secret/data/keycloak/clients/tickets-mcp-server" in tmcp_pol
@@ -282,6 +285,7 @@ def test_openbao_core_provisioning_default_and_idempotency() -> None:
     assert "database/creds/audit-reader-inspector-role" in mgw_pol
     assert "secret/data/keycloak/clients/mcp-gateway" in mgw_pol
     assert "secret/data/audit/hmac-key" in mgw_pol
+    assert "secret/data/internal/gateway-scheduler-key" in mgw_pol
 
     # Every active runtime confidential client has exactly one non-tester policy reading its KV path
     active_conf = [

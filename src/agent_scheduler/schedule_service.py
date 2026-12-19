@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from src.agent_scheduler.dispatcher import RunLauncher
 from src.agent_scheduler.repository import GrantRecord, GrantRepository, GrantStatus
 from src.agent_scheduler.schedule_repository import (
+    RunOutcome,
     RunRecord,
     RunTriggerType,
     ScheduleRecord,
@@ -24,6 +26,8 @@ from src.shared.errors import (
 )
 from src.shared.ports import ClockPort
 from src.shared.schemas import VerifiedPrincipal
+
+log = logging.getLogger(__name__)
 
 
 def _is_admin(principal: VerifiedPrincipal) -> bool:
@@ -193,30 +197,85 @@ class ScheduleService:
             finished_at=None,
             report=None,
         )
-        created = await self._repo.create_run(run_record)
-        updated_schedule = await self._repo.update_schedule(
-            schedule.schedule_id,
-            active_run_id=run_id,
+        claimed_schedule, created = await self._repo.claim_schedule_run(
+            schedule_id=schedule.schedule_id,
+            run_record=run_record,
+            allowed_statuses=(
+                ScheduleStatus.ACTIVE,
+                ScheduleStatus.PAUSED,
+                ScheduleStatus.PAUSED_ERRORS,
+            ),
         )
-        await self._run_launcher(
-            run_id=run_id,
-            schedule=updated_schedule,
-            grant=grant,
-            trigger_type=RunTriggerType.RUN_NOW,
-            slot=now,
-            late=False,
-            coalesced=0,
-        )
+        try:
+            await self._run_launcher(
+                run_id=run_id,
+                schedule=claimed_schedule,
+                grant=grant,
+                trigger_type=RunTriggerType.RUN_NOW,
+                slot=now,
+                late=False,
+                coalesced=0,
+            )
+        except BaseException as exc:
+            try:
+                await self._repo.update_run(
+                    run_id,
+                    outcome=RunOutcome.FAILED,
+                    finished_at=self._clock.now(),
+                    report={
+                        "error_code": "RUN_LAUNCH_FAILED",
+                        "message": str(exc)[:300],
+                    },
+                )
+                await self._repo.release_active_run(schedule.schedule_id, run_id)
+                latest = await self._repo.get_schedule(schedule.schedule_id)
+                if latest is not None:
+                    new_failures = latest.consecutive_failures + 1
+                    updates: dict[str, object] = {"consecutive_failures": new_failures}
+                    if (
+                        new_failures >= self._cfg.scheduler.failure_pause_threshold
+                        and latest.status == ScheduleStatus.ACTIVE
+                    ):
+                        updates["status"] = ScheduleStatus.PAUSED_ERRORS
+                    await self._repo.update_schedule(schedule.schedule_id, **updates)
+            except Exception:
+                log.exception("Failed compensating run_now launch failure for run %s", run_id)
+            raise
         return created
+
+    def _validate_limit(self, limit: int | None) -> int:
+        if limit is None:
+            return self._cfg.scheduler.default_page_size
+        max_size = self._cfg.scheduler.max_page_size
+        if limit < 1 or limit > max_size:
+            raise BadRequestError(
+                f"limit must be between 1 and {max_size}",
+                details={"max_page_size": max_size},
+            )
+        return limit
+
+    def _validate_offset(self, offset: int) -> int:
+        if offset < 0:
+            raise BadRequestError("offset must be >= 0")
+        return offset
 
     async def list_schedules(
         self,
         *,
         principal: VerifiedPrincipal,
         grant_id: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
     ) -> list[ScheduleRecord]:
+        resolved_limit = self._validate_limit(limit)
+        resolved_offset = self._validate_offset(offset)
         owner_filter = None if _is_admin(principal) else principal.sub
-        return await self._repo.list_schedules(grant_id=grant_id, owner_sub=owner_filter)
+        return await self._repo.list_schedules(
+            grant_id=grant_id,
+            owner_sub=owner_filter,
+            limit=resolved_limit,
+            offset=resolved_offset,
+        )
 
     async def get_schedule(
         self, *, principal: VerifiedPrincipal, schedule_id: str
@@ -230,12 +289,17 @@ class ScheduleService:
         principal: VerifiedPrincipal,
         schedule_id: str | None = None,
         grant_id: str | None = None,
+        limit: int | None = None,
+        before: datetime | None = None,
     ) -> list[RunRecord]:
+        resolved_limit = self._validate_limit(limit)
         owner_filter = None if _is_admin(principal) else principal.sub
         return await self._repo.list_runs(
             owner_sub=owner_filter,
             schedule_id=schedule_id,
             grant_id=grant_id,
+            limit=resolved_limit,
+            before=before,
         )
 
     async def get_run(self, *, principal: VerifiedPrincipal, run_id: str) -> RunRecord:

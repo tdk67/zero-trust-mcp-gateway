@@ -30,6 +30,7 @@ class ServiceAccessSpec:
     keycloak_client_id: str | None = None
     kv_read_all_clients: bool = False
     read_audit_hmac: bool = False
+    read_scheduler_internal_auth: bool = False
     db_roles: tuple[str, ...] = ()
     transit_read: bool = False
     transit_sign: bool = False
@@ -83,6 +84,7 @@ SERVICE_ACCESS_SPECS: tuple[ServiceAccessSpec, ...] = (
         policy_name="scheduler-policy",
         keycloak_client_id="agent-scheduler",
         db_roles=("scheduler-role",),
+        read_scheduler_internal_auth=True,
         delegation_transit_encrypt_decrypt=True,
     ),
     ServiceAccessSpec(
@@ -91,6 +93,7 @@ SERVICE_ACCESS_SPECS: tuple[ServiceAccessSpec, ...] = (
         policy_name="mcp-gateway-policy",
         keycloak_client_id="mcp-gateway",
         read_audit_hmac=True,
+        read_scheduler_internal_auth=True,
         db_roles=(
             "gateway-role",
             "audit-writer-gateway-role",
@@ -163,6 +166,9 @@ def _policy_rules_for_service(spec: ServiceAccessSpec, cfg: AppConfig) -> list[t
         rules.append((f"{kv}/data/{kc_prefix}/{spec.keycloak_client_id}", ["read"]))
     if spec.read_audit_hmac:
         rules.append((f"{kv}/data/{hmac_path}", ["read"]))
+    if spec.read_scheduler_internal_auth:
+        internal_auth_path = cfg.openbao.scheduler_internal_auth_kv_path.strip("/")
+        rules.append((f"{kv}/data/{internal_auth_path}", ["read"]))
     for db_role in spec.db_roles:
         rules.append((f"{db}/creds/{db_role}", ["read"]))
     if spec.transit_read:

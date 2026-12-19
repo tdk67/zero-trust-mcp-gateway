@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Query, Request, status
@@ -10,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from src.agent_scheduler.schedule_service import ScheduleService
 from src.shared.config import AppConfig
-from src.shared.errors import ForbiddenError
+from src.shared.errors import BadRequestError, ForbiddenError
 from src.shared.jwt_auth import JwtAuthAdapter
 from src.shared.schemas import VerifiedPrincipal
 from src.shared.service_runtime import extract_bearer_token
@@ -73,9 +74,16 @@ def build_schedule_router(
     async def list_schedules(
         request: Request,
         grant_id: str | None = Query(default=None),
+        limit: int | None = Query(default=None),
+        offset: int = Query(default=0),
     ) -> JSONResponse:
         principal = await require_principal(request)
-        schedules = await _service().list_schedules(principal=principal, grant_id=grant_id)
+        schedules = await _service().list_schedules(
+            principal=principal,
+            grant_id=grant_id,
+            limit=limit,
+            offset=offset,
+        )
         return JSONResponse(
             status_code=200,
             content=[s.to_public_dict() for s in schedules],
@@ -147,12 +155,22 @@ def build_run_router(
         request: Request,
         schedule_id: str | None = Query(default=None),
         grant_id: str | None = Query(default=None),
+        limit: int | None = Query(default=None),
+        before: str | None = Query(default=None),
     ) -> JSONResponse:
         principal = await require_principal(request)
+        parsed_before: datetime | None = None
+        if before is not None:
+            try:
+                parsed_before = datetime.fromisoformat(before)
+            except ValueError as exc:
+                raise BadRequestError("before must be a valid ISO-8601 timestamp") from exc
         runs = await _service().list_runs(
             principal=principal,
             schedule_id=schedule_id,
             grant_id=grant_id,
+            limit=limit,
+            before=parsed_before,
         )
         return JSONResponse(
             status_code=200,

@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 from src.agent_scheduler.crypto import InMemoryGrantCipher, OpenBaoGrantCipher
 from src.agent_scheduler.db import DynamicDbCredentialProvider
 from src.agent_scheduler.grant_service import GrantService
-from src.agent_scheduler.main import create_app
+from src.agent_scheduler.main import SchedulerDeps, create_app
 from src.agent_scheduler.oidc_client import (
     GrantRefreshFailedError,
     KeycloakOfflineOidcClient,
@@ -158,6 +158,10 @@ class _FakeBaoTransport:
 
     async def aclose(self) -> None:
         pass
+
+
+async def _stub_internal_key() -> bytes:
+    return b"test-grant-lifecycle-internal-key"
 
 
 class _StubOpenBao:
@@ -600,16 +604,19 @@ class TestGrantRoutes:
 
         try:
             app = create_app(
-                cfg=cfg,
-                openbao_client=_StubOpenBao(),  # type: ignore[arg-type]
-                credential_provider=provider,
-                engine=dummy_engine,
-                dbos_factory=_FakeDbosRuntime,
-                grant_repository=repo,
-                schedule_repository=InMemoryScheduleRunRepository(grant_repo=repo),
-                grant_cipher=cipher,
-                oidc_client=oidc,
-                auth_adapter=_FakeAuthAdapter(principals),  # type: ignore[arg-type]
+                SchedulerDeps(
+                    cfg=cfg,
+                    openbao_client=_StubOpenBao(),  # type: ignore[arg-type]
+                    credential_provider=provider,
+                    engine=dummy_engine,
+                    dbos_factory=_FakeDbosRuntime,
+                    grant_repository=repo,
+                    schedule_repository=InMemoryScheduleRunRepository(grant_repo=repo),
+                    grant_cipher=cipher,
+                    oidc_client=oidc,
+                    auth_adapter=_FakeAuthAdapter(principals),  # type: ignore[arg-type]
+                    internal_auth_key_provider=_stub_internal_key,
+                )
             )
             with TestClient(app) as client:
                 # Auth guards

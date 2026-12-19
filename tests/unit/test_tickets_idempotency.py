@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from src.shared.config import load_config
 from src.shared.errors import UnprocessableEntityError
 from src.shared.schemas import AuditDecision
-from src.tickets_api.idempotency import execute_idempotent_request
+from src.tickets_api.idempotency import compute_request_sha256, execute_idempotent_request
 from src.tickets_api.repository import PostgresTicketRepository
 from src.tickets_api.seed import build_seed_tickets
 from tests.support.clocks import FrozenClock
@@ -342,6 +342,7 @@ def test_atomic_idempotency_concurrency_failure_release_and_prune() -> None:
                 repo=repo,
                 clock=clock,
                 retention_seconds=cfg.idempotency.retention_seconds,
+                in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
                 principal=principal,
                 idempotency_key="race-key-1",
                 method="POST",
@@ -357,6 +358,7 @@ def test_atomic_idempotency_concurrency_failure_release_and_prune() -> None:
                 repo=repo,
                 clock=clock,
                 retention_seconds=cfg.idempotency.retention_seconds,
+                in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
                 principal=principal,
                 idempotency_key="race-key-1",
                 method="POST",
@@ -388,6 +390,7 @@ def test_atomic_idempotency_concurrency_failure_release_and_prune() -> None:
                 repo=repo,
                 clock=clock,
                 retention_seconds=cfg.idempotency.retention_seconds,
+                in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
                 principal=principal,
                 idempotency_key="fail-key-1",
                 method="POST",
@@ -401,6 +404,7 @@ def test_atomic_idempotency_concurrency_failure_release_and_prune() -> None:
             repo=repo,
             clock=clock,
             retention_seconds=cfg.idempotency.retention_seconds,
+            in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
             principal=principal,
             idempotency_key="fail-key-1",
             method="POST",
@@ -418,6 +422,7 @@ def test_atomic_idempotency_concurrency_failure_release_and_prune() -> None:
             repo=repo,
             clock=clock,
             retention_seconds=cfg.idempotency.retention_seconds,
+            in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
             principal=principal,
             idempotency_key="fresh-key-1",
             method="POST",
@@ -430,10 +435,148 @@ def test_atomic_idempotency_concurrency_failure_release_and_prune() -> None:
         repo.prune_expired_idempotency_keys(
             now=clock.now(),
             retention_seconds=cfg.idempotency.retention_seconds,
+            in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
         )
     )
     assert pruned == 2
     assert list(repo._idempotency.keys()) == [("fresh-key-1", "alice-sub", "web-app")]
+
+
+def test_orphaned_in_progress_key_reclaimed_after_lease_timeout() -> None:
+    from src.shared.errors import ConflictError
+    from src.shared.schemas import VerifiedPrincipal
+
+    cfg = load_config(profile="test")
+    clock = FrozenClock(datetime(2026, 12, 12, 12, 0, 0, tzinfo=UTC))
+    repo = _InMemoryTicketRepo(cfg, clock)
+    principal = VerifiedPrincipal(
+        sub="alice-sub",
+        azp="web-app",
+        aud=["tickets-api"],
+        email="alice@support.local",
+        email_verified=True,
+        roles=frozenset({"customer"}),
+        scopes=frozenset({"tickets:create"}),
+        effective_permissions=frozenset({"tickets:create"}),
+        exp=int((clock.now() + timedelta(minutes=5)).timestamp()),
+    )
+    calls = 0
+
+    async def _action() -> tuple[int, dict[str, object]]:
+        nonlocal calls
+        calls += 1
+        return 201, {"attempt": calls}
+
+    won, _ = asyncio.run(
+        repo.reserve_idempotency_key(
+            key="orphan-key",
+            principal_sub=principal.sub,
+            azp=principal.azp,
+            request_sha256=compute_request_sha256(
+                method="POST",
+                path="/api/v1/tickets",
+                payload={"subject": "Orphan", "body": "Body"},
+            ),
+            now=clock.now(),
+            retention_seconds=cfg.idempotency.retention_seconds,
+            in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
+        )
+    )
+    assert won is True
+
+    # Before lease expiry -> 409 IDEMPOTENCY_IN_PROGRESS.
+    clock.advance(cfg.idempotency.in_progress_timeout_seconds - 1)
+    with pytest.raises(ConflictError) as exc:
+        asyncio.run(
+            execute_idempotent_request(
+                repo=repo,
+                clock=clock,
+                retention_seconds=cfg.idempotency.retention_seconds,
+                in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
+                principal=principal,
+                idempotency_key="orphan-key",
+                method="POST",
+                path="/api/v1/tickets",
+                payload={"subject": "Orphan", "body": "Body"},
+                action=_action,
+            )
+        )
+    assert exc.value.code == "IDEMPOTENCY_IN_PROGRESS"
+
+    # Past lease expiry (still well before retention_seconds) -> reclaimed and executed once.
+    clock.advance(2)
+    res1 = asyncio.run(
+        execute_idempotent_request(
+            repo=repo,
+            clock=clock,
+            retention_seconds=cfg.idempotency.retention_seconds,
+            in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
+            principal=principal,
+            idempotency_key="orphan-key",
+            method="POST",
+            path="/api/v1/tickets",
+            payload={"subject": "Orphan", "body": "Body"},
+            action=_action,
+        )
+    )
+    assert res1 == (201, {"attempt": 1})
+    assert calls == 1
+
+    # COMPLETED key is NOT reclaimed after in_progress_timeout_seconds; it replays.
+    clock.advance(cfg.idempotency.in_progress_timeout_seconds + 5)
+    replay = asyncio.run(
+        execute_idempotent_request(
+            repo=repo,
+            clock=clock,
+            retention_seconds=cfg.idempotency.retention_seconds,
+            in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
+            principal=principal,
+            idempotency_key="orphan-key",
+            method="POST",
+            path="/api/v1/tickets",
+            payload={"subject": "Orphan", "body": "Body"},
+            action=_action,
+        )
+    )
+    assert replay == (201, {"attempt": 1})
+    assert calls == 1
+
+    # Prune deletes stale IN_PROGRESS rows while preserving fresh IN_PROGRESS and unexpired COMPLETED.
+    won_stale, _ = asyncio.run(
+        repo.reserve_idempotency_key(
+            key="stale-ip",
+            principal_sub=principal.sub,
+            azp=principal.azp,
+            request_sha256="d" * 64,
+            now=clock.now(),
+            retention_seconds=cfg.idempotency.retention_seconds,
+            in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
+        )
+    )
+    assert won_stale is True
+    clock.advance(cfg.idempotency.in_progress_timeout_seconds + 1)
+    won_fresh, _ = asyncio.run(
+        repo.reserve_idempotency_key(
+            key="fresh-ip",
+            principal_sub=principal.sub,
+            azp=principal.azp,
+            request_sha256="g" * 64,
+            now=clock.now(),
+            retention_seconds=cfg.idempotency.retention_seconds,
+            in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
+        )
+    )
+    assert won_fresh is True
+    pruned = asyncio.run(
+        repo.prune_expired_idempotency_keys(
+            now=clock.now(),
+            retention_seconds=cfg.idempotency.retention_seconds,
+            in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
+        )
+    )
+    assert pruned == 1
+    remaining_keys = {k[0] for k in repo._idempotency}
+    assert remaining_keys == {"orphan-key", "fresh-ip"}
 
 
 def test_postgres_idempotency_uses_do_nothing_not_do_update() -> None:

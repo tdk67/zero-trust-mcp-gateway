@@ -373,7 +373,7 @@ flowchart TD
 
 > [!NOTE]
 > **Status (Honest Ledger — `P7`, post-`review_15`):** Phase 1 (`T-16a`–`T-16c`) and Phase 2 (`T-17a`–`T-19d`) are **implemented and verified on live Compose** (`tests/integration/RESULTS.md` is the single source of truth for exact test counts, image digests, and timings).
-> - **Verified green:** `uv run pytest -q` (`358 passed in 52.11s`); 3 consecutive unfiltered live Compose runs of `tests/integration/` (`48 passed, 1 skipped, 0 failed` each, `0%` flakiness, incl. live `AT-8` end-to-end); clean cold boot `86.67s` (`74.91s` prior build, `<= 120s` `NFR-3`); `NFR-6` resets `0.037s`–`0.397s` (`<= 2s`); `generate_infra.py --check`, `pin_tools.py --check`, `secret_scan.py`, and `ruff check .` all exit `0`.
+> - **Verified green:** `uv run pytest -q` (see current run output); 3 consecutive unfiltered live Compose runs of `tests/integration/` (`48 passed, 1 skipped, 0 failed` each, `0%` flakiness, incl. live `AT-8.7` and the delegated triage end-to-end flow); clean cold boot `86.67s` (`74.91s` prior build, `<= 120s` `NFR-3`); `NFR-6` resets `0.037s`–`0.397s` (`<= 2s`); `generate_infra.py --check`, `pin_tools.py --check`, `secret_scan.py`, and `ruff check .` all exit `0`.
 > - **Key Keycloak `26.7.5` findings:**
 >   1. `offline_access` is granted via the **`/staff-offline` group** (not a composite role on `support_agent`/`support_manager`) to avoid the `26.7.5` composite-role scope-bypass bug discovered in `T-17a`.
 >   2. Refreshing `agent-scheduler`'s offline token returns multi-audience `aud: ['mcp-gateway', 'agent-scheduler']`, so `GrantService.refresh_grant_token()` performs a Hop 1 RFC 8693 token exchange (`exchange_token_for_audience`) to narrow `aud` to singleton `['mcp-gateway']` (`Token_A`).
@@ -404,10 +404,10 @@ flowchart TD
 | `T-18g` | 3h | Done | `JevDecisionAdapter` (OpenRouter, pinned model, verify endpoint), fuzzy-min gating, `tests/live/test_live_decision_provider.py` (`live_decision`) | `tests/unit/test_jev_decision.py` (opt-in live check pending) |
 | `T-19a` | 4h | Done | `web-bff`: `Scheduler_API_Token` exchange, `src/web_bff/scheduler_routes.py` (`/api/grants`, `/api/schedules`, `/api/runs`, `/grants/callback`), CSRF | `tests/unit/test_web_bff.py` |
 | `T-19b` | 4h | Done | UI: schedule form, grants list + Revoke, run history/report, approval inbox with expiry warning; Inspector shows `trigger_type` | `tests/unit/test_ui_static_hygiene.py`, `test_web_bff.py` |
-| `T-19c` | 4h | Done | `AT-8.1`–`AT-8.9` contract (`tests/unit/test_at8_unattended_contract.py`) and live Compose (`tests/integration/test_at8_live_unattended.py`) suites | Verified across 3 consecutive live Compose runs (`tests/integration/RESULTS.md`) |
+| `T-19c` | 4h | Done | `AT-8.1`–`AT-8.9` deterministic contract tests (`tests/unit/test_at8_unattended_contract.py`) plus live Compose `AT-8.7` and delegated triage flow (`tests/integration/test_at8_live_unattended.py`) | Contract suite passes; live `AT-8.7` and triage end-to-end flow verified across 3 consecutive live Compose runs (`tests/integration/RESULTS.md`) |
 | `T-19d` | 2h | Done | `PRD.md`, `DESIGN.md`, `README.md`, `LIMITATIONS.md`, `IMPLEMENTATION_PLAN.md`, `tests/integration/RESULTS.md` single-source traceability & honest ledger | `generate_infra.py --check`, `pin_tools.py --check`, `secret_scan.py`, `ruff check .`, `pytest -q` (`358 passed in 52.11s`) |
 
-**Definition of Done:** `AT-8.1`–`AT-8.9` contract tests, live Compose `AT-8` end-to-end test, and full `tests/integration/` suite pass across 3 consecutive same-stack runs on Keycloak `26.7.5` (`0%` flakiness); `FR-12` traceable from PRD to live tests (see `tests/integration/RESULTS.md`).
+**Definition of Done:** `AT-8.1`–`AT-8.9` deterministic contract tests, live Compose `AT-8.7` and delegated triage flow (consent, DBOS run-now, automatic dispatcher tick, audit trail, revocation), and full `tests/integration/` suite pass across 3 consecutive same-stack runs on Keycloak `26.7.5` (`0%` flakiness); `FR-12` traceable from PRD to tests (see `tests/integration/RESULTS.md`).
 
 ### Milestone E — Durable Persistence & Restart Safety (Planned — Design First)
 - **Goal:** Grants, schedules, pending approvals, in-flight runs, audit and tickets survive `docker compose down`/`up` and a host reboot. In-flight runs continue from their last checkpoint.
@@ -447,7 +447,7 @@ flowchart TD
 | `FR-9` | `DESIGN §1 (ADR-2, ADR-3, ADR-9), §3.5, §3.6, §5.2, §8.3` | `T-00b, T-03b, T-04, T-12, T-14` | `AT-6a`, `AT-6b`, `AT-6b-apigw` |
 | `FR-10` | `DESIGN §1 (ADR-4), §2.2, §4.6, §6.2, §8.3` | `T-02b-1, T-02b-2, T-03a, T-04, T-14` | `AT-7.1`..`AT-7.3` |
 | `FR-11` | `DESIGN §1 (ADR-5, ADR-8, ADR-9), §2.2, §3.6, §8.3` | `T-12, T-13a, T-13b, T-15` | `T-UI-1` |
-| `FR-12` | `DESIGN §10 (ADR-10..ADR-14)` | `T-16a`–`T-19d` | `tests/integration/test_at8_unattended_delegation.py` (`AT-8.1`..`AT-8.9`, deterministic `9 passed`), Spikes `0D`/`0E` |
+| `FR-12` | `DESIGN §10 (ADR-10..ADR-14)` | `T-16a`–`T-19d` | `tests/unit/test_at8_unattended_contract.py` (`AT-8.1`–`AT-8.9` contract) + `tests/integration/test_at8_live_unattended.py` (live `AT-8.7` + delegated triage flow), Spikes `0D`/`0E` |
 | `NFR-1` | `DESIGN §2.1–2.3, §8` | `T-01, T-02a, T-02b-1, T-02b-2, T-02c, T-15` | `tests/integration/` (offline `tester` run) |
 | `NFR-2` | `DESIGN §1 (ADR-8), §3.6–3.7, §8` | `T-07a, T-12, T-15` | `test_agent_adapters.py`, `3x` same-stack reset runs |
 | `NFR-3` | `DESIGN §2.4, §8.2, §8.3` | `T-00a, T-00b, T-02c, T-15` | `T-NFR-3` |

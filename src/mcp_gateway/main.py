@@ -78,6 +78,7 @@ from src.shared.ports import (
 from src.shared.schemas import ToolDescriptor, VerifiedPrincipal
 from src.shared.service_runtime import (
     LazyHmacKeyProvider,
+    LazyKeyProvider,
     asgi_header_value,
     build_healthz_response,
     extract_bearer_token,
@@ -367,8 +368,15 @@ def create_app(
                     count=u_rate_cfg.requests_per_window,
                     time_window_seconds=u_rate_cfg.window_seconds,
                 )
-            if state.action_resolver is None:
-                state.action_resolver = HttpUnattendedActionResolver.from_config(resolved_cfg)
+            if state.action_resolver is None and state.openbao_client is not None:
+                bao_for_action = state.openbao_client
+                state.action_resolver = HttpUnattendedActionResolver.from_config(
+                    resolved_cfg,
+                    auth_key_provider=LazyKeyProvider(
+                        bao_for_action.get_scheduler_internal_auth_key
+                    ),
+                    clock=resolved_clock,
+                )
             state.policy = PolicyRegistry(
                 request_rules=[
                     JwtAuthRule(

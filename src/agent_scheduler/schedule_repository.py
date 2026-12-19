@@ -2,19 +2,29 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
-from collections.abc import Mapping
-from dataclasses import dataclass, replace
-from datetime import datetime
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
 
 import asyncpg
 
-from src.agent_scheduler.repository import GrantRepository
+from src.agent_scheduler.schedule_repository_memory import InMemoryScheduleRunRepository
 from src.shared.db_pool import HotSwappableAsyncpgPool
 from src.shared.errors import ConflictError, NotFoundError
+
+__all__ = [
+    "InMemoryScheduleRunRepository",
+    "PostgresScheduleRunRepository",
+    "RunOutcome",
+    "RunRecord",
+    "RunTriggerType",
+    "ScheduleRecord",
+    "ScheduleRunRepository",
+    "ScheduleStatus",
+]
 
 
 class ScheduleStatus(str, Enum):
@@ -131,11 +141,29 @@ class ScheduleRunRepository(Protocol):
         grant_id: str | None = None,
         owner_sub: str | None = None,
         status: ScheduleStatus | None = None,
+        limit: int | None = None,
+        offset: int = 0,
     ) -> list[ScheduleRecord]: ...
 
     async def list_due_schedules(self, now: datetime) -> list[ScheduleRecord]: ...
 
+    async def list_schedules_with_active_run(self) -> list[ScheduleRecord]: ...
+
     async def update_schedule(self, schedule_id: str, **fields: Any) -> ScheduleRecord: ...
+
+    async def claim_schedule_run(
+        self,
+        *,
+        schedule_id: str,
+        run_record: RunRecord,
+        next_due_at: datetime | None = None,
+        pending_late: bool | None = None,
+        allowed_statuses: Sequence[ScheduleStatus] | None = None,
+    ) -> tuple[ScheduleRecord, RunRecord]: ...
+
+    async def release_active_run(
+        self, schedule_id: str, expected_run_id: str
+    ) -> ScheduleRecord | None: ...
 
     async def end_schedules_for_grant(self, grant_id: str) -> list[ScheduleRecord]: ...
 
@@ -149,6 +177,8 @@ class ScheduleRunRepository(Protocol):
         owner_sub: str | None = None,
         schedule_id: str | None = None,
         grant_id: str | None = None,
+        limit: int | None = None,
+        before: datetime | None = None,
     ) -> list[RunRecord]: ...
 
     async def update_run(
@@ -162,176 +192,12 @@ class ScheduleRunRepository(Protocol):
 
     async def find_active_runs_for_grant(self, grant_id: str) -> list[str]: ...
 
-
-class InMemoryScheduleRunRepository:
-    """Async-safe in-memory ScheduleRunRepository for unit tests."""
-
-    def __init__(self, grant_repo: GrantRepository | None = None) -> None:
-        self._lock: asyncio.Lock | None = None
-        self._grant_repo = grant_repo
-        self._schedules: dict[str, ScheduleRecord] = {}
-        self._runs: dict[str, RunRecord] = {}
-
-    def _get_lock(self) -> asyncio.Lock:
-        if self._lock is None:
-            self._lock = asyncio.Lock()
-        return self._lock
-
-    async def _owner_grant_ids(self, owner_sub: str) -> set[str]:
-        if self._grant_repo is None:
-            return set()
-        grants = await self._grant_repo.list_for_owner(owner_sub)
-        return {g.grant_id for g in grants}
-
-    async def create_schedule(self, record: ScheduleRecord) -> ScheduleRecord:
-        if record.interval_seconds < 1:
-            raise ValueError("interval_seconds must be >= 1")
-        if record.approval_window_seconds < 1:
-            raise ValueError("approval_window_seconds must be >= 1")
-        async with self._get_lock():
-            if record.schedule_id in self._schedules:
-                raise ConflictError(f"Schedule {record.schedule_id!r} already exists")
-            self._schedules[record.schedule_id] = record
-            return record
-
-    async def get_schedule(self, schedule_id: str) -> ScheduleRecord | None:
-        async with self._get_lock():
-            return self._schedules.get(schedule_id)
-
-    async def list_schedules(
+    async def prune_old_runs(
         self,
         *,
-        grant_id: str | None = None,
-        owner_sub: str | None = None,
-        status: ScheduleStatus | None = None,
-    ) -> list[ScheduleRecord]:
-        allowed_grants = await self._owner_grant_ids(owner_sub) if owner_sub is not None else None
-        async with self._get_lock():
-            items = list(self._schedules.values())
-        result: list[ScheduleRecord] = []
-        for s in items:
-            if grant_id is not None and s.grant_id != grant_id:
-                continue
-            if allowed_grants is not None and s.grant_id not in allowed_grants:
-                continue
-            if status is not None and s.status != status:
-                continue
-            result.append(s)
-        return sorted(result, key=lambda r: r.next_due_at)
-
-    async def list_due_schedules(self, now: datetime) -> list[ScheduleRecord]:
-        async with self._get_lock():
-            return sorted(
-                (
-                    s
-                    for s in self._schedules.values()
-                    if s.status == ScheduleStatus.ACTIVE
-                    and (s.next_due_at <= now or (s.pending_late and s.active_run_id is None))
-                ),
-                key=lambda r: r.next_due_at,
-            )
-
-    async def update_schedule(self, schedule_id: str, **fields: Any) -> ScheduleRecord:
-        invalid = set(fields) - _UPDATABLE_SCHEDULE_FIELDS
-        if invalid:
-            raise ValueError(f"Unsupported schedule update fields: {sorted(invalid)}")
-        async with self._get_lock():
-            existing = self._schedules.get(schedule_id)
-            if existing is None:
-                raise NotFoundError(f"Schedule {schedule_id!r} not found")
-            updated = replace(existing, **fields)
-            self._schedules[schedule_id] = updated
-            return updated
-
-    async def end_schedules_for_grant(self, grant_id: str) -> list[ScheduleRecord]:
-        ended: list[ScheduleRecord] = []
-        async with self._get_lock():
-            for schedule_id, existing in list(self._schedules.items()):
-                if existing.grant_id == grant_id and existing.status != ScheduleStatus.ENDED:
-                    updated = replace(
-                        existing,
-                        status=ScheduleStatus.ENDED,
-                        pending_late=False,
-                        active_run_id=None,
-                    )
-                    self._schedules[schedule_id] = updated
-                    ended.append(updated)
-        return ended
-
-    async def create_run(self, record: RunRecord) -> RunRecord:
-        async with self._get_lock():
-            if record.run_id in self._runs:
-                raise ConflictError(f"Run {record.run_id!r} already exists")
-            self._runs[record.run_id] = record
-            return record
-
-    async def get_run(self, run_id: str) -> RunRecord | None:
-        async with self._get_lock():
-            return self._runs.get(run_id)
-
-    async def list_runs(
-        self,
-        *,
-        owner_sub: str | None = None,
-        schedule_id: str | None = None,
-        grant_id: str | None = None,
-    ) -> list[RunRecord]:
-        allowed_grants = await self._owner_grant_ids(owner_sub) if owner_sub is not None else None
-        async with self._get_lock():
-            items = list(self._runs.values())
-        result: list[RunRecord] = []
-        for r in items:
-            if schedule_id is not None and r.schedule_id != schedule_id:
-                continue
-            if grant_id is not None and r.grant_id != grant_id:
-                continue
-            if allowed_grants is not None and r.grant_id not in allowed_grants:
-                continue
-            result.append(r)
-        return sorted(
-            result,
-            key=lambda r: r.started_at or r.slot or datetime.min,
-            reverse=True,
-        )
-
-    async def update_run(
-        self,
-        run_id: str,
-        *,
-        outcome: RunOutcome | None = None,
-        finished_at: datetime | None = None,
-        report: dict[str, Any] | None = None,
-    ) -> RunRecord:
-        async with self._get_lock():
-            existing = self._runs.get(run_id)
-            if existing is None:
-                raise NotFoundError(f"Run {run_id!r} not found")
-            updates: dict[str, Any] = {}
-            if outcome is not None:
-                updates["outcome"] = outcome
-            if finished_at is not None:
-                updates["finished_at"] = finished_at
-            if report is not None:
-                updates["report"] = report
-            updated = replace(existing, **updates)
-            self._runs[run_id] = updated
-            return updated
-
-    async def find_active_runs_for_grant(self, grant_id: str) -> list[str]:
-        active: list[str] = []
-        seen: set[str] = set()
-        async with self._get_lock():
-            for s in self._schedules.values():
-                if s.grant_id == grant_id and s.active_run_id is not None:
-                    if s.active_run_id not in seen:
-                        seen.add(s.active_run_id)
-                        active.append(s.active_run_id)
-            for r in self._runs.values():
-                if r.grant_id == grant_id and r.finished_at is None and r.outcome is None:
-                    if r.run_id not in seen:
-                        seen.add(r.run_id)
-                        active.append(r.run_id)
-        return active
+        now: datetime,
+        retention_seconds: int,
+    ) -> int: ...
 
 
 _SCHEDULE_COLUMNS = (
@@ -434,6 +300,8 @@ class PostgresScheduleRunRepository:
         grant_id: str | None = None,
         owner_sub: str | None = None,
         status: ScheduleStatus | None = None,
+        limit: int | None = None,
+        offset: int = 0,
     ) -> list[ScheduleRecord]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -459,6 +327,12 @@ class PostgresScheduleRunRepository:
         if clauses:
             sql = f"{sql} WHERE {' AND '.join(clauses)}"
         sql = f"{sql} ORDER BY {prefix}next_due_at ASC"
+        if limit is not None:
+            params.append(limit)
+            sql = f"{sql} LIMIT ${len(params)}"
+        if offset > 0:
+            params.append(offset)
+            sql = f"{sql} OFFSET ${len(params)}"
         rows = await self._pool.fetch(sql, *params, idempotent=True)
         return [_row_to_schedule(r) for r in rows]
 
@@ -470,6 +344,15 @@ class PostgresScheduleRunRepository:
             "ORDER BY next_due_at ASC",
             ScheduleStatus.ACTIVE.value,
             now,
+            idempotent=True,
+        )
+        return [_row_to_schedule(r) for r in rows]
+
+    async def list_schedules_with_active_run(self) -> list[ScheduleRecord]:
+        rows = await self._pool.fetch(
+            f"SELECT {_SCHEDULE_COLUMNS} FROM scheduler.schedules "
+            "WHERE active_run_id IS NOT NULL "
+            "ORDER BY next_due_at ASC",
             idempotent=True,
         )
         return [_row_to_schedule(r) for r in rows]
@@ -496,6 +379,92 @@ class PostgresScheduleRunRepository:
         if row is None:
             raise NotFoundError(f"Schedule {schedule_id!r} not found")
         return _row_to_schedule(row)
+
+    async def claim_schedule_run(
+        self,
+        *,
+        schedule_id: str,
+        run_record: RunRecord,
+        next_due_at: datetime | None = None,
+        pending_late: bool | None = None,
+        allowed_statuses: Sequence[ScheduleStatus] | None = None,
+    ) -> tuple[ScheduleRecord, RunRecord]:
+        encoded_report = json.dumps(run_record.report) if run_record.report is not None else None
+
+        async def _claim(conn: asyncpg.Connection) -> tuple[ScheduleRecord, RunRecord]:
+            set_parts = ["active_run_id = $2"]
+            params: list[Any] = [schedule_id, run_record.run_id]
+            if next_due_at is not None:
+                params.append(next_due_at)
+                set_parts.append(f"next_due_at = ${len(params)}")
+            if pending_late is not None:
+                params.append(pending_late)
+                set_parts.append(f"pending_late = ${len(params)}")
+
+            where_parts = ["schedule_id = $1", "active_run_id IS NULL"]
+            if allowed_statuses is not None:
+                params.append([s.value for s in allowed_statuses])
+                where_parts.append(f"status = ANY(${len(params)}::text[])")
+
+            sched_row = await conn.fetchrow(
+                f"UPDATE scheduler.schedules SET {', '.join(set_parts)} "
+                f"WHERE {' AND '.join(where_parts)} "
+                f"RETURNING {_SCHEDULE_COLUMNS}",
+                *params,
+            )
+            if sched_row is None:
+                current = await conn.fetchrow(
+                    "SELECT status, active_run_id FROM scheduler.schedules WHERE schedule_id = $1",
+                    schedule_id,
+                )
+                if current is None:
+                    raise NotFoundError(f"Schedule {schedule_id!r} not found")
+                if current["active_run_id"] is not None:
+                    raise ConflictError(
+                        "Schedule already has an active run",
+                        details={"active_run_id": str(current["active_run_id"])},
+                    )
+                raise ConflictError(f"Cannot run schedule with status={current['status']}")
+
+            try:
+                run_row = await conn.fetchrow(
+                    f"INSERT INTO scheduler.runs ({_RUN_COLUMNS}) "
+                    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb) "
+                    f"RETURNING {_RUN_COLUMNS}",
+                    run_record.run_id,
+                    run_record.schedule_id,
+                    run_record.grant_id,
+                    run_record.trigger_type.value,
+                    run_record.slot,
+                    run_record.late,
+                    run_record.coalesced,
+                    run_record.outcome.value if run_record.outcome is not None else None,
+                    run_record.started_at,
+                    run_record.finished_at,
+                    encoded_report,
+                )
+            except (
+                asyncpg.UniqueViolationError,
+                asyncpg.ForeignKeyViolationError,
+                asyncpg.CheckViolationError,
+            ) as exc:
+                raise ConflictError("Run violates uniqueness or integrity constraint") from exc
+            if run_row is None:
+                raise RuntimeError("INSERT INTO scheduler.runs returned no row")
+            return _row_to_schedule(sched_row), _row_to_run(run_row)
+
+        return await self._pool.run_in_transaction(_claim)
+
+    async def release_active_run(
+        self, schedule_id: str, expected_run_id: str
+    ) -> ScheduleRecord | None:
+        row = await self._pool.fetchrow(
+            "UPDATE scheduler.schedules SET active_run_id = NULL "
+            f"WHERE schedule_id = $1 AND active_run_id = $2 RETURNING {_SCHEDULE_COLUMNS}",
+            schedule_id,
+            expected_run_id,
+        )
+        return _row_to_schedule(row) if row is not None else None
 
     async def end_schedules_for_grant(self, grant_id: str) -> list[ScheduleRecord]:
         rows = await self._pool.fetch(
@@ -551,6 +520,8 @@ class PostgresScheduleRunRepository:
         owner_sub: str | None = None,
         schedule_id: str | None = None,
         grant_id: str | None = None,
+        limit: int | None = None,
+        before: datetime | None = None,
     ) -> list[RunRecord]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -573,9 +544,15 @@ class PostgresScheduleRunRepository:
         if grant_id is not None:
             params.append(grant_id)
             clauses.append(f"{prefix}grant_id = ${len(params)}")
+        if before is not None:
+            params.append(before)
+            clauses.append(f"COALESCE({prefix}started_at, {prefix}slot) < ${len(params)}")
         if clauses:
             sql = f"{sql} WHERE {' AND '.join(clauses)}"
         sql = f"{sql} ORDER BY {prefix}started_at DESC NULLS LAST"
+        if limit is not None:
+            params.append(limit)
+            sql = f"{sql} LIMIT ${len(params)}"
         rows = await self._pool.fetch(sql, *params, idempotent=True)
         return [_row_to_run(r) for r in rows]
 
@@ -638,3 +615,21 @@ class PostgresScheduleRunRepository:
                 seen.add(rid)
                 active.append(rid)
         return active
+
+    async def prune_old_runs(
+        self,
+        *,
+        now: datetime,
+        retention_seconds: int,
+    ) -> int:
+        cutoff = now - timedelta(seconds=retention_seconds)
+        result = await self._pool.execute(
+            "DELETE FROM scheduler.runs "
+            "WHERE finished_at IS NOT NULL AND finished_at < $1",
+            cutoff,
+            idempotent=True,
+        )
+        parts = str(result).split()
+        if len(parts) == 2 and parts[0] == "DELETE" and parts[1].isdigit():
+            return int(parts[1])
+        return 0

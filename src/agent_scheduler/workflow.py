@@ -446,6 +446,15 @@ async def execute_scheduled_run(
     )
 
 
+async def dbos_workflow_status_reader(workflow_id: str) -> str | None:
+    """Return DBOS workflow status string for `workflow_id`, or None if missing."""
+    info = await DBOS.get_workflow_status_async(workflow_id)
+    if info is None:
+        return None
+    raw_status = info.status
+    return str(getattr(raw_status, "value", raw_status))
+
+
 class DbosRunLauncher:
     """Production RunLauncher starting one idempotent DBOS workflow keyed by run_id."""
 

@@ -350,19 +350,24 @@ class PostgresTicketRepository:
         request_sha256: str,
         now: datetime,
         retention_seconds: int,
+        in_progress_timeout_seconds: int,
     ) -> tuple[bool, IdempotencyRecord | None]:
         cutoff = now - timedelta(seconds=retention_seconds)
+        in_progress_cutoff = now - timedelta(seconds=in_progress_timeout_seconds)
 
         async def _reserve(
             conn: asyncpg.Connection,
         ) -> tuple[bool, IdempotencyRecord | None]:
             await conn.execute(
                 "DELETE FROM idempotency_keys "
-                "WHERE key = $1 AND principal_sub = $2 AND azp = $3 AND created_at < $4",
+                "WHERE key = $1 AND principal_sub = $2 AND azp = $3 "
+                "AND (created_at < $4 OR (status = $5 AND created_at < $6))",
                 key,
                 principal_sub,
                 azp,
                 cutoff,
+                IdempotencyStatus.IN_PROGRESS.value,
+                in_progress_cutoff,
             )
             inserted = await conn.fetchrow(
                 "INSERT INTO idempotency_keys ("
@@ -435,29 +440,6 @@ class PostgresTicketRepository:
                 now,
             )
 
-    async def complete_idempotency_key(
-        self,
-        *,
-        key: str,
-        principal_sub: str,
-        azp: str,
-        status_code: int,
-        response_body: dict[str, Any] | None,
-    ) -> None:
-        encoded_body = json.dumps(response_body) if response_body is not None else None
-        await self._execute(
-            "UPDATE idempotency_keys "
-            "SET status = $4, status_code = $5, response_body = $6::jsonb "
-            "WHERE key = $1 AND principal_sub = $2 AND azp = $3 AND status = $7",
-            key,
-            principal_sub,
-            azp,
-            IdempotencyStatus.COMPLETED.value,
-            status_code,
-            encoded_body,
-            IdempotencyStatus.IN_PROGRESS.value,
-        )
-
     async def release_idempotency_key(
         self,
         *,
@@ -509,13 +491,25 @@ class PostgresTicketRepository:
         *,
         now: datetime,
         retention_seconds: int,
+        in_progress_timeout_seconds: int | None = None,
     ) -> int:
         cutoff = now - timedelta(seconds=retention_seconds)
-        result = await self._pool.execute(
-            "DELETE FROM idempotency_keys WHERE created_at < $1",
-            cutoff,
-            idempotent=True,
-        )
+        if in_progress_timeout_seconds is not None:
+            in_progress_cutoff = now - timedelta(seconds=in_progress_timeout_seconds)
+            result = await self._pool.execute(
+                "DELETE FROM idempotency_keys "
+                "WHERE created_at < $1 OR (status = $2 AND created_at < $3)",
+                cutoff,
+                IdempotencyStatus.IN_PROGRESS.value,
+                in_progress_cutoff,
+                idempotent=True,
+            )
+        else:
+            result = await self._pool.execute(
+                "DELETE FROM idempotency_keys WHERE created_at < $1",
+                cutoff,
+                idempotent=True,
+            )
         parts = str(result).split()
         if len(parts) == 2 and parts[0] == "DELETE" and parts[1].isdigit():
             return int(parts[1])

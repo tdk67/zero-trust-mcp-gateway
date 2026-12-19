@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -15,6 +16,7 @@ from dbos import DBOSConfig
 from src.shared.config import AppConfig
 from src.shared.errors import SecretsUnavailable
 from src.shared.openbao_client import OpenBaoClient
+from src.shared.openbao_shapes import extract_db_lease
 from src.shared.schemas import DbLease
 
 log = logging.getLogger(__name__)
@@ -105,15 +107,55 @@ class DynamicDbCredentialProvider:
 
 
 def build_sync_openbao_db_refresher(
-    cfg: AppConfig, bao: OpenBaoClient, role: str
+    cfg: AppConfig,
+    bao: OpenBaoClient,
+    role: str,
+    *,
+    loop: asyncio.AbstractEventLoop | None = None,
+    on_lease_refreshed: Callable[[DbLease], Awaitable[None]] | None = None,
 ) -> Callable[[], DbLease]:
-    """Build a deadlock-free synchronous OpenBao DB lease refresher (never awaits event loop)."""
+    """Build a deadlock-free DB lease refresher reusing tracked OpenBao leases.
+
+    Order of preference:
+      1. Reuse ``bao.current_db_lease(role)`` if OpenBao's async maintenance already rotated it.
+      2. From a worker thread while ``loop`` is running, delegate to ``bao.get_db_credentials(role)``
+         via ``run_coroutine_threadsafe`` so OpenBao owns, renews, and fans out the lease.
+      3. Only on the event-loop thread itself (where blocking on ``loop`` would deadlock),
+         fetch via sync ``httpx.get``, validate via shared ``extract_db_lease``, register the
+         lease back with ``bao``, and schedule ``on_lease_refreshed`` if provided.
+    """
     base_url = cfg.openbao.url.rstrip("/")
     db_mount = cfg.openbao.database_mount.strip("/")
     timeout = float(cfg.timeouts.http_seconds)
     endpoint = f"{base_url}/v1/{db_mount}/creds/{role}"
+    lock = threading.Lock()
+    last_lease_id: dict[str, str | None] = {"value": None}
+
+    def _remember(lease: DbLease) -> DbLease:
+        with lock:
+            last_lease_id["value"] = lease.lease_id
+        return lease
+
+    def _on_event_loop_thread(target_loop: asyncio.AbstractEventLoop | None) -> bool:
+        if target_loop is None:
+            return False
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        return running is target_loop
 
     def _refresh() -> DbLease:
+        current = bao.current_db_lease(role)
+        with lock:
+            prev_id = last_lease_id["value"]
+        if current is not None and current.lease_id != prev_id:
+            return _remember(current)
+
+        if loop is not None and loop.is_running() and not _on_event_loop_thread(loop):
+            future = asyncio.run_coroutine_threadsafe(bao.get_db_credentials(role), loop)
+            return _remember(future.result(timeout=timeout))
+
         token = bao.current_token_snapshot()
         if not token:
             raise SecretsUnavailable(
@@ -136,27 +178,18 @@ def build_sync_openbao_db_refresher(
                 f"OpenBao DB lease refresh returned HTTP {resp.status_code}",
                 log_context={"role": role, "status_code": resp.status_code},
             )
-        body = resp.json()
-        data = body.get("data") if isinstance(body, dict) else None
-        lease_id = body.get("lease_id") if isinstance(body, dict) else None
-        lease_duration = body.get("lease_duration") if isinstance(body, dict) else None
-        if (
-            not isinstance(data, dict)
-            or not isinstance(data.get("username"), str)
-            or not isinstance(data.get("password"), str)
-            or not isinstance(lease_id, str)
-            or not isinstance(lease_duration, (int, float))
-        ):
+        try:
+            lease = extract_db_lease(resp.json())
+        except ValueError as exc:
             raise SecretsUnavailable(
-                "OpenBao DB lease response missing required fields",
+                f"OpenBao DB lease response invalid: {exc}",
                 log_context={"role": role},
-            )
-        return DbLease(
-            lease_id=lease_id,
-            username=data["username"],
-            password=data["password"],
-            ttl_seconds=int(lease_duration),
-        )
+            ) from exc
+
+        bao.register_db_lease(role, lease)
+        if on_lease_refreshed is not None and loop is not None and loop.is_running():
+            loop.create_task(on_lease_refreshed(lease))
+        return _remember(lease)
 
     return _refresh
 

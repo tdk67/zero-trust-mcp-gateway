@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from src.agent_scheduler.crypto import InMemoryGrantCipher
 from src.agent_scheduler.db import DynamicDbCredentialProvider
 from src.agent_scheduler.dispatcher import Dispatcher
-from src.agent_scheduler.main import create_app
+from src.agent_scheduler.main import SchedulerDeps, create_app
 from src.agent_scheduler.oidc_client import TokenExchangeResult
 from src.agent_scheduler.repository import (
     GrantRecord,
@@ -30,6 +30,16 @@ from src.agent_scheduler.schedule_service import ScheduleService
 from src.shared.config import load_config
 from src.shared.errors import BadRequestError, ConflictError, ForbiddenError
 from src.shared.schemas import DbLease, VerifiedPrincipal
+from src.shared.service_runtime import (
+    INTERNAL_AUTH_HEADER,
+    sign_internal_grant_action_request,
+)
+
+_TEST_INTERNAL_KEY = b"test-dispatcher-internal-hmac-key-32b"
+
+
+async def _test_internal_key_provider() -> bytes:
+    return _TEST_INTERNAL_KEY
 
 
 class _FakeClock:
@@ -595,17 +605,20 @@ class TestScheduleRoutesAndWiring:
                 cancelled.append(rid)
 
         app = create_app(
-            cfg=cfg,
-            clock=clock,
-            credential_provider=provider,
-            dbos_factory=lambda dbos_cfg: _FakeDbosRuntime(dbos_cfg),
-            grant_repository=grant_repo,
-            grant_cipher=InMemoryGrantCipher(),
-            oidc_client=_FakeOidcClient(),
-            auth_adapter=_FakeAuthAdapter(principal),  # type: ignore[arg-type]
-            schedule_repository=sched_repo,
-            run_launcher=launcher,
-            workflow_canceller=_cancel if cancelled is not None else None,
+            SchedulerDeps(
+                cfg=cfg,
+                clock=clock,
+                credential_provider=provider,
+                dbos_factory=lambda dbos_cfg: _FakeDbosRuntime(dbos_cfg),
+                grant_repository=grant_repo,
+                grant_cipher=InMemoryGrantCipher(),
+                oidc_client=_FakeOidcClient(),
+                auth_adapter=_FakeAuthAdapter(principal),  # type: ignore[arg-type]
+                schedule_repository=sched_repo,
+                run_launcher=launcher,
+                workflow_canceller=_cancel if cancelled is not None else None,
+                internal_auth_key_provider=_test_internal_key_provider,
+            )
         )
         return TestClient(app)
 
@@ -637,10 +650,25 @@ class TestScheduleRoutesAndWiring:
             assert resp.status_code == 201
             sched_id = resp.json()["schedule_id"]
 
-            # Internal action resolver endpoint returns grant action without secrets.
+            # Unsigned internal action resolver request fails closed with 401.
+            unauth = client.get(
+                f"/internal/v1/grants/{grant.grant_id}/action",
+                params={"offline_sid": grant.offline_sid, "schedule_id": sched_id},
+            )
+            assert unauth.status_code == 401
+
+            # Signed internal action resolver endpoint returns grant action without secrets.
+            sig = sign_internal_grant_action_request(
+                key=_TEST_INTERNAL_KEY,
+                grant_id=grant.grant_id,
+                offline_sid=str(grant.offline_sid),
+                schedule_id=sched_id,
+                timestamp=int(clock.now().timestamp()),
+            )
             act = client.get(
                 f"/internal/v1/grants/{grant.grant_id}/action",
                 params={"offline_sid": grant.offline_sid, "schedule_id": sched_id},
+                headers={INTERNAL_AUTH_HEADER: sig},
             )
             assert act.status_code == 200
             assert act.json() == {"grant_id": grant.grant_id, "action": "triage_new_open_tickets"}
@@ -692,9 +720,17 @@ class TestScheduleRoutesAndWiring:
             assert sched_after.json()["status"] == "ENDED"
 
             # Revoked grant no longer resolves via internal action endpoint.
+            sig_after = sign_internal_grant_action_request(
+                key=_TEST_INTERNAL_KEY,
+                grant_id=grant.grant_id,
+                offline_sid=str(grant.offline_sid),
+                schedule_id=None,
+                timestamp=int(clock.now().timestamp()),
+            )
             act_after = client.get(
                 f"/internal/v1/grants/{grant.grant_id}/action",
                 params={"offline_sid": grant.offline_sid},
+                headers={INTERNAL_AUTH_HEADER: sig_after},
             )
             assert act_after.status_code == 404
 

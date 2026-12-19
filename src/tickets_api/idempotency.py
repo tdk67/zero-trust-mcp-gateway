@@ -28,6 +28,7 @@ async def execute_idempotent_request(
     repo: TicketRepositoryPort,
     clock: ClockPort,
     retention_seconds: int,
+    in_progress_timeout_seconds: int,
     principal: VerifiedPrincipal,
     idempotency_key: str | None,
     method: str,
@@ -53,6 +54,7 @@ async def execute_idempotent_request(
         request_sha256=request_sha256,
         now=now,
         retention_seconds=retention_seconds,
+        in_progress_timeout_seconds=in_progress_timeout_seconds,
     )
     if not won:
         if existing is None:

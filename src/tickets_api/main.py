@@ -154,6 +154,7 @@ def create_app(
             repo_ref = state.repo
             prune_interval = float(resolved_cfg.idempotency.prune_interval_seconds)
             retention = resolved_cfg.idempotency.retention_seconds
+            in_progress_timeout = resolved_cfg.idempotency.in_progress_timeout_seconds
 
             async def _prune_loop() -> None:
                 while True:
@@ -162,6 +163,7 @@ def create_app(
                         deleted = await repo_ref.prune_expired_idempotency_keys(
                             now=resolved_clock.now(),
                             retention_seconds=retention,
+                            in_progress_timeout_seconds=in_progress_timeout,
                         )
                         if deleted > 0:
                             log.info("Pruned %d expired idempotency key(s)", deleted)

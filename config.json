@@ -634,7 +634,8 @@
   },
   "idempotency": {
     "retention_seconds": 604800,
-    "prune_interval_seconds": 3600
+    "prune_interval_seconds": 3600,
+    "in_progress_timeout_seconds": 60
   },
   "hitl": {
     "assertion_issuer": "mcp-gateway",
@@ -679,6 +680,12 @@
     "max_tickets_per_run": 25,
     "max_tool_calls_per_run": 100,
     "failure_pause_threshold": 3,
+    "default_page_size": 50,
+    "max_page_size": 200,
+    "run_retention_seconds": 604800,
+    "run_prune_interval_seconds": 3600,
+    "orphan_reconcile_grace_seconds": 30,
+    "internal_auth_max_skew_seconds": 60,
     "actions": {
       "triage_new_open_tickets": {
         "required_role": "support_agent",
@@ -794,6 +801,7 @@
     "database_mount": "database",
     "approle_mount": "approle",
     "audit_hmac_kv_path": "audit/hmac-key",
+    "scheduler_internal_auth_kv_path": "internal/gateway-scheduler-key",
     "keycloak_clients_kv_prefix": "keycloak/clients",
     "delegation_transit_key_name": "delegation-grant",
     "delegation_transit_key_type": "aes256-gcm96",
@@ -875,10 +883,13 @@
         "min_interval_seconds": 10,
         "max_grant_lifetime_seconds": 600,
         "dispatcher_poll_seconds": 1,
-        "approval_poll_seconds": 1
+        "approval_poll_seconds": 1,
+        "run_prune_interval_seconds": 60,
+        "orphan_reconcile_grace_seconds": 5
       },
       "idempotency": {
-        "prune_interval_seconds": 60
+        "prune_interval_seconds": 60,
+        "in_progress_timeout_seconds": 15
       }
     }
   }

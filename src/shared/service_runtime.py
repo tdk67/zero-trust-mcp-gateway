@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -86,11 +88,73 @@ async def startup_openbao_from_config(cfg: AppConfig, clock: ClockPort) -> OpenB
     return bao
 
 
-class LazyHmacKeyProvider:
-    """Coroutine-safe single-fetch cache for the OpenBao audit HMAC key."""
+INTERNAL_AUTH_HEADER = "X-Internal-Auth"
 
-    def __init__(self, bao_factory: Callable[[], OpenBaoClient]) -> None:
-        self._bao_factory = bao_factory
+
+def _internal_grant_action_payload(
+    *,
+    timestamp: int,
+    grant_id: str,
+    offline_sid: str,
+    schedule_id: str | None,
+) -> bytes:
+    return f"GET\n{timestamp}\n{grant_id}\n{offline_sid}\n{schedule_id or ''}".encode()
+
+
+def sign_internal_grant_action_request(
+    *,
+    key: bytes,
+    grant_id: str,
+    offline_sid: str,
+    schedule_id: str | None,
+    timestamp: int,
+) -> str:
+    """Sign a gateway->scheduler internal grant action lookup using HMAC-SHA256."""
+    payload = _internal_grant_action_payload(
+        timestamp=timestamp,
+        grant_id=grant_id,
+        offline_sid=offline_sid,
+        schedule_id=schedule_id,
+    )
+    digest = hmac.new(key, payload, hashlib.sha256).hexdigest()
+    return f"{timestamp}.{digest}"
+
+
+def verify_internal_grant_action_request(
+    *,
+    key: bytes,
+    header_value: str | None,
+    grant_id: str,
+    offline_sid: str,
+    schedule_id: str | None,
+    now_timestamp: int,
+    max_skew_seconds: int,
+) -> None:
+    """Verify `X-Internal-Auth` timestamped HMAC header or fail closed with TokenInvalid (401)."""
+    if not header_value or "." not in header_value:
+        raise TokenInvalid("Missing or malformed internal authentication header")
+    ts_str, provided_mac = header_value.split(".", 1)
+    if not ts_str.isdigit() or not provided_mac:
+        raise TokenInvalid("Malformed internal authentication header")
+    ts = int(ts_str)
+    if abs(now_timestamp - ts) > max_skew_seconds:
+        raise TokenInvalid("Internal authentication timestamp outside allowed clock skew")
+    expected_payload = _internal_grant_action_payload(
+        timestamp=ts,
+        grant_id=grant_id,
+        offline_sid=offline_sid,
+        schedule_id=schedule_id,
+    )
+    expected_mac = hmac.new(key, expected_payload, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(provided_mac.lower(), expected_mac):
+        raise TokenInvalid("Invalid internal authentication signature")
+
+
+class LazyKeyProvider:
+    """Coroutine-safe single-fetch cache for an async bytes key getter."""
+
+    def __init__(self, getter: Callable[[], Awaitable[bytes]]) -> None:
+        self._getter = getter
         self._cached_key: bytes | None = None
         self._lock = asyncio.Lock()
 
@@ -99,8 +163,15 @@ class LazyHmacKeyProvider:
             return self._cached_key
         async with self._lock:
             if self._cached_key is None:
-                self._cached_key = await self._bao_factory().get_audit_hmac_key()
+                self._cached_key = await self._getter()
             return self._cached_key
+
+
+class LazyHmacKeyProvider(LazyKeyProvider):
+    """Coroutine-safe single-fetch cache for the OpenBao audit HMAC key."""
+
+    def __init__(self, bao_factory: Callable[[], OpenBaoClient]) -> None:
+        super().__init__(lambda: bao_factory().get_audit_hmac_key())
 
 
 def make_openbao_secret_provider(

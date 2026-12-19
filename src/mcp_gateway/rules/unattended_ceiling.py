@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from urllib.parse import quote
 
 import httpx
 
 from src.shared.config import AppConfig
 from src.shared.ports import (
+    ClockPort,
     PolicyContext,
+    SystemClock,
     TokenIntrospectionPort,
     UnattendedActionResolverPort,
 )
 from src.shared.schemas import AuditDecision, PolicyDecision
+from src.shared.service_runtime import (
+    INTERNAL_AUTH_HEADER,
+    sign_internal_grant_action_request,
+)
 
 log = logging.getLogger(__name__)
 
@@ -32,9 +39,13 @@ class HttpUnattendedActionResolver:
         *,
         base_url: str,
         timeout_seconds: float,
+        auth_key_provider: Callable[[], Awaitable[bytes]],
+        clock: ClockPort | None = None,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
+        self._auth_key_provider = auth_key_provider
+        self._clock = clock if clock is not None else SystemClock()
         self._owns_client = client is None
         self._client = (
             client if client is not None else httpx.AsyncClient(timeout=timeout_seconds)
@@ -45,12 +56,16 @@ class HttpUnattendedActionResolver:
         cls,
         cfg: AppConfig,
         *,
+        auth_key_provider: Callable[[], Awaitable[bytes]],
+        clock: ClockPort | None = None,
         client: httpx.AsyncClient | None = None,
     ) -> HttpUnattendedActionResolver:
         sched = cfg.services.agent_scheduler
         return cls(
             base_url=f"http://{sched.host}:{sched.port}",
             timeout_seconds=float(cfg.timeouts.http_seconds),
+            auth_key_provider=auth_key_provider,
+            clock=clock,
             client=client,
         )
 
@@ -64,8 +79,20 @@ class HttpUnattendedActionResolver:
         params: dict[str, str] = {"offline_sid": offline_sid}
         if schedule_id:
             params["schedule_id"] = schedule_id
+        key = await self._auth_key_provider()
+        sig = sign_internal_grant_action_request(
+            key=key,
+            grant_id=grant_id,
+            offline_sid=offline_sid,
+            schedule_id=schedule_id,
+            timestamp=int(self._clock.now().timestamp()),
+        )
         url = f"{self._base_url}/internal/v1/grants/{quote(grant_id, safe='')}/action"
-        resp = await self._client.get(url, params=params)
+        resp = await self._client.get(
+            url,
+            params=params,
+            headers={INTERNAL_AUTH_HEADER: sig},
+        )
         if resp.status_code == 404:
             return None
         resp.raise_for_status()

@@ -77,6 +77,7 @@ class TicketService:
             repo=self._repo,
             clock=self._clock,
             retention_seconds=self._cfg.idempotency.retention_seconds,
+            in_progress_timeout_seconds=self._cfg.idempotency.in_progress_timeout_seconds,
             principal=principal,
             idempotency_key=idempotency_key,
             method=method,

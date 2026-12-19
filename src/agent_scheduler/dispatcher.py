@@ -16,8 +16,12 @@ from src.agent_scheduler.schedule_repository import (
     ScheduleStatus,
 )
 from src.shared.config import AppConfig
-from src.shared.errors import NotFoundError
+from src.shared.errors import ConflictError, NotFoundError
 from src.shared.ports import ClockPort
+
+TERMINAL_DBOS_STATUSES = frozenset(
+    {"SUCCESS", "ERROR", "CANCELLED", "MAX_RECOVERY_ATTEMPTS_EXCEEDED"}
+)
 
 log = logging.getLogger(__name__)
 
@@ -67,6 +71,12 @@ class RunLauncher(Protocol):
     ) -> None: ...
 
 
+class WorkflowStatusReader(Protocol):
+    """Async port returning the DBOS workflow status string, or None if not found."""
+
+    async def __call__(self, workflow_id: str) -> str | None: ...
+
+
 class Dispatcher:
     """Dispatches due schedules with no overlap and coalesced downtime misfires."""
 
@@ -78,6 +88,7 @@ class Dispatcher:
         grant_repo: GrantRepository,
         clock: ClockPort,
         run_launcher: RunLauncher,
+        workflow_status_reader: WorkflowStatusReader | None = None,
         started_at: datetime | None = None,
     ) -> None:
         self._cfg = cfg
@@ -85,6 +96,7 @@ class Dispatcher:
         self._grant_repo = grant_repo
         self._clock = clock
         self._run_launcher = run_launcher
+        self._workflow_status_reader = workflow_status_reader
         self.started_at = started_at if started_at is not None else clock.now()
 
     def _compute_due_slots(self, schedule: ScheduleRecord, now: datetime) -> list[datetime]:
@@ -96,9 +108,68 @@ class Dispatcher:
             cursor = cursor + step
         return slots
 
+    async def reconcile_orphaned_runs(self, now: datetime) -> list[str]:
+        """Clear `active_run_id` when the backing DBOS workflow is missing or terminal."""
+        if self._workflow_status_reader is None:
+            return []
+        reconciled: list[str] = []
+        grace_seconds = float(self._cfg.scheduler.orphan_reconcile_grace_seconds)
+        for schedule in await self._repo.list_schedules_with_active_run():
+            run_id = schedule.active_run_id
+            if run_id is None:
+                continue
+            try:
+                wf_status = await self._workflow_status_reader(run_id)
+            except Exception:
+                log.warning(
+                    "Skipping orphan reconciliation for schedule=%s run=%s: status read failed",
+                    schedule.schedule_id,
+                    run_id,
+                    exc_info=True,
+                )
+                continue
+            run = await self._repo.get_run(run_id)
+            if wf_status in TERMINAL_DBOS_STATUSES:
+                if run is not None and run.finished_at is None:
+                    if wf_status == "CANCELLED":
+                        outcome = RunOutcome.CANCELLED
+                    elif wf_status == "SUCCESS":
+                        outcome = RunOutcome.EXECUTED
+                    else:
+                        outcome = RunOutcome.FAILED
+                    await self.record_run_finished(
+                        run_id,
+                        outcome,
+                        {"reconciled_from_dbos_status": wf_status},
+                    )
+                else:
+                    await self._repo.release_active_run(schedule.schedule_id, run_id)
+                reconciled.append(run_id)
+            elif wf_status is None:
+                if (
+                    run is not None
+                    and run.started_at is not None
+                    and (now - run.started_at).total_seconds() < grace_seconds
+                ):
+                    continue
+                if run is not None and run.finished_at is None:
+                    await self.record_run_finished(
+                        run_id,
+                        RunOutcome.FAILED,
+                        {
+                            "error_code": "ORPHANED_RUN_RECONCILED",
+                            "reason": "dbos_workflow_missing",
+                        },
+                    )
+                else:
+                    await self._repo.release_active_run(schedule.schedule_id, run_id)
+                reconciled.append(run_id)
+        return reconciled
+
     async def tick(self) -> list[str]:
-        """Evaluate all due ACTIVE schedules and launch eligible runs."""
+        """Reconcile orphaned active runs, then evaluate and launch due ACTIVE schedules."""
         now = self._clock.now()
+        await self.reconcile_orphaned_runs(now)
         launched: list[str] = []
         for schedule in await self._repo.list_due_schedules(now):
             run_id = await self._process_schedule(schedule, now)
@@ -205,36 +276,78 @@ class Dispatcher:
             )
             return None
 
-        await self._repo.create_run(
-            RunRecord(
-                run_id=run_id,
-                schedule_id=schedule.schedule_id,
-                grant_id=grant.grant_id,
-                trigger_type=RunTriggerType.SCHEDULED,
-                slot=slot,
-                late=late,
-                coalesced=coalesced,
-                outcome=None,
-                started_at=now,
-                finished_at=None,
-                report=None,
-            )
-        )
-        updated_schedule = await self._repo.update_schedule(
-            schedule.schedule_id,
-            active_run_id=run_id,
-            next_due_at=next_due_at,
-            pending_late=False,
-        )
-        await self._run_launcher(
+        run_record = RunRecord(
             run_id=run_id,
-            schedule=updated_schedule,
-            grant=grant,
+            schedule_id=schedule.schedule_id,
+            grant_id=grant.grant_id,
             trigger_type=RunTriggerType.SCHEDULED,
             slot=slot,
             late=late,
             coalesced=coalesced,
+            outcome=None,
+            started_at=now,
+            finished_at=None,
+            report=None,
         )
+        try:
+            updated_schedule, _ = await self._repo.claim_schedule_run(
+                schedule_id=schedule.schedule_id,
+                run_record=run_record,
+                next_due_at=next_due_at,
+                pending_late=False,
+                allowed_statuses=(ScheduleStatus.ACTIVE,),
+            )
+        except ConflictError:
+            current = await self._repo.get_schedule(schedule.schedule_id)
+            if current is not None and current.active_run_id is not None:
+                if await self._repo.get_run(run_id) is None:
+                    await self._repo.create_run(
+                        RunRecord(
+                            run_id=run_id,
+                            schedule_id=schedule.schedule_id,
+                            grant_id=grant.grant_id,
+                            trigger_type=RunTriggerType.SCHEDULED,
+                            slot=slot,
+                            late=False,
+                            coalesced=1,
+                            outcome=RunOutcome.SKIPPED_OVERLAP,
+                            started_at=now,
+                            finished_at=now,
+                            report={
+                                "reason": "overlap",
+                                "active_run_id": current.active_run_id,
+                            },
+                        )
+                    )
+                await self._repo.update_schedule(
+                    schedule.schedule_id,
+                    next_due_at=next_due_at,
+                )
+            return None
+
+        try:
+            await self._run_launcher(
+                run_id=run_id,
+                schedule=updated_schedule,
+                grant=grant,
+                trigger_type=RunTriggerType.SCHEDULED,
+                slot=slot,
+                late=late,
+                coalesced=coalesced,
+            )
+        except BaseException as exc:
+            try:
+                await self.record_run_finished(
+                    run_id,
+                    RunOutcome.FAILED,
+                    {
+                        "error_code": "RUN_LAUNCH_FAILED",
+                        "message": str(exc)[:300],
+                    },
+                )
+            except Exception:
+                log.exception("Failed compensating launch failure for run %s", run_id)
+            raise
         return run_id
 
     async def record_run_finished(
@@ -258,11 +371,10 @@ class Dispatcher:
         )
 
         if existing.schedule_id is not None:
+            await self._repo.release_active_run(existing.schedule_id, run_id)
             schedule = await self._repo.get_schedule(existing.schedule_id)
             if schedule is not None:
                 updates: dict[str, Any] = {}
-                if schedule.active_run_id == run_id:
-                    updates["active_run_id"] = None
                 if outcome == RunOutcome.FAILED:
                     new_failures = schedule.consecutive_failures + 1
                     updates["consecutive_failures"] = new_failures

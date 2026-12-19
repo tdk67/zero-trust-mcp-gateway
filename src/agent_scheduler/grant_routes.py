@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from fastapi import APIRouter, Query, Request, status
@@ -13,8 +14,13 @@ from src.agent_scheduler.schedule_service import ScheduleService
 from src.shared.config import AppConfig
 from src.shared.errors import ForbiddenError, NotFoundError
 from src.shared.jwt_auth import JwtAuthAdapter
+from src.shared.ports import ClockPort
 from src.shared.schemas import VerifiedPrincipal
-from src.shared.service_runtime import extract_bearer_token
+from src.shared.service_runtime import (
+    INTERNAL_AUTH_HEADER,
+    extract_bearer_token,
+    verify_internal_grant_action_request,
+)
 
 
 class CreateGrantRequest(BaseModel):
@@ -123,16 +129,30 @@ def build_internal_router(
     *,
     get_grant_service: Any,
     get_schedule_service: Any,
+    get_internal_auth_key: Callable[[], Awaitable[bytes]],
+    clock: ClockPort,
+    max_skew_seconds: int,
 ) -> APIRouter:
-    """Internal service-network router for mcp-gateway per-action grant resolution."""
+    """Internal HMAC-authenticated router for mcp-gateway per-action grant resolution."""
     router = APIRouter(prefix="/internal/v1/grants", tags=["internal"])
 
     @router.get("/{grant_id}/action")
     async def resolve_grant_action(
         grant_id: str,
+        request: Request,
         offline_sid: str = Query(min_length=1),
         schedule_id: str | None = Query(default=None),
     ) -> JSONResponse:
+        key = await get_internal_auth_key()
+        verify_internal_grant_action_request(
+            key=key,
+            header_value=request.headers.get(INTERNAL_AUTH_HEADER),
+            grant_id=grant_id,
+            offline_sid=offline_sid,
+            schedule_id=schedule_id,
+            now_timestamp=int(clock.now().timestamp()),
+            max_skew_seconds=max_skew_seconds,
+        )
         grant_svc: GrantService = get_grant_service()
         grant = await grant_svc.resolve_active_grant_action(
             grant_id=grant_id,

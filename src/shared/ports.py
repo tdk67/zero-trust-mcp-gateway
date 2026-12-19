@@ -134,17 +134,8 @@ class TicketRepositoryPort(Protocol):
         request_sha256: str,
         now: datetime,
         retention_seconds: int,
+        in_progress_timeout_seconds: int,
     ) -> tuple[bool, IdempotencyRecord | None]: ...
-
-    async def complete_idempotency_key(
-        self,
-        *,
-        key: str,
-        principal_sub: str,
-        azp: str,
-        status_code: int,
-        response_body: dict[str, Any] | None,
-    ) -> None: ...
 
     async def release_idempotency_key(
         self,
@@ -170,6 +161,7 @@ class TicketRepositoryPort(Protocol):
         *,
         now: datetime,
         retention_seconds: int,
+        in_progress_timeout_seconds: int | None = None,
     ) -> int: ...
 
     async def reset_fixtures(self) -> None: ...

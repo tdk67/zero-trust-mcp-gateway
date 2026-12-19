@@ -755,10 +755,12 @@ Accepted local-lab trade-offs are documented in `LIMITATIONS.md`.
   - `run_migrations=False` at runtime, with the schema migrated by `db-migrate` (E2);
   - our own dispatcher. DBOS cron backfill enqueues every missed tick and can't tell overlap from downtime (E4).
 - **Dispatcher semantics** (Quartz `@DisallowConcurrentExecution` + misfire `FIRE_ONCE_NOW`), verified 3/3 in E4:
-  - At most one active run per schedule.
+  - At most one active run per schedule, enforced atomically via conditional `UPDATE scheduler.schedules SET active_run_id = $2 WHERE schedule_id = $1 AND active_run_id IS NULL RETURNING ...` inside the same transaction as `INSERT INTO scheduler.runs`, backed by partial unique index `uq_runs_one_inflight_per_schedule` (`WHERE schedule_id IS NOT NULL AND finished_at IS NULL`).
+  - Failed workflow launches compensate immediately (mark run `FAILED`, release `active_run_id`, increment `consecutive_failures`). Each dispatcher tick also reconciles orphaned `active_run_id` entries whose DBOS workflow status is terminal or missing past `scheduler.orphan_reconcile_grace_seconds`.
   - A slot that falls due while a run is active, and the dispatcher was alive at the due time, is recorded as `SKIPPED_OVERLAP`.
   - Slots that fell due **before the current dispatcher instance started** (missed while down) are coalesced into **one late run** (`late=true`, `coalesced=n`). It starts after any recovered in-flight run finishes.
   - Run workflow ID = `schedule_id:slot`, so a dispatcher crash can never start the same slot twice.
+  - Schedule and run listings are bounded by `scheduler.default_page_size` / `scheduler.max_page_size` (cursor paging via `before` on runs), and finished runs older than `scheduler.run_retention_seconds` are pruned every `scheduler.run_prune_interval_seconds`.
 - **Idempotency (all state-changing transactions):**
   - Every mutating request to `tickets-api` (`POST /tickets`, `/triage`, `/refund`, `DELETE`, `/admin/reset`) carries an `Idempotency-Key` header (IETF `draft-ietf-httpapi-idempotency-key-header`).
   - `tickets.idempotency_keys(key, principal_sub, azp, request_sha256, status, status_code, response_body, created_at)` uses atomic reservation (`INSERT ... status='IN_PROGRESS' ON CONFLICT (key, principal_sub, azp) DO NOTHING RETURNING`):
@@ -766,7 +768,7 @@ Accepted local-lab trade-offs are documented in `LIMITATIONS.md`.
     - same key + same request once `COMPLETED` → the stored response is replayed;
     - same key + different request → `422 IDEMPOTENCY_KEY_REUSED`;
     - a missing key on a mutating route → `400 IDEMPOTENCY_KEY_REQUIRED`;
-    - mutation and `UPDATE ... status='COMPLETED'` commit in a single PostgreSQL transaction; errors release the `IN_PROGRESS` reservation; a background task prunes expired rows every `idempotency.prune_interval_seconds`.
+    - mutation and `UPDATE ... status='COMPLETED'` commit in a single PostgreSQL transaction; errors release the `IN_PROGRESS` reservation; crash-orphaned `IN_PROGRESS` rows older than `idempotency.in_progress_timeout_seconds` are reclaimable on retry and pruned by the background task (every `idempotency.prune_interval_seconds`).
   - Retention is `idempotency.retention_seconds` (≥ the longest approval window).
   - Agents pass the key through MCP `params._meta.idempotency_key`; `tickets-mcp-server` copies it into the header.
   - The scheduler derives keys deterministically (`run_id:step:ticket_id`); the browser UI generates a UUID per user action.
@@ -851,7 +853,7 @@ Accepted local-lab trade-offs are documented in `LIMITATIONS.md`.
 3. The workflow calls `mcp-gateway` with the singleton-audience `Token_A` (`aud: ["mcp-gateway"]`, `azp: "agent-scheduler"`).
 4. The gateway applies `JwtAuthRule`, then `UnattendedCeilingRule`:
    - RFC 7662 introspection must report `active` (kill-switch effective on the next call);
-   - the grant's action is resolved server-side via `GET /internal/v1/grants/{grant_id}/action` (client action spoofing is rejected), and the tool must be in that action's allowlist;
+   - the grant's action is resolved server-side via HMAC-authenticated `GET /internal/v1/grants/{grant_id}/action` (`X-Internal-Auth` timestamped HMAC-SHA256 using OpenBao KV secret `openbao.scheduler_internal_auth_kv_path`, readable only by `mcp-gateway` and `agent-scheduler`, validated within `scheduler.internal_auth_max_skew_seconds`; client action spoofing is rejected), and the tool must be in that action's allowlist;
    - `create`/`delete` are always denied;
    - `issue_refund` is allowed only through HITL.
 5. Then the rate limit (`mcp_rate_limit_unattended`) and the usual v1 rules.

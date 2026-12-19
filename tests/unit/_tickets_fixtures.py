@@ -51,13 +51,20 @@ class InMemoryIdempotencyMixin:
         request_sha256: str,
         now: datetime,
         retention_seconds: int,
+        in_progress_timeout_seconds: int,
     ) -> tuple[bool, IdempotencyRecord | None]:
         cutoff = now - timedelta(seconds=retention_seconds)
+        in_progress_cutoff = now - timedelta(seconds=in_progress_timeout_seconds)
         async with self._get_idem_lock():
             composite = (key, principal_sub, azp)
             existing = self._idempotency.get(composite)
             if existing is not None:
-                if existing.created_at < cutoff:
+                is_expired = existing.created_at < cutoff
+                is_stale_in_progress = (
+                    existing.status == IdempotencyStatus.IN_PROGRESS
+                    and existing.created_at < in_progress_cutoff
+                )
+                if is_expired or is_stale_in_progress:
                     del self._idempotency[composite]
                 else:
                     return False, existing
@@ -72,27 +79,6 @@ class InMemoryIdempotencyMixin:
                 created_at=now,
             )
             return True, None
-
-    async def complete_idempotency_key(
-        self,
-        *,
-        key: str,
-        principal_sub: str,
-        azp: str,
-        status_code: int,
-        response_body: dict[str, Any] | None,
-    ) -> None:
-        async with self._get_idem_lock():
-            composite = (key, principal_sub, azp)
-            existing = self._idempotency.get(composite)
-            if existing is not None and existing.status == IdempotencyStatus.IN_PROGRESS:
-                self._idempotency[composite] = existing.model_copy(
-                    update={
-                        "status": IdempotencyStatus.COMPLETED,
-                        "status_code": status_code,
-                        "response_body": response_body,
-                    }
-                )
 
     async def release_idempotency_key(
         self,
@@ -147,11 +133,24 @@ class InMemoryIdempotencyMixin:
         *,
         now: datetime,
         retention_seconds: int,
+        in_progress_timeout_seconds: int | None = None,
     ) -> int:
         cutoff = now - timedelta(seconds=retention_seconds)
+        in_progress_cutoff = (
+            now - timedelta(seconds=in_progress_timeout_seconds)
+            if in_progress_timeout_seconds is not None
+            else None
+        )
         async with self._get_idem_lock():
             expired = [
-                k for k, v in self._idempotency.items() if v.created_at < cutoff
+                k
+                for k, v in self._idempotency.items()
+                if v.created_at < cutoff
+                or (
+                    in_progress_cutoff is not None
+                    and v.status == IdempotencyStatus.IN_PROGRESS
+                    and v.created_at < in_progress_cutoff
+                )
             ]
             for k in expired:
                 del self._idempotency[k]

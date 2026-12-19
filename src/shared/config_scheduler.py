@@ -24,6 +24,7 @@ class _StrictModel(BaseModel):
 class IdempotencyConfig(_StrictModel):
     retention_seconds: int = Field(ge=60, le=2_592_000)
     prune_interval_seconds: int = Field(ge=10, le=86400)
+    in_progress_timeout_seconds: int = Field(ge=5, le=3600)
 
 
 class UnattendedWindowSecondsConfig(_StrictModel):
@@ -63,7 +64,21 @@ class SchedulerConfig(_StrictModel):
     max_tickets_per_run: int = Field(ge=1, le=500)
     max_tool_calls_per_run: int = Field(ge=1, le=2000)
     failure_pause_threshold: int = Field(ge=1, le=100)
+    default_page_size: int = Field(ge=1, le=500)
+    max_page_size: int = Field(ge=1, le=500)
+    run_retention_seconds: int = Field(ge=60, le=2_592_000)
+    run_prune_interval_seconds: int = Field(ge=10, le=86400)
+    orphan_reconcile_grace_seconds: int = Field(ge=1, le=3600)
+    internal_auth_max_skew_seconds: int = Field(ge=5, le=300)
     actions: dict[NonEmptyStr, SchedulerActionConfig] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_page_bounds(self) -> SchedulerConfig:
+        if self.default_page_size > self.max_page_size:
+            raise ValueError(
+                "scheduler.default_page_size must be <= scheduler.max_page_size"
+            )
+        return self
 
 
 class DecisionQuestionConfig(_StrictModel):
@@ -103,6 +118,14 @@ def validate_milestone_d_invariants(
     if cfg.idempotency.retention_seconds < cfg.hitl.approval_ttl_seconds:
         raise ValueError(
             "idempotency.retention_seconds must be >= hitl.approval_ttl_seconds"
+        )
+    if cfg.idempotency.in_progress_timeout_seconds > cfg.idempotency.retention_seconds:
+        raise ValueError(
+            "idempotency.in_progress_timeout_seconds must be <= idempotency.retention_seconds"
+        )
+    if cfg.idempotency.in_progress_timeout_seconds < cfg.timeouts.http_seconds:
+        raise ValueError(
+            "idempotency.in_progress_timeout_seconds must be >= timeouts.http_seconds"
         )
     if cfg.tickets.max_page_size * MAX_TICKET_JSON_BYTES > cfg.mcp_gateway.max_response_bytes:
         raise ValueError(

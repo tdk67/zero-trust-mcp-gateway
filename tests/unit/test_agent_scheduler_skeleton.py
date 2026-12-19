@@ -20,7 +20,7 @@ from src.agent_scheduler.db import (
     build_dbos_engine,
     build_sync_openbao_db_refresher,
 )
-from src.agent_scheduler.main import create_app
+from src.agent_scheduler.main import SchedulerDeps, create_app
 from src.agent_scheduler.repository import (
     GrantRecord,
     GrantStatus,
@@ -117,6 +117,10 @@ class _AsyncRecordingLauncher:
         )
 
 
+async def _stub_internal_key() -> bytes:
+    return b"test-internal-hmac-key-0123456789"
+
+
 def _skeleton_app(
     *,
     cfg: Any,
@@ -132,17 +136,20 @@ def _skeleton_app(
     g_repo = grant_repo or InMemoryGrantRepository()
     s_repo = sched_repo or InMemoryScheduleRunRepository(grant_repo=g_repo)
     return create_app(
-        cfg=cfg,
-        openbao_client=openbao_client,  # type: ignore[arg-type]
-        credential_provider=provider,
-        engine=engine,
-        dbos_factory=factory,
-        grant_repository=g_repo,
-        grant_cipher=InMemoryGrantCipher(),
-        oidc_client=_FakeOidcClient(),
-        auth_adapter=auth_adapter or _FakeAuthAdapter(),  # type: ignore[arg-type]
-        schedule_repository=s_repo,
-        run_launcher=launcher,
+        SchedulerDeps(
+            cfg=cfg,
+            openbao_client=openbao_client,  # type: ignore[arg-type]
+            credential_provider=provider,
+            engine=engine,
+            dbos_factory=factory,
+            grant_repository=g_repo,
+            grant_cipher=InMemoryGrantCipher(),
+            oidc_client=_FakeOidcClient(),
+            auth_adapter=auth_adapter or _FakeAuthAdapter(),  # type: ignore[arg-type]
+            schedule_repository=s_repo,
+            run_launcher=launcher,
+            internal_auth_key_provider=_stub_internal_key,
+        )
     )
 
 
@@ -183,7 +190,13 @@ class TestSchedulerMigrations:
     def test_scheduler_migration_structure_and_dbos_url(self) -> None:
         cfg = build_alembic_config("scheduler")
         script = ScriptDirectory.from_config(cfg)
-        assert script.get_heads() == ["0002_nullable_run_outcome"]
+        assert script.get_heads() == ["0003_one_inflight_run"]
+
+        mig_0003 = (
+            MIGRATIONS_DIR / "scheduler" / "versions" / "0003_one_inflight_run.py"
+        ).read_text(encoding="utf-8")
+        assert "uq_runs_one_inflight_per_schedule" in mig_0003
+        assert "ix_runs_finished_at" in mig_0003
 
         mig_src = (
             MIGRATIONS_DIR / "scheduler" / "versions" / "0001_initial_scheduler.py"
@@ -247,6 +260,12 @@ class TestDynamicCredentialProviderAndDbosConfig:
         class _TokenBao:
             def current_token_snapshot(self) -> str:
                 return "tok-live"
+
+            def current_db_lease(self, _role: str) -> DbLease | None:
+                return None
+
+            def register_db_lease(self, _role: str, _lease: DbLease) -> None:
+                pass
 
         class _Resp:
             status_code = 200
@@ -366,11 +385,13 @@ class TestAgentSchedulerApp:
         )
         try:
             app = create_app(
-                cfg=cfg,
-                openbao_client=_FakeOpenBao(healthy=True),  # type: ignore[arg-type]
-                credential_provider=provider,
-                engine=dummy_engine,
-                dbos_factory=_FakeDbosRuntime,
+                SchedulerDeps(
+                    cfg=cfg,
+                    openbao_client=_FakeOpenBao(healthy=True),  # type: ignore[arg-type]
+                    credential_provider=provider,
+                    engine=dummy_engine,
+                    dbos_factory=_FakeDbosRuntime,
+                )
             )
             with pytest.raises(RuntimeError, match="missing required collaborators"):
                 with TestClient(app):

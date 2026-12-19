@@ -66,6 +66,7 @@ class OpenBaoClient:
         keycloak_clients_kv_prefix: str,
         audit_hmac_kv_path: str,
         hitl_key_name: str,
+        scheduler_internal_auth_kv_path: str | None = None,
         approle_token_period_seconds: int,
         token_renew_fraction: float,
         db_lease_rotate_fraction: float,
@@ -98,6 +99,11 @@ class OpenBaoClient:
         self._transit = transit_mount.strip("/")
         self._kc_clients_prefix = keycloak_clients_kv_prefix.strip("/")
         self._audit_hmac_kv_path = audit_hmac_kv_path.strip("/")
+        self._scheduler_internal_auth_kv_path = (
+            scheduler_internal_auth_kv_path.strip("/")
+            if scheduler_internal_auth_kv_path is not None
+            else None
+        )
         self._hitl_key_name = hitl_key_name.strip()
         self._approle_token_period_seconds = approle_token_period_seconds
         self._token_renew_fraction = float(token_renew_fraction)
@@ -144,6 +150,7 @@ class OpenBaoClient:
             transit_mount=cfg.openbao.transit_mount,
             keycloak_clients_kv_prefix=cfg.openbao.keycloak_clients_kv_prefix,
             audit_hmac_kv_path=cfg.openbao.audit_hmac_kv_path,
+            scheduler_internal_auth_kv_path=cfg.openbao.scheduler_internal_auth_kv_path,
             hitl_key_name=cfg.hitl.transit_key_name,
             approle_token_period_seconds=cfg.openbao.approle_token_period_seconds,
             token_renew_fraction=cfg.openbao.token_renew_fraction,
@@ -660,8 +667,18 @@ class OpenBaoClient:
             )
         return f"{signing_input}.{sig_b64url}"
 
-    async def get_audit_hmac_key(self) -> bytes:
-        path = f"{self._kv}/data/{self._audit_hmac_kv_path}"
+    def current_db_lease(self, role: str) -> DbLease | None:
+        """Return the latest tracked DB lease for `role` without awaiting the event loop."""
+        entry = self._active_db_leases.get(role)
+        return entry[0] if entry is not None else None
+
+    def register_db_lease(self, role: str, lease: DbLease) -> None:
+        """Record an externally refreshed DB lease so maintenance rotates/tracks it."""
+        self._active_db_leases[role] = (lease, self._clock.now().timestamp())
+        self._db_rotation_errors.pop(role, None)
+
+    async def _read_kv_hex_key(self, rel_path: str, label: str) -> bytes:
+        path = f"{self._kv}/data/{rel_path}"
         body = await self._get_authenticated_json(path)
         try:
             data = extract_kv_v2_data(body)
@@ -669,22 +686,35 @@ class OpenBaoClient:
             raise SecretsUnavailable(str(exc), log_context={"path": path}) from exc
         if data is None:
             raise SecretsUnavailable(
-                "Missing KV v2 audit HMAC key document",
+                f"Missing KV v2 {label} document",
                 log_context={"path": path},
             )
         hex_key = data.get("key_hex")
         if not isinstance(hex_key, str) or not hex_key:
             raise SecretsUnavailable(
-                "Missing non-empty 'key_hex' in audit HMAC document",
+                f"Missing non-empty 'key_hex' in {label} document",
                 log_context={"path": path},
             )
         try:
             return bytes.fromhex(hex_key)
         except ValueError as exc:
             raise SecretsUnavailable(
-                "Invalid hex encoding for audit HMAC key",
+                f"Invalid hex encoding for {label}",
                 log_context={"path": path},
             ) from exc
+
+    async def get_audit_hmac_key(self) -> bytes:
+        return await self._read_kv_hex_key(self._audit_hmac_kv_path, "audit HMAC key")
+
+    async def get_scheduler_internal_auth_key(self) -> bytes:
+        if not self._scheduler_internal_auth_kv_path:
+            raise SecretsUnavailable(
+                "scheduler_internal_auth_kv_path is not configured on OpenBaoClient"
+            )
+        return await self._read_kv_hex_key(
+            self._scheduler_internal_auth_kv_path,
+            "scheduler internal auth key",
+        )
 
     # ------------------------------------------------------------------
     #  Tester-only lease revocation helper (not in runtime SecretsPort)

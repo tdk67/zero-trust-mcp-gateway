@@ -420,6 +420,11 @@ def provision_openbao_core(
     if client.read(hmac_kv_path) is None:
         client.write(hmac_kv_path, {"data": {"key_hex": secrets.token_hex(32)}})
 
+    # Internal gateway->scheduler HMAC-SHA256 auth key (generated once via CSPRNG if absent)
+    internal_auth_kv_path = f"{kv}/data/{cfg.openbao.scheduler_internal_auth_kv_path.strip('/')}"
+    if client.read(internal_auth_kv_path) is None:
+        client.write(internal_auth_kv_path, {"data": {"key_hex": secrets.token_hex(32)}})
+
     # Isolated Postgres connections & dynamic roles
     for conn_name, conn_payload in build_database_connections(cfg, postgres_password).items():
         client.write(f"{db}/config/{conn_name}", conn_payload)
