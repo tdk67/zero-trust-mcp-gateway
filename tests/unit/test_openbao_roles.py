@@ -323,6 +323,7 @@ def test_openbao_core_provisioning_test_profile_adds_tester_role() -> None:
     assert "database/creds/gateway-role" in tester_pol
     assert "database/creds/audit-writer-gateway-role" in tester_pol
     assert "database/creds/audit-reader-inspector-role" in tester_pol
+    assert "database/creds/scheduler-role" in tester_pol
     assert "sys/leases/lookup/*" in tester_pol
     assert "sys/leases/revoke" in tester_pol
     assert "auth/token/revoke-accessor" in tester_pol

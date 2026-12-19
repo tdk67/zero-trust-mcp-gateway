@@ -255,6 +255,7 @@ def build_tickets_router(
             path="/api/v1/admin/reset",
             payload=None,
             action=_action,
+            allow_missing_reservation=True,
         )
         return _idempotent_response(status_code=status_code, body=body, corr_id=corr_id)
 

@@ -338,6 +338,11 @@ class PostgresTicketRepository:
                 int(row["status_code"]) if row["status_code"] is not None else None
             ),
             response_body=parsed_body,
+            reservation_id=(
+                str(row["reservation_id"])
+                if row.get("reservation_id") is not None
+                else None
+            ),
             created_at=row["created_at"],
         )
 
@@ -348,6 +353,7 @@ class PostgresTicketRepository:
         principal_sub: str,
         azp: str,
         request_sha256: str,
+        reservation_id: str,
         now: datetime,
         retention_seconds: int,
         in_progress_timeout_seconds: int,
@@ -371,8 +377,8 @@ class PostgresTicketRepository:
             )
             inserted = await conn.fetchrow(
                 "INSERT INTO idempotency_keys ("
-                "key, principal_sub, azp, request_sha256, status, status_code, response_body, created_at"
-                ") VALUES ($1, $2, $3, $4, $5, NULL, NULL, $6) "
+                "key, principal_sub, azp, request_sha256, status, status_code, response_body, reservation_id, created_at"
+                ") VALUES ($1, $2, $3, $4, $5, NULL, NULL, $6, $7) "
                 "ON CONFLICT (key, principal_sub, azp) DO NOTHING "
                 "RETURNING key",
                 key,
@@ -380,12 +386,13 @@ class PostgresTicketRepository:
                 azp,
                 request_sha256,
                 IdempotencyStatus.IN_PROGRESS.value,
+                reservation_id,
                 now,
             )
             if inserted is not None:
                 return True, None
             row = await conn.fetchrow(
-                "SELECT key, principal_sub, azp, request_sha256, status, status_code, response_body, created_at "
+                "SELECT key, principal_sub, azp, request_sha256, status, status_code, response_body, reservation_id, created_at "
                 "FROM idempotency_keys "
                 "WHERE key = $1 AND principal_sub = $2 AND azp = $3",
                 key,
@@ -406,15 +413,18 @@ class PostgresTicketRepository:
         principal_sub: str,
         azp: str,
         request_sha256: str,
+        reservation_id: str,
         status_code: int,
         response_body: dict[str, Any] | None,
         now: datetime,
+        allow_missing_reservation: bool,
     ) -> None:
         encoded_body = json.dumps(response_body) if response_body is not None else None
         status = await conn.execute(
             "UPDATE idempotency_keys "
             "SET status = $4, status_code = $5, response_body = $6::jsonb "
-            "WHERE key = $1 AND principal_sub = $2 AND azp = $3 AND status = $7",
+            "WHERE key = $1 AND principal_sub = $2 AND azp = $3 "
+            "AND status = $7 AND reservation_id = $8",
             key,
             principal_sub,
             azp,
@@ -422,22 +432,31 @@ class PostgresTicketRepository:
             status_code,
             encoded_body,
             IdempotencyStatus.IN_PROGRESS.value,
+            reservation_id,
         )
         if status == "UPDATE 0":
-            # Handles admin_reset clearing idempotency_keys inside the same transaction.
-            await conn.execute(
-                "INSERT INTO idempotency_keys ("
-                "key, principal_sub, azp, request_sha256, status, status_code, response_body, created_at"
-                ") VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8) "
-                "ON CONFLICT (key, principal_sub, azp) DO NOTHING",
-                key,
-                principal_sub,
-                azp,
-                request_sha256,
-                IdempotencyStatus.COMPLETED.value,
-                status_code,
-                encoded_body,
-                now,
+            if allow_missing_reservation:
+                # Only admin_reset clears idempotency_keys inside the same transaction.
+                await conn.execute(
+                    "INSERT INTO idempotency_keys ("
+                    "key, principal_sub, azp, request_sha256, status, status_code, response_body, reservation_id, created_at"
+                    ") VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9) "
+                    "ON CONFLICT (key, principal_sub, azp) DO NOTHING",
+                    key,
+                    principal_sub,
+                    azp,
+                    request_sha256,
+                    IdempotencyStatus.COMPLETED.value,
+                    status_code,
+                    encoded_body,
+                    reservation_id,
+                    now,
+                )
+                return
+            raise ConflictError(
+                "Idempotency reservation was lost or reclaimed; rolling back mutation",
+                code="IDEMPOTENCY_RESERVATION_LOST",
+                public_message="Request reservation expired before completion; please retry.",
             )
 
     async def release_idempotency_key(
@@ -446,14 +465,17 @@ class PostgresTicketRepository:
         key: str,
         principal_sub: str,
         azp: str,
+        reservation_id: str,
     ) -> None:
         await self._execute(
             "DELETE FROM idempotency_keys "
-            "WHERE key = $1 AND principal_sub = $2 AND azp = $3 AND status = $4",
+            "WHERE key = $1 AND principal_sub = $2 AND azp = $3 "
+            "AND status = $4 AND reservation_id = $5",
             key,
             principal_sub,
             azp,
             IdempotencyStatus.IN_PROGRESS.value,
+            reservation_id,
         )
 
     async def run_in_idempotent_transaction(
@@ -463,12 +485,20 @@ class PostgresTicketRepository:
         principal_sub: str,
         azp: str,
         request_sha256: str,
+        reservation_id: str,
         now: datetime,
+        statement_timeout_seconds: int,
+        allow_missing_reservation: bool = False,
         action: Callable[[], Awaitable[tuple[int, dict[str, Any] | None]]],
     ) -> tuple[int, dict[str, Any] | None]:
+        if statement_timeout_seconds < 1:
+            raise ValueError("statement_timeout_seconds must be >= 1")
+        timeout_ms = int(statement_timeout_seconds) * 1000
+
         async def _tx(conn: asyncpg.Connection) -> tuple[int, dict[str, Any] | None]:
             token = self._tx_conn.set(conn)
             try:
+                await conn.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
                 status_code, response_body = await action()
                 await self._finalize_on_conn(
                     conn,
@@ -476,9 +506,11 @@ class PostgresTicketRepository:
                     principal_sub=principal_sub,
                     azp=azp,
                     request_sha256=request_sha256,
+                    reservation_id=reservation_id,
                     status_code=status_code,
                     response_body=response_body,
                     now=now,
+                    allow_missing_reservation=allow_missing_reservation,
                 )
                 return status_code, response_body
             finally:

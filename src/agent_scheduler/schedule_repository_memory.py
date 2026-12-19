@@ -97,12 +97,25 @@ class InMemoryScheduleRunRepository:
                 key=lambda r: r.next_due_at,
             )
 
-    async def list_schedules_with_active_run(self) -> list[ScheduleRecord]:
+    async def list_schedules_with_active_run(
+        self, *, older_than: datetime | None = None
+    ) -> list[ScheduleRecord]:
         async with self._get_lock():
-            return sorted(
-                (s for s in self._schedules.values() if s.active_run_id is not None),
-                key=lambda r: r.next_due_at,
-            )
+            matches: list[ScheduleRecord] = []
+            for s in self._schedules.values():
+                if s.active_run_id is None:
+                    continue
+                if older_than is not None:
+                    run = self._runs.get(s.active_run_id)
+                    if (
+                        run is not None
+                        and run.finished_at is None
+                        and run.started_at is not None
+                        and run.started_at > older_than
+                    ):
+                        continue
+                matches.append(s)
+            return sorted(matches, key=lambda r: r.next_due_at)
 
     async def update_schedule(self, schedule_id: str, **fields: Any) -> ScheduleRecord:
         from src.agent_scheduler.schedule_repository import _UPDATABLE_SCHEDULE_FIELDS
@@ -252,6 +265,28 @@ class InMemoryScheduleRunRepository:
                 updates["outcome"] = outcome
             if finished_at is not None:
                 updates["finished_at"] = finished_at
+            if report is not None:
+                updates["report"] = report
+            updated = replace(existing, **updates)
+            self._runs[run_id] = updated
+            return updated
+
+    async def finish_run_if_unfinished(
+        self,
+        run_id: str,
+        *,
+        outcome: RunOutcome,
+        finished_at: datetime,
+        report: dict[str, Any] | None = None,
+    ) -> RunRecord | None:
+        async with self._get_lock():
+            existing = self._runs.get(run_id)
+            if existing is None or existing.finished_at is not None:
+                return None
+            updates: dict[str, Any] = {
+                "outcome": outcome,
+                "finished_at": finished_at,
+            }
             if report is not None:
                 updates["report"] = report
             updated = replace(existing, **updates)

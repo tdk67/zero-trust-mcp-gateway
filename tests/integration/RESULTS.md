@@ -219,3 +219,35 @@ wsl -d Ubuntu-24.04 -- docker compose -f docker-compose.yml -f docker-compose.te
 5. **Idempotency-Key propagation:** Defaulted `_meta.idempotency_key` to `hitl:{approval_id}` in `src/mcp_gateway/hitl_executor.py`, and added `Idempotency-Key` headers to mutating calls in `scripts/reset_lab.py` and integration tests (`conftest.py`, `test_auth_and_crud.py`, `test_at1_privilege_ceiling.py`, `test_at4_hitl.py`).
 6. **OpenBao `2.1.0` `tester-policy` & async lease cascade:** Added `sudo` on `lab_only` lease/revoke paths in `scripts/openbao_policies.py`, switched `AT-7.1`/`7.2a`/`7.2c` and `test_postgres_database_isolation_and_dynamic_roles` to `fresh_openbao_login`, and added a `5s` bounded wait in `_assert_revoked(...)` (observed termination at `0.53s`).
 7. **Test-profile rate-limit headroom & `.gitignore` in `tester` image:** Increased `profiles.test.rate_limits.mcp_gateway.count` and `mcp_rate_limit_unattended.requests_per_window` from `5` to `10` in `config.json`, updated `test_at_3_1` / `test_at_6a` stale assertions, and copied `.gitignore` into the `tester` stage of `infra/docker/Dockerfile.python`.
+
+---
+
+## `review_16` & `review_17` Remediation — Full Live Compose Verification
+
+**Recorded:** 2026-12-19
+**Environment:** Windows 11 + WSL2 (`Docker Engine 28.2.2`, `Docker Compose v2.36.2`), full `test`-profile Compose stack (`docker-compose.yml` + `docker-compose.test.yml`, 16 networks, Keycloak `26.7.5`, OpenBao `2.1.0`, Apache APISIX `3.11.0`, PostgreSQL `16` on `tmpfs`, Mailpit `1.21.8`)
+
+### Image Digests
+
+| Image | Digest |
+|---|---|
+| `ztmcp-python:local` | `sha256:17e6a81256aa96c915b3fa493169e10973e5cca4b9699574adf1e88746af85b7` |
+| `ztmcp-python-tester:local` | `sha256:beaccbf0f9731a05c570a7d907cf7d2ad78abac70a813ebac1260198f37c0f26` |
+
+### Summary
+
+| Check | Result | Timing / Evidence |
+|---|---|---|
+| Clean cold boot (`down -v` then `up -d --wait`, pre-built images) | **Passed (`<= 120s` `NFR-3`)** | **`92.13s`**; all services healthy, `db-migrate` (`0003_one_inflight_run`, `0004_idempotency_fence`) and `openbao-init` (`internal/gateway-scheduler-key`, `scheduler-role` on `tester`) both exited `0` |
+| Pre-reset (`scripts/reset_lab.py --profile test`) | **Passed (`<= 2s` `NFR-6`)** | `lab_run_id=2` in **`0.366s`** |
+| **Live Integration Run 1** (unfiltered, all 51 items) | **50 passed, 1 skipped, 0 failed** | **`480.60s` (`0:08:00`)** (reset `lab_run_id=4` in **`0.046s`**; `CONFORMANCE_WHOAMI_STUB` skipped against real `tickets-api`) |
+| **Live Integration Run 2** (unfiltered, same stack) | **50 passed, 1 skipped, 0 failed** | **`455.39s` (`0:07:35`)** (reset `lab_run_id=26` in **`0.044s`**) |
+| **Live Integration Run 3** (unfiltered, same stack) | **50 passed, 1 skipped, 0 failed** | **`479.14s` (`0:07:59`)** (reset `lab_run_id=48` in **`0.054s`**) — **`0%` flakiness across 3 consecutive runs (`NFR-2`)** |
+| New live Postgres tests (`test_postgres_concurrency_and_fencing.py`) | **2 / 2 passed × 3 runs** | Verified `claim_schedule_run` mutual exclusion (5 concurrent writers → 1 winner, 4 `ConflictError`, `uq_runs_one_inflight_per_schedule`) and fenced `IN_PROGRESS` reclaim rollback (`IDEMPOTENCY_RESERVATION_LOST`) on real PostgreSQL 16 |
+| Live `AT-8` (`test_at8_live_unattended.py`) | **2 / 2 passed × 3 runs** | Verified `AT-8.7` and end-to-end delegated triage with HMAC-authenticated `/internal/v1/grants/{id}/action`, `RunFinalizer`, and tracked DBOS lease refresher |
+| Host unit test suite (`uv run pytest -q`) | **371 passed, 0 failed** | **`50.98s`** |
+| Static hygiene (`ruff check .`, `secret_scan.py`, `generate_infra.py --check`, `pin_tools.py --check`) | **Passed (`0` findings)** | `5` infra files + `12` tool pins up to date; `0` `.py` files > 800 lines |
+
+### Notes
+
+- On the very first boot after rebuilding (while pulling external base images), Keycloak logged `Bootstrap completed in 60.209000 seconds` (0.2s past its 60s healthcheck wait). The subsequent clean `down -v` + `up -d --wait` cold boot on pre-pulled/pre-built images passed in **`92.13s`** with exit code `0`.

@@ -25,6 +25,7 @@ class IdempotencyConfig(_StrictModel):
     retention_seconds: int = Field(ge=60, le=2_592_000)
     prune_interval_seconds: int = Field(ge=10, le=86400)
     in_progress_timeout_seconds: int = Field(ge=5, le=3600)
+    tx_statement_timeout_seconds: int = Field(ge=1, le=300)
 
 
 class UnattendedWindowSecondsConfig(_StrictModel):
@@ -69,6 +70,7 @@ class SchedulerConfig(_StrictModel):
     run_retention_seconds: int = Field(ge=60, le=2_592_000)
     run_prune_interval_seconds: int = Field(ge=10, le=86400)
     orphan_reconcile_grace_seconds: int = Field(ge=1, le=3600)
+    reconcile_interval_seconds: int = Field(ge=1, le=3600)
     internal_auth_max_skew_seconds: int = Field(ge=5, le=300)
     actions: dict[NonEmptyStr, SchedulerActionConfig] = Field(min_length=1)
 
@@ -126,6 +128,10 @@ def validate_milestone_d_invariants(
     if cfg.idempotency.in_progress_timeout_seconds < cfg.timeouts.http_seconds:
         raise ValueError(
             "idempotency.in_progress_timeout_seconds must be >= timeouts.http_seconds"
+        )
+    if cfg.idempotency.tx_statement_timeout_seconds >= cfg.idempotency.in_progress_timeout_seconds:
+        raise ValueError(
+            "idempotency.tx_statement_timeout_seconds must be < idempotency.in_progress_timeout_seconds"
         )
     if cfg.tickets.max_page_size * MAX_TICKET_JSON_BYTES > cfg.mcp_gateway.max_response_bytes:
         raise ValueError(

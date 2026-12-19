@@ -8,8 +8,8 @@ from datetime import datetime, timedelta
 
 from src.agent_scheduler.dispatcher import RunLauncher
 from src.agent_scheduler.repository import GrantRecord, GrantRepository, GrantStatus
+from src.agent_scheduler.run_finalizer import RunFinalizer
 from src.agent_scheduler.schedule_repository import (
-    RunOutcome,
     RunRecord,
     RunTriggerType,
     ScheduleRecord,
@@ -45,12 +45,18 @@ class ScheduleService:
         grant_repository: GrantRepository,
         clock: ClockPort,
         run_launcher: RunLauncher | None = None,
+        run_finalizer: RunFinalizer | None = None,
     ) -> None:
         self._cfg = cfg
         self._repo = repository
         self._grant_repo = grant_repository
         self._clock = clock
         self._run_launcher = run_launcher
+        self._finalizer = (
+            run_finalizer
+            if run_finalizer is not None
+            else RunFinalizer(cfg=cfg, repo=repository, clock=clock)
+        )
 
     def _clamp_approval_window(self, requested: int | None) -> int:
         bounds = self._cfg.hitl.unattended_window_seconds
@@ -218,26 +224,7 @@ class ScheduleService:
             )
         except BaseException as exc:
             try:
-                await self._repo.update_run(
-                    run_id,
-                    outcome=RunOutcome.FAILED,
-                    finished_at=self._clock.now(),
-                    report={
-                        "error_code": "RUN_LAUNCH_FAILED",
-                        "message": str(exc)[:300],
-                    },
-                )
-                await self._repo.release_active_run(schedule.schedule_id, run_id)
-                latest = await self._repo.get_schedule(schedule.schedule_id)
-                if latest is not None:
-                    new_failures = latest.consecutive_failures + 1
-                    updates: dict[str, object] = {"consecutive_failures": new_failures}
-                    if (
-                        new_failures >= self._cfg.scheduler.failure_pause_threshold
-                        and latest.status == ScheduleStatus.ACTIVE
-                    ):
-                        updates["status"] = ScheduleStatus.PAUSED_ERRORS
-                    await self._repo.update_schedule(schedule.schedule_id, **updates)
+                await self._finalizer.compensate_launch_failure(run_id, exc)
             except Exception:
                 log.exception("Failed compensating run_now launch failure for run %s", run_id)
             raise

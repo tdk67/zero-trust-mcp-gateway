@@ -127,6 +127,7 @@ SERVICE_ACCESS_SPECS: tuple[ServiceAccessSpec, ...] = (
             "gateway-role",
             "audit-writer-gateway-role",
             "audit-reader-inspector-role",
+            "scheduler-role",
         ),
         transit_read=True,
         transit_sign=True,

@@ -147,7 +147,9 @@ class ScheduleRunRepository(Protocol):
 
     async def list_due_schedules(self, now: datetime) -> list[ScheduleRecord]: ...
 
-    async def list_schedules_with_active_run(self) -> list[ScheduleRecord]: ...
+    async def list_schedules_with_active_run(
+        self, *, older_than: datetime | None = None
+    ) -> list[ScheduleRecord]: ...
 
     async def update_schedule(self, schedule_id: str, **fields: Any) -> ScheduleRecord: ...
 
@@ -189,6 +191,15 @@ class ScheduleRunRepository(Protocol):
         finished_at: datetime | None = None,
         report: dict[str, Any] | None = None,
     ) -> RunRecord: ...
+
+    async def finish_run_if_unfinished(
+        self,
+        run_id: str,
+        *,
+        outcome: RunOutcome,
+        finished_at: datetime,
+        report: dict[str, Any] | None = None,
+    ) -> RunRecord | None: ...
 
     async def find_active_runs_for_grant(self, grant_id: str) -> list[str]: ...
 
@@ -348,13 +359,28 @@ class PostgresScheduleRunRepository:
         )
         return [_row_to_schedule(r) for r in rows]
 
-    async def list_schedules_with_active_run(self) -> list[ScheduleRecord]:
-        rows = await self._pool.fetch(
-            f"SELECT {_SCHEDULE_COLUMNS} FROM scheduler.schedules "
-            "WHERE active_run_id IS NOT NULL "
-            "ORDER BY next_due_at ASC",
-            idempotent=True,
-        )
+    async def list_schedules_with_active_run(
+        self, *, older_than: datetime | None = None
+    ) -> list[ScheduleRecord]:
+        if older_than is None:
+            rows = await self._pool.fetch(
+                f"SELECT {_SCHEDULE_COLUMNS} FROM scheduler.schedules "
+                "WHERE active_run_id IS NOT NULL "
+                "ORDER BY next_due_at ASC",
+                idempotent=True,
+            )
+        else:
+            rows = await self._pool.fetch(
+                "SELECT s.schedule_id, s.grant_id, s.interval_seconds, s.approval_window_seconds, "
+                "s.next_due_at, s.pending_late, s.active_run_id, s.status, s.consecutive_failures "
+                "FROM scheduler.schedules s "
+                "LEFT JOIN scheduler.runs r ON r.run_id = s.active_run_id "
+                "WHERE s.active_run_id IS NOT NULL "
+                "AND (r.run_id IS NULL OR r.finished_at IS NOT NULL OR r.started_at IS NULL OR r.started_at <= $1) "
+                "ORDER BY s.next_due_at ASC",
+                older_than,
+                idempotent=True,
+            )
         return [_row_to_schedule(r) for r in rows]
 
     async def update_schedule(self, schedule_id: str, **fields: Any) -> ScheduleRecord:
@@ -588,6 +614,26 @@ class PostgresScheduleRunRepository:
         if row is None:
             raise NotFoundError(f"Run {run_id!r} not found")
         return _row_to_run(row)
+
+    async def finish_run_if_unfinished(
+        self,
+        run_id: str,
+        *,
+        outcome: RunOutcome,
+        finished_at: datetime,
+        report: dict[str, Any] | None = None,
+    ) -> RunRecord | None:
+        encoded_report = json.dumps(report) if report is not None else None
+        row = await self._pool.fetchrow(
+            "UPDATE scheduler.runs "
+            "SET outcome = $2, finished_at = $3, report = $4::jsonb "
+            f"WHERE run_id = $1 AND finished_at IS NULL RETURNING {_RUN_COLUMNS}",
+            run_id,
+            outcome.value,
+            finished_at,
+            encoded_report,
+        )
+        return _row_to_run(row) if row is not None else None
 
     async def find_active_runs_for_grant(self, grant_id: str) -> list[str]:
         active: list[str] = []

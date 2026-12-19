@@ -33,6 +33,7 @@ from src.agent_scheduler.oidc_client import (
     OfflineOidcClientPort,
 )
 from src.agent_scheduler.repository import GrantRepository, PostgresGrantRepository
+from src.agent_scheduler.run_finalizer import RunFinalizer
 from src.agent_scheduler.schedule_repository import (
     PostgresScheduleRunRepository,
     RunOutcome,
@@ -262,14 +263,12 @@ def create_app(deps: SchedulerDeps | None = None) -> FastAPI:
                     await sched_repo_ref.end_schedules_for_grant(grant_id)
                     now = resolved_clock.now()
                     for rid in cancelled_run_ids:
-                        existing = await sched_repo_ref.get_run(rid)
-                        if existing is not None and existing.finished_at is None:
-                            await sched_repo_ref.update_run(
-                                rid,
-                                outcome=RunOutcome.CANCELLED,
-                                finished_at=now,
-                                report={"reason": "grant_revoked"},
-                            )
+                        await sched_repo_ref.finish_run_if_unfinished(
+                            rid,
+                            outcome=RunOutcome.CANCELLED,
+                            finished_at=now,
+                            report={"reason": "grant_revoked"},
+                        )
 
                 d.grant_service = GrantService(
                     cfg=resolved_cfg,
@@ -280,6 +279,14 @@ def create_app(deps: SchedulerDeps | None = None) -> FastAPI:
                     active_run_finder=d.active_run_finder,
                     workflow_canceller=d.workflow_canceller,
                     on_grant_revoked=_on_grant_revoked,
+                )
+            shared_finalizer: RunFinalizer | None = None
+            if d.schedule_repository is not None:
+                shared_finalizer = RunFinalizer(
+                    cfg=resolved_cfg,
+                    repo=d.schedule_repository,
+                    clock=resolved_clock,
+                    workflow_status_reader=d.workflow_status_reader,
                 )
             if (
                 d.schedule_service is None
@@ -292,6 +299,7 @@ def create_app(deps: SchedulerDeps | None = None) -> FastAPI:
                     grant_repository=d.grant_repository,
                     clock=resolved_clock,
                     run_launcher=d.run_launcher,
+                    run_finalizer=shared_finalizer,
                 )
             if (
                 d.dispatcher is None
@@ -305,6 +313,7 @@ def create_app(deps: SchedulerDeps | None = None) -> FastAPI:
                     clock=resolved_clock,
                     run_launcher=d.run_launcher,
                     workflow_status_reader=d.workflow_status_reader,
+                    run_finalizer=shared_finalizer,
                 )
 
             if d.mcp_client is None:

@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import secrets
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from src.shared.config import AppConfig, load_config
-from src.shared.errors import AuditUnavailable
+from src.shared.errors import AuditUnavailable, ConflictError
 from src.shared.jwt_auth import OidcTransportPort
 from src.shared.schemas import (
     AuditEventRecord,
@@ -34,6 +35,9 @@ class InMemoryIdempotencyMixin:
 
     _idempotency: dict[tuple[str, str, str], IdempotencyRecord]
     _idempotency_lock: asyncio.Lock | None
+    _tx_created_tickets: ContextVar[list[str] | None] = ContextVar(
+        "_in_mem_tx_created_tickets", default=None
+    )
 
     def _get_idem_lock(self) -> asyncio.Lock:
         lock = getattr(self, "_idempotency_lock", None)
@@ -49,6 +53,7 @@ class InMemoryIdempotencyMixin:
         principal_sub: str,
         azp: str,
         request_sha256: str,
+        reservation_id: str,
         now: datetime,
         retention_seconds: int,
         in_progress_timeout_seconds: int,
@@ -76,6 +81,7 @@ class InMemoryIdempotencyMixin:
                 status=IdempotencyStatus.IN_PROGRESS,
                 status_code=None,
                 response_body=None,
+                reservation_id=reservation_id,
                 created_at=now,
             )
             return True, None
@@ -86,11 +92,16 @@ class InMemoryIdempotencyMixin:
         key: str,
         principal_sub: str,
         azp: str,
+        reservation_id: str,
     ) -> None:
         async with self._get_idem_lock():
             composite = (key, principal_sub, azp)
             existing = self._idempotency.get(composite)
-            if existing is not None and existing.status == IdempotencyStatus.IN_PROGRESS:
+            if (
+                existing is not None
+                and existing.status == IdempotencyStatus.IN_PROGRESS
+                and existing.reservation_id == reservation_id
+            ):
                 del self._idempotency[composite]
 
     async def run_in_idempotent_transaction(
@@ -100,14 +111,29 @@ class InMemoryIdempotencyMixin:
         principal_sub: str,
         azp: str,
         request_sha256: str,
+        reservation_id: str,
         now: datetime,
+        statement_timeout_seconds: int,
+        allow_missing_reservation: bool = False,
         action: Callable[[], Awaitable[tuple[int, dict[str, Any] | None]]],
     ) -> tuple[int, dict[str, Any] | None]:
-        status_code, response_body = await action()
+        if statement_timeout_seconds < 1:
+            raise ValueError("statement_timeout_seconds must be >= 1")
+        tickets_dict = getattr(self, "_tickets", None)
+        created_in_tx: list[str] = []
+        ctx_token = self._tx_created_tickets.set(created_in_tx)
+        try:
+            status_code, response_body = await action()
+        finally:
+            self._tx_created_tickets.reset(ctx_token)
         async with self._get_idem_lock():
             composite = (key, principal_sub, azp)
             existing = self._idempotency.get(composite)
-            if existing is not None and existing.status == IdempotencyStatus.IN_PROGRESS:
+            if (
+                existing is not None
+                and existing.status == IdempotencyStatus.IN_PROGRESS
+                and existing.reservation_id == reservation_id
+            ):
                 self._idempotency[composite] = existing.model_copy(
                     update={
                         "status": IdempotencyStatus.COMPLETED,
@@ -115,7 +141,7 @@ class InMemoryIdempotencyMixin:
                         "response_body": response_body,
                     }
                 )
-            elif existing is None:
+            elif allow_missing_reservation and existing is None:
                 self._idempotency[composite] = IdempotencyRecord(
                     key=key,
                     principal_sub=principal_sub,
@@ -124,7 +150,17 @@ class InMemoryIdempotencyMixin:
                     status=IdempotencyStatus.COMPLETED,
                     status_code=status_code,
                     response_body=response_body,
+                    reservation_id=reservation_id,
                     created_at=now,
+                )
+            else:
+                if isinstance(tickets_dict, dict):
+                    for tid in created_in_tx:
+                        tickets_dict.pop(tid, None)
+                raise ConflictError(
+                    "Idempotency reservation was lost or reclaimed; rolling back mutation",
+                    code="IDEMPOTENCY_RESERVATION_LOST",
+                    public_message="Request reservation expired before completion; please retry.",
                 )
         return status_code, response_body
 
@@ -221,6 +257,9 @@ class _InMemoryTicketRepo(InMemoryIdempotencyMixin):
             created_at=self._clock.now(),
         )
         self._tickets[rec.ticket_id] = rec
+        tx_log = self._tx_created_tickets.get()
+        if tx_log is not None:
+            tx_log.append(rec.ticket_id)
         return rec
 
     async def triage_ticket(

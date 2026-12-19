@@ -343,6 +343,7 @@ def test_atomic_idempotency_concurrency_failure_release_and_prune() -> None:
                 clock=clock,
                 retention_seconds=cfg.idempotency.retention_seconds,
                 in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
+                statement_timeout_seconds=cfg.idempotency.tx_statement_timeout_seconds,
                 principal=principal,
                 idempotency_key="race-key-1",
                 method="POST",
@@ -359,6 +360,7 @@ def test_atomic_idempotency_concurrency_failure_release_and_prune() -> None:
                 clock=clock,
                 retention_seconds=cfg.idempotency.retention_seconds,
                 in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
+                statement_timeout_seconds=cfg.idempotency.tx_statement_timeout_seconds,
                 principal=principal,
                 idempotency_key="race-key-1",
                 method="POST",
@@ -391,6 +393,7 @@ def test_atomic_idempotency_concurrency_failure_release_and_prune() -> None:
                 clock=clock,
                 retention_seconds=cfg.idempotency.retention_seconds,
                 in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
+                statement_timeout_seconds=cfg.idempotency.tx_statement_timeout_seconds,
                 principal=principal,
                 idempotency_key="fail-key-1",
                 method="POST",
@@ -405,6 +408,7 @@ def test_atomic_idempotency_concurrency_failure_release_and_prune() -> None:
             clock=clock,
             retention_seconds=cfg.idempotency.retention_seconds,
             in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
+            statement_timeout_seconds=cfg.idempotency.tx_statement_timeout_seconds,
             principal=principal,
             idempotency_key="fail-key-1",
             method="POST",
@@ -423,6 +427,7 @@ def test_atomic_idempotency_concurrency_failure_release_and_prune() -> None:
             clock=clock,
             retention_seconds=cfg.idempotency.retention_seconds,
             in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
+            statement_timeout_seconds=cfg.idempotency.tx_statement_timeout_seconds,
             principal=principal,
             idempotency_key="fresh-key-1",
             method="POST",
@@ -477,6 +482,7 @@ def test_orphaned_in_progress_key_reclaimed_after_lease_timeout() -> None:
                 path="/api/v1/tickets",
                 payload={"subject": "Orphan", "body": "Body"},
             ),
+            reservation_id="res-orphan-1",
             now=clock.now(),
             retention_seconds=cfg.idempotency.retention_seconds,
             in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
@@ -493,6 +499,7 @@ def test_orphaned_in_progress_key_reclaimed_after_lease_timeout() -> None:
                 clock=clock,
                 retention_seconds=cfg.idempotency.retention_seconds,
                 in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
+                statement_timeout_seconds=cfg.idempotency.tx_statement_timeout_seconds,
                 principal=principal,
                 idempotency_key="orphan-key",
                 method="POST",
@@ -511,6 +518,7 @@ def test_orphaned_in_progress_key_reclaimed_after_lease_timeout() -> None:
             clock=clock,
             retention_seconds=cfg.idempotency.retention_seconds,
             in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
+            statement_timeout_seconds=cfg.idempotency.tx_statement_timeout_seconds,
             principal=principal,
             idempotency_key="orphan-key",
             method="POST",
@@ -530,6 +538,7 @@ def test_orphaned_in_progress_key_reclaimed_after_lease_timeout() -> None:
             clock=clock,
             retention_seconds=cfg.idempotency.retention_seconds,
             in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
+            statement_timeout_seconds=cfg.idempotency.tx_statement_timeout_seconds,
             principal=principal,
             idempotency_key="orphan-key",
             method="POST",
@@ -548,6 +557,7 @@ def test_orphaned_in_progress_key_reclaimed_after_lease_timeout() -> None:
             principal_sub=principal.sub,
             azp=principal.azp,
             request_sha256="d" * 64,
+            reservation_id="res-stale-1",
             now=clock.now(),
             retention_seconds=cfg.idempotency.retention_seconds,
             in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
@@ -561,6 +571,7 @@ def test_orphaned_in_progress_key_reclaimed_after_lease_timeout() -> None:
             principal_sub=principal.sub,
             azp=principal.azp,
             request_sha256="g" * 64,
+            reservation_id="res-fresh-1",
             now=clock.now(),
             retention_seconds=cfg.idempotency.retention_seconds,
             in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
@@ -585,3 +596,139 @@ def test_postgres_idempotency_uses_do_nothing_not_do_update() -> None:
     repo_src = Path("src/tickets_api/repository.py").read_text(encoding="utf-8")
     assert "ON CONFLICT (key, principal_sub, azp) DO NOTHING" in repo_src
     assert "DO UPDATE" not in repo_src
+
+
+def test_fenced_reclaim_rolls_back_slow_original_and_preserves_retry() -> None:
+    from src.shared.errors import ConflictError
+    from src.shared.schemas import VerifiedPrincipal
+
+    cfg = load_config(profile="test")
+    clock = FrozenClock(datetime(2026, 12, 19, 12, 0, 0, tzinfo=UTC))
+    repo = _InMemoryTicketRepo(cfg, clock)
+    principal = VerifiedPrincipal(
+        sub="alice-sub",
+        azp="web-app",
+        aud=["tickets-api"],
+        email="alice@support.local",
+        email_verified=True,
+        roles=frozenset({"customer"}),
+        scopes=frozenset({"tickets:create"}),
+        effective_permissions=frozenset({"tickets:create"}),
+        exp=int((clock.now() + timedelta(minutes=5)).timestamp()),
+    )
+    orig_entered = asyncio.Event()
+    orig_resume = asyncio.Event()
+
+    async def _slow_orig() -> tuple[int, dict[str, object]]:
+        orig_entered.set()
+        await orig_resume.wait()
+        created = await repo.create_ticket("alice-sub", "alice@support.local", "Slow", "Body")
+        return 201, {"ticket_id": created.ticket_id}
+
+    async def _fast_retry() -> tuple[int, dict[str, object]]:
+        created = await repo.create_ticket("alice-sub", "alice@support.local", "Retry", "Body")
+        return 201, {"ticket_id": created.ticket_id}
+
+    async def _scenario() -> tuple[tuple[int, dict[str, object] | None], str]:
+        orig_task = asyncio.create_task(
+            execute_idempotent_request(
+                repo=repo,
+                clock=clock,
+                retention_seconds=cfg.idempotency.retention_seconds,
+                in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
+                statement_timeout_seconds=cfg.idempotency.tx_statement_timeout_seconds,
+                principal=principal,
+                idempotency_key="fence-key-1",
+                method="POST",
+                path="/api/v1/tickets",
+                payload={"subject": "Same", "body": "Body"},
+                action=_slow_orig,
+            )
+        )
+        await orig_entered.wait()
+        clock.advance(cfg.idempotency.in_progress_timeout_seconds + 1)
+        retry_res = await execute_idempotent_request(
+            repo=repo,
+            clock=clock,
+            retention_seconds=cfg.idempotency.retention_seconds,
+            in_progress_timeout_seconds=cfg.idempotency.in_progress_timeout_seconds,
+            statement_timeout_seconds=cfg.idempotency.tx_statement_timeout_seconds,
+            principal=principal,
+            idempotency_key="fence-key-1",
+            method="POST",
+            path="/api/v1/tickets",
+            payload={"subject": "Same", "body": "Body"},
+            action=_fast_retry,
+        )
+        orig_resume.set()
+        orig_err = ""
+        try:
+            await orig_task
+        except ConflictError as exc:
+            orig_err = exc.code
+        return retry_res, orig_err
+
+    retry_res, orig_err = asyncio.run(_scenario())
+    assert orig_err == "IDEMPOTENCY_RESERVATION_LOST"
+    assert retry_res[0] == 201
+    # Only the retry's ticket exists; slow original rolled back and did not touch COMPLETED row.
+    assert len(repo._tickets) == 6
+    assert any(t.subject == "Retry" for t in repo._tickets.values())
+    assert not any(t.subject == "Slow" for t in repo._tickets.values())
+    stored = repo._idempotency[("fence-key-1", "alice-sub", "web-app")]
+    assert stored.status.value == "COMPLETED"
+    assert stored.response_body == retry_res[1]
+
+
+def test_postgres_idempotent_tx_sets_statement_timeout_and_fences_update() -> None:
+    from src.shared.errors import ConflictError
+
+    cfg = load_config(profile="test")
+    clock = FrozenClock(datetime(2026, 12, 19, 12, 0, 0, tzinfo=UTC))
+
+    class _FakeConn:
+        def __init__(self) -> None:
+            self.statements: list[tuple[str, tuple[object, ...]]] = []
+
+        async def execute(self, query: str, *args: object) -> str:
+            self.statements.append((query, args))
+            if query.startswith("UPDATE idempotency_keys"):
+                return "UPDATE 0"
+            return "OK"
+
+    class _FakePool:
+        def __init__(self) -> None:
+            self.conn = _FakeConn()
+            self.rolled_back = False
+
+        async def run_in_transaction(self, fn: object, **_kw: object) -> object:
+            try:
+                return await fn(self.conn)  # type: ignore[operator]
+            except BaseException:
+                self.rolled_back = True
+                raise
+
+    pool = _FakePool()
+    repo = PostgresTicketRepository(pool=pool, cfg=cfg, clock=clock)  # type: ignore[arg-type]
+
+    async def _noop() -> tuple[int, dict[str, object]]:
+        return 201, {"ok": True}
+
+    with pytest.raises(ConflictError) as exc:
+        asyncio.run(
+            repo.run_in_idempotent_transaction(
+                key="k-fence",
+                principal_sub="u1",
+                azp="web-app",
+                request_sha256="a" * 64,
+                reservation_id="res-stale",
+                now=clock.now(),
+                statement_timeout_seconds=5,
+                allow_missing_reservation=False,
+                action=_noop,
+            )
+        )
+    assert exc.value.code == "IDEMPOTENCY_RESERVATION_LOST"
+    assert pool.rolled_back is True
+    assert pool.conn.statements[0][0] == "SET LOCAL statement_timeout = 5000"
+    assert "AND reservation_id = $8" in pool.conn.statements[1][0]

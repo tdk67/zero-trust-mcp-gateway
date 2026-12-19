@@ -71,6 +71,7 @@ class TicketService:
         path: str,
         payload: Mapping[str, Any] | None,
         action: Callable[[], Awaitable[tuple[int, dict[str, Any] | None]]],
+        allow_missing_reservation: bool = False,
     ) -> tuple[int, dict[str, Any] | None]:
         """Enforce required Idempotency-Key atomic reservation/replay around mutating routes."""
         return await execute_idempotent_request(
@@ -78,12 +79,14 @@ class TicketService:
             clock=self._clock,
             retention_seconds=self._cfg.idempotency.retention_seconds,
             in_progress_timeout_seconds=self._cfg.idempotency.in_progress_timeout_seconds,
+            statement_timeout_seconds=self._cfg.idempotency.tx_statement_timeout_seconds,
             principal=principal,
             idempotency_key=idempotency_key,
             method=method,
             path=path,
             payload=payload,
             action=action,
+            allow_missing_reservation=allow_missing_reservation,
         )
 
     async def _require_audit_ready(

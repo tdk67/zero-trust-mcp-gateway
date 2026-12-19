@@ -188,8 +188,10 @@ class TestLaunchCompensationAndReconcilerM1:
             _seed_grant_and_schedule(clock, interval_seconds=60, next_due_offset=300)
         )
         statuses: dict[str, str | None | Exception] = {}
+        reader_calls: list[str] = []
 
         async def _reader(wf_id: str) -> str | None:
+            reader_calls.append(wf_id)
             val = statuses.get(wf_id)
             if isinstance(val, Exception):
                 raise val
@@ -210,7 +212,7 @@ class TestLaunchCompensationAndReconcilerM1:
             started_at=clock.now(),
         )
 
-        # 1. Missing workflow within grace period -> untouched.
+        # 1. Missing workflow within grace period -> filtered out before calling DBOS status reader.
         run1 = RunRecord(
             run_id="run-orphan-1",
             schedule_id=sched.schedule_id,
@@ -222,16 +224,18 @@ class TestLaunchCompensationAndReconcilerM1:
         asyncio.run(sched_repo.claim_schedule_run(schedule_id=sched.schedule_id, run_record=run1))
         statuses["run-orphan-1"] = None
         assert asyncio.run(dispatcher.reconcile_orphaned_runs(clock.now())) == []
+        assert reader_calls == []
 
         # 2. Missing workflow past grace period -> reconciled to FAILED and cleared.
         clock.advance(cfg.scheduler.orphan_reconcile_grace_seconds + 1)
         assert asyncio.run(dispatcher.reconcile_orphaned_runs(clock.now())) == ["run-orphan-1"]
+        assert reader_calls == ["run-orphan-1"]
         s_after = asyncio.run(sched_repo.get_schedule(sched.schedule_id))
         r_after = asyncio.run(sched_repo.get_run("run-orphan-1"))
         assert s_after is not None and s_after.active_run_id is None
         assert r_after is not None and r_after.outcome == RunOutcome.FAILED
 
-        # 3. Terminal DBOS status -> reconciled immediately to matching outcome.
+        # 3. Terminal DBOS status past grace -> reconciled to matching outcome.
         for wf_id, dbos_status, expected in (
             ("run-term-ok", "SUCCESS", RunOutcome.EXECUTED),
             ("run-term-cancel", "CANCELLED", RunOutcome.CANCELLED),
@@ -247,6 +251,7 @@ class TestLaunchCompensationAndReconcilerM1:
             )
             asyncio.run(sched_repo.claim_schedule_run(schedule_id=sched.schedule_id, run_record=rec))
             statuses[wf_id] = dbos_status
+            clock.advance(cfg.scheduler.orphan_reconcile_grace_seconds + 1)
             assert asyncio.run(dispatcher.reconcile_orphaned_runs(clock.now())) == [wf_id]
             done = asyncio.run(sched_repo.get_run(wf_id))
             assert done is not None and done.outcome == expected
@@ -262,6 +267,7 @@ class TestLaunchCompensationAndReconcilerM1:
         )
         asyncio.run(sched_repo.claim_schedule_run(schedule_id=sched.schedule_id, run_record=pending))
         statuses["run-err-read"] = RuntimeError("dbos unavailable")
+        clock.advance(cfg.scheduler.orphan_reconcile_grace_seconds + 1)
         assert asyncio.run(dispatcher.reconcile_orphaned_runs(clock.now())) == []
         still_active = asyncio.run(sched_repo.get_schedule(sched.schedule_id))
         assert still_active is not None and still_active.active_run_id == "run-err-read"
@@ -269,6 +275,82 @@ class TestLaunchCompensationAndReconcilerM1:
         # 5. PENDING workflow -> left untouched.
         statuses["run-err-read"] = "PENDING"
         assert asyncio.run(dispatcher.reconcile_orphaned_runs(clock.now())) == []
+
+        # 6. Tick throttling skips reconciler until reconcile_interval_seconds elapses.
+        calls_before = len(reader_calls)
+        asyncio.run(dispatcher.tick())
+        assert len(reader_calls) == calls_before + 1
+        clock.advance(cfg.scheduler.reconcile_interval_seconds - 1)
+        asyncio.run(dispatcher.tick())
+        assert len(reader_calls) == calls_before + 1
+        clock.advance(1)
+        asyncio.run(dispatcher.tick())
+        assert len(reader_calls) == calls_before + 2
+
+    def test_compensation_skips_when_workflow_persisted_or_status_fails_and_no_overwrite(
+        self,
+    ) -> None:
+        from src.agent_scheduler.run_finalizer import RunFinalizer
+
+        cfg = load_config(profile="test")
+        clock = _FakeClock(datetime(2026, 12, 19, 12, 0, 0, tzinfo=UTC))
+        grant_repo, sched_repo, _grant, sched = asyncio.run(
+            _seed_grant_and_schedule(clock, interval_seconds=10, next_due_offset=0)
+        )
+        reader_result: str | None | Exception = "PENDING"
+
+        async def _reader(_wf_id: str) -> str | None:
+            if isinstance(reader_result, Exception):
+                raise reader_result
+            return reader_result
+
+        async def _cancel_launcher(**_kw: Any) -> None:
+            raise asyncio.CancelledError("shutdown during start_workflow_async")
+
+        finalizer = RunFinalizer(
+            cfg=cfg,
+            repo=sched_repo,
+            clock=clock,
+            workflow_status_reader=_reader,
+        )
+        service = ScheduleService(
+            cfg=cfg,
+            repository=sched_repo,
+            grant_repository=grant_repo,
+            clock=clock,
+            run_launcher=_cancel_launcher,
+            run_finalizer=finalizer,
+        )
+        principal = _principal()
+
+        # 1. CancelledError after DBOS persisted workflow -> slot stays reserved.
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(service.run_now(principal=principal, schedule_id=sched.schedule_id))
+        sched_after = asyncio.run(sched_repo.get_schedule(sched.schedule_id))
+        assert sched_after is not None and sched_after.active_run_id is not None
+        active_run_id = sched_after.active_run_id
+        run_row = asyncio.run(sched_repo.get_run(active_run_id))
+        assert run_row is not None and run_row.outcome is None
+
+        # 2. Status reader failure during compensation -> fail safe, slot stays reserved.
+        reader_result = RuntimeError("dbos unreachable")
+        compensated = asyncio.run(
+            finalizer.compensate_launch_failure(active_run_id, RuntimeError("timeout"))
+        )
+        assert compensated is False
+        sched_still = asyncio.run(sched_repo.get_schedule(sched.schedule_id))
+        assert sched_still is not None and sched_still.active_run_id == active_run_id
+
+        # 3. Terminal run cannot be overwritten and consecutive_failures not double-counted.
+        asyncio.run(finalizer.record_run_finished(active_run_id, RunOutcome.FAILED, {"e": 1}))
+        asyncio.run(finalizer.record_run_finished(active_run_id, RunOutcome.EXECUTED, {"e": 2}))
+        asyncio.run(finalizer.record_run_finished(active_run_id, RunOutcome.FAILED, {"e": 3}))
+        final_run = asyncio.run(sched_repo.get_run(active_run_id))
+        final_sched = asyncio.run(sched_repo.get_schedule(sched.schedule_id))
+        assert final_run is not None and final_run.outcome == RunOutcome.FAILED
+        assert final_run.report == {"e": 1}
+        assert final_sched is not None and final_sched.consecutive_failures == 1
+        assert final_sched.active_run_id is None
 
 
 class TestAtomicSlotClaimM2:

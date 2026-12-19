@@ -635,7 +635,8 @@
   "idempotency": {
     "retention_seconds": 604800,
     "prune_interval_seconds": 3600,
-    "in_progress_timeout_seconds": 60
+    "in_progress_timeout_seconds": 60,
+    "tx_statement_timeout_seconds": 10
   },
   "hitl": {
     "assertion_issuer": "mcp-gateway",
@@ -685,6 +686,7 @@
     "run_retention_seconds": 604800,
     "run_prune_interval_seconds": 3600,
     "orphan_reconcile_grace_seconds": 30,
+    "reconcile_interval_seconds": 60,
     "internal_auth_max_skew_seconds": 60,
     "actions": {
       "triage_new_open_tickets": {
@@ -885,11 +887,13 @@
         "dispatcher_poll_seconds": 1,
         "approval_poll_seconds": 1,
         "run_prune_interval_seconds": 60,
-        "orphan_reconcile_grace_seconds": 5
+        "orphan_reconcile_grace_seconds": 5,
+        "reconcile_interval_seconds": 5
       },
       "idempotency": {
         "prune_interval_seconds": 60,
-        "in_progress_timeout_seconds": 15
+        "in_progress_timeout_seconds": 15,
+        "tx_statement_timeout_seconds": 5
       }
     }
   }

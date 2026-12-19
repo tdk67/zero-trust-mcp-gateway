@@ -56,7 +56,8 @@
   - schedules only through the UI form, never created by an LLM;
   - no customer grants;
   - UI-only notifications (no email);
-  - a single dispatcher instance (no leader election);
+  - a single dispatcher instance (no leader election; while atomic `claim_schedule_run` and `uq_runs_one_inflight_per_schedule` prevent duplicate launches, the orphan reconciler and run-pruning loops run per replica without leader election);
+  - **accepted sync DB-lease fallback (`agent_scheduler/db.py`):** steady-state DBOS worker threads refresh dynamic PostgreSQL credentials asynchronously via `run_coroutine_threadsafe(bao.get_db_credentials(...), loop)` without blocking the event loop; only if SQLAlchemy's synchronous `do_connect` hook ever fires directly on the event-loop thread does `build_sync_openbao_db_refresher` fall back to a synchronous `httpx.get` (registering the lease back with `OpenBaoClient`) strictly to avoid an event-loop self-deadlock;
   - offline delegation runs on Keycloak `26.7.5` using the `/staff-offline` group for `offline_access` (instead of a composite role on `support_agent`/`support_manager`) to avoid the `26.7.5` composite-role scope-bypass bug surfaced in `T-17a` (where adding `offline_access` as a composite bypassed `clientScope -> role` filtering and leaked `tickets:refund` / `tickets:delete` / `hitl:decide` to non-managers);
   - the revocation check introspects every unattended tool call (one extra IdP round-trip);
   - the refund amount is parsed from customer-written text, contained by mandatory human approval, the `$100` unattended cap and the structured `charge_amount_cents` limit, which in production would come from an order system;

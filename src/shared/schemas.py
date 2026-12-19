@@ -166,6 +166,7 @@ class IdempotencyRecord(_StrictDTO):
     status: IdempotencyStatus = IdempotencyStatus.COMPLETED
     status_code: int | None = Field(default=None, ge=100, le=599)
     response_body: dict[str, Any] | None = None
+    reservation_id: str | None = None
     created_at: AwareDatetime
 
 

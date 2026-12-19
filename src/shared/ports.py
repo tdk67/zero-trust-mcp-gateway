@@ -132,6 +132,7 @@ class TicketRepositoryPort(Protocol):
         principal_sub: str,
         azp: str,
         request_sha256: str,
+        reservation_id: str,
         now: datetime,
         retention_seconds: int,
         in_progress_timeout_seconds: int,
@@ -143,6 +144,7 @@ class TicketRepositoryPort(Protocol):
         key: str,
         principal_sub: str,
         azp: str,
+        reservation_id: str,
     ) -> None: ...
 
     async def run_in_idempotent_transaction(
@@ -152,7 +154,10 @@ class TicketRepositoryPort(Protocol):
         principal_sub: str,
         azp: str,
         request_sha256: str,
+        reservation_id: str,
         now: datetime,
+        statement_timeout_seconds: int,
+        allow_missing_reservation: bool = False,
         action: Callable[[], Awaitable[tuple[int, dict[str, Any] | None]]],
     ) -> tuple[int, dict[str, Any] | None]: ...
 
