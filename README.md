@@ -4,13 +4,13 @@ Enterprise AI agents connected via MCP inherit excessive human privileges, leak 
 
 ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB)
 ![MCP 2025-11-25](https://img.shields.io/badge/MCP-2025--11--25-0EA5E9)
-![Keycloak 26.2.5](https://img.shields.io/badge/Keycloak-26.2.5-4D4D4D)
+![Keycloak 26.7.5](https://img.shields.io/badge/Keycloak-26.7.5-4D4D4D)
 ![OpenBao 2.1.0](https://img.shields.io/badge/OpenBao-2.1.0-00A98F)
 ![Apache APISIX 3.11.0](https://img.shields.io/badge/Apache%20APISIX-3.11.0-E8433E)
 ![Milestone B](https://img.shields.io/badge/Milestone%20B-Verified-16A34A)
 
 > [!TIP]
-> **Explore First:** Open the interactive 3D architecture & threat-flow visualizer at [`demo/index.html`](./demo/index.html) (`python -m http.server --directory demo 8088`) before booting the full 14-network container stack. Scenarios 1–8 show what is implemented; scenarios 9–11 (marked *Planned · Milestone D*) show the designed scheduled/unattended flows: consented offline grant, durable scheduled triage, async second-manager refund approval and the AT-8 containment cases. **Milestones A & B** (all five microservices, 4-hop exchange, stored-parameter HITL with Transit `ES256` assertions, full-descriptor tool pinning, dual-channel PII/injection scanning, and `AT-1`–`AT-5` attack checks) are complete and verified; **Milestone C** (telemetry UI, rate limiting, live LLM agent) and **Milestone D** (scheduled agent actions) follow.
+> **Explore First:** Open the interactive 3D architecture & threat-flow visualizer at [`demo/index.html`](./demo/index.html) (`python -m http.server --directory demo 8088`) before booting the full container stack. Scenarios 1–8 cover the interactive v1 flows; scenarios 9–11 cover the **Milestone D** unattended delegation flows (`agent-scheduler`, consented offline grants, durable scheduled triage, async second-manager refund approval, and `AT-8` containment cases). **Milestones A & B** are verified on live Compose; **Milestone C** and **Milestone D** (`T-17a`–`T-19c`) are implemented and verified in unit / deterministic integration tests (full live Compose re-verification for C/D is pending — see Status below).
 
 ---
 
@@ -22,10 +22,11 @@ ZeroTrustMCPGateway isolates browser auth, AI orchestration, MCP governance, and
 flowchart TD
     UI["Web UI + Security Inspector (Browser)"]
     BFF["Zone 1: web-bff (:8005 / host :3000)"]
-    KC["Zone 2: Keycloak 26.2.5 (:8080) + Mailpit (:1025/:8025)"]
+    KC["Zone 2: Keycloak 26.7.5 (:8080) + Mailpit (:1025/:8025)"]
     BAO["Zone 2: OpenBao 2.1.0 (:8200) + one-shot openbao-init"]
     SH["secrets-holder (network_mode: none, tmpfs :ro)"]
     AG["Zone 3: ai-agent (:8004, Det / Adv / LiveLLM)"]
+    AS["Zone 3: agent-scheduler (:8006, Offline Grants / DBOS)"]
     MGW["Zone 3: mcp-gateway (:8000, PolicyRules + HITL + PII)"]
     TMCP["Zone 3: tickets-mcp-server (:8002)"]
     APX["Zone 4: Apache APISIX 3.11.0 (:9080)"]
@@ -34,6 +35,9 @@ flowchart TD
     UI -->|"Session Cookie + CSRF"| BFF
     BFF -->|"PKCE S256 (User_Token)"| KC
     BFF -->|"Agent_Handoff_Token"| AG
+    BFF -->|"Scheduler_API_Token"| AS
+    AS -->|"Offline Refresh -> Token_A"| KC
+    AS -->|"POST /mcp + Token_A"| MGW
     BFF -->|"Manual_API_Token"| APX
     BFF -->|"HITL_Token / Telemetry_Token"| MGW
     AG -->|"Hop 1 Exchange (Token_A)"| KC
@@ -56,7 +60,8 @@ flowchart TD
 | Component | Responsibility | Source |
 |---|---|---|
 | **Web BFF** | PKCE `S256` login, server-side sessions with refresh rotation, manual API, `/api/chat`, HITL & Telemetry proxies, CSRF/CSP, static UI + Inspector | [`src/web_bff/`](./src/web_bff) |
-| **AI Agent** | Hop 1 exchange (`Token_A`), MCP client pooling, `Deterministic` / `Adversarial` adapters *(+ `LiveLLM` in Milestone C)* | [`src/ai_agent/`](./src/ai_agent) |
+| **AI Agent** | Hop 1 exchange (`Token_A`), MCP client pooling, `Deterministic` / `Adversarial` / `LiveLLM` adapters | [`src/ai_agent/`](./src/ai_agent) |
+| **Agent Scheduler** | Unattended delegated runs (`:8006`): consented offline grants (`/staff-offline`), OpenBao Transit encryption, DBOS durable workflows, dispatcher, `Scripted` / `Jev` decision adapters | [`src/agent_scheduler/`](./src/agent_scheduler) |
 | **MCP Gateway** | Stateless MCP Streamable HTTP proxy, RFC 9728 PRM, Hop 2 exchange (`Token_G`), Open-Closed `PolicyRegistry` | [`src/mcp_gateway/`](./src/mcp_gateway) |
 | **Tickets MCP Server** | Low-level MCP tool server (`2025-11-25`), Hop 3 exchange (`Token_B`), strict `additionalProperties: false` schemas, `--mode=mutable` lab fixture | [`src/tickets_mcp_server/`](./src/tickets_mcp_server) |
 | **Tickets API** | Layered `API -> Service -> Repository` REST API, 8 endpoints, `azp == "web-app"` delete gate, `T-001`–`T-005` separated fixtures | [`src/tickets_api/`](./src/tickets_api) |
@@ -71,7 +76,7 @@ flowchart TD
 
 | Component / Standard | Docs URL | What It Does | Why We Need It Here |
 |---|---|---|---|
-| **Keycloak `26.2.5`** | https://www.keycloak.org/documentation | Open-source OIDC / OAuth 2.1 Identity Provider (`IdP`) with RFC 8693 Token Exchange V2 and email workflows. | Authenticates personas (`PKCE`), enforces role-to-scope mappings, and performs 4-hop audience-narrowing token exchanges (`SAME_SESSION`) with zero passthrough. |
+| **Keycloak `26.7.5`** | https://www.keycloak.org/documentation | Open-source OIDC / OAuth 2.1 Identity Provider (`IdP`) with RFC 8693 Token Exchange V2 and email workflows. | Authenticates personas (`PKCE`), enforces role-to-scope mappings via `/staff-offline` group for `offline_access` delegation (avoiding the `26.7.5` composite-role scope-bypass bug), and performs 4-hop audience-narrowing token exchanges (`sid` preserved across plain access-token exchanges — `SAME_SESSION` no longer required on `26.7.5`). |
 | **Apache APISIX `3.11.0`** | https://apisix.apache.org/docs/apisix/getting-started/ | Cloud-native API Gateway with `openid-connect` JWT validation, custom Lua hooks, and rate limiting. | Sits in front of `tickets-api` to verify JWT signatures via JWKS, enforce single-segment route scopes, strip spoofed headers, and rate-limit per `(sub, azp)`. |
 | **OpenBao `2.1.0`** | https://openbao.org/docs/ | Community fork of HashiCorp Vault for dynamic secrets, AppRole auth, DB leases, and Transit cryptography. | Eliminates static DB/client secrets via per-service `tmpfs` AppRole delivery (`<= 300s` DB leases with `pg_terminate_backend` revocation) and signs/verifies `ES256` HITL assertions *(Milestone B)*. |
 | **PostgreSQL `16`** | https://www.postgresql.org/docs/16/ | Relational SQL database with per-DB ownership and least-privilege group roles. | Isolates `keycloak`, `tickets`, `gateway`, and append-only `audit` databases with separate dynamic writer/reader roles. |
@@ -164,12 +169,13 @@ python -m http.server --directory demo 8088
 
 Deploy `demo/` directly to Vercel with [`demo/vercel.json`](./demo/vercel.json) (`npx vercel --cwd demo --prod`), or import the repository in Vercel with **Root Directory** set to `demo`.
 
-### 2. Run Unit Tests & Static Hygiene Checks
+### 2. Run Unit Tests, Deterministic `AT-8` & Static Hygiene Checks
 
 Runs locally with zero containers:
 
 ```bash
 uv run pytest -v
+uv run pytest tests/integration/test_at8_unattended_delegation.py -v
 uv run ruff check
 uv run python scripts/secret_scan.py
 uv run python scripts/generate_infra.py --check
@@ -280,12 +286,11 @@ start `docker compose --profile live-llm up -d`, then set `provider` `ollama`, `
 
 ## Status & Accepted Local-Lab Limitations
 
-- **Current verification (post-`review_14` remediation):** `236` unit tests pass with `uv run pytest` in about 19 s. There are `0` static-hygiene findings (`ruff check`, `secret_scan.py`, `generate_infra.py --check`, `pin_tools.py --check` with `12` tool pins).
-  - The live compose suite has been updated for the rebuilt `web-bff` (303 callback, CSRF headers) and the rewritten `AT-6`/`AT-7`. It has **not yet been re-run** since then.
-  - The last recorded live run is the Milestone B baseline in [`tests/integration/RESULTS.md`](./tests/integration/RESULTS.md).
-  - `tests/live` (real OpenRouter call) runs only on request.
+- **Current verification (post-Milestone D `T-19d`):** `337` unit tests pass with `uv run pytest -q` in `48.72s`, and `9/9` deterministic `AT-8` integration tests pass with `uv run pytest tests/integration/test_at8_unattended_delegation.py -v` in `4.26s`. There are `0` static-hygiene findings (`ruff check .`, `secret_scan.py`, `generate_infra.py --check`, `docker compose config --quiet`).
+  - The full live Compose integration suite was run on Keycloak `26.7.5` in `T-17a` (`21 passed, 16 failed, 1 skipped` — 14 failures from a pre-existing Milestone C `303` vs `200` callback assertion mismatch in `conftest.py` / `test_walking_skeleton.py`, and 2 from the `26.7.5` Mailpit `UPDATE_PASSWORD` self-registration change; see [`LIMITATIONS.md`](./LIMITATIONS.md) and [`tests/integration/RESULTS.md`](./tests/integration/RESULTS.md)).
+  - Live full-stack Compose soak for `AT-8` (3 consecutive runs), `tests/live` (`live_llm`), and `tests/live/test_live_decision_provider.py` (`live_decision`) remain pending / opt-in.
 - **Localhost & Dev-Mode Ceilings:** Container traffic uses plaintext HTTP on `localhost` / internal Docker networks, OpenBao runs in dev mode (`bao server -dev`) with one-shot `openbao-init`, and `web-bff` keeps sessions in process memory.
-- **Synchronous v1 Agent Model:** v1 supports user-initiated browser sessions (`SAME_SESSION` + `sid`); scheduled/unattended background actions on behalf of absent users are tracked separately in Milestone D. See [`LIMITATIONS.md`](./LIMITATIONS.md) for the full ceiling list.
+- **Synchronous + Scheduled Delegation Model:** Interactive sessions run via `ai-agent` (`:8004`); unattended delegated runs execute via `agent-scheduler` (`:8006`) using consented Keycloak `26.7.5` offline grants (`/staff-offline` group), durable DBOS workflows, and `AT-8.1`–`AT-8.9` containment checks (`tests/integration/test_at8_unattended_delegation.py`). See [`LIMITATIONS.md`](./LIMITATIONS.md) for the full ceiling list and deferred items.
 
 ---
 
@@ -294,7 +299,7 @@ start `docker compose --profile live-llm up -d`, then set `provider` `ollama`, `
 - [x] **Milestone A (`T-03a`–`T-08a`):** Shared JWT/OpenBao/Audit clients, Alembic migrations, `tickets-api`, `tickets-mcp-server`, `mcp-gateway`, `ai-agent`, `web-bff` walking skeleton, and `AT-1`–`AT-3` suite
 - [x] **Milestone B (`T-09a`–`T-11`):** Stored-parameter HITL state machine + Transit `ES256` assertions, full-descriptor tool pinning, field-aware dual-channel PII scanning, and `AT-4`–`AT-5` suite
 - [ ] **Milestone C (`T-12`–`T-15`):** ~~Telemetry API, fixed-window rate limits, `LiveLLMAdapter`~~ (**`T-12` components implemented and unit-tested** — telemetry route, fixed-window rate limiter and `LiveLLMAdapter`; the rate limiter and telemetry API are now wired into `mcp-gateway` (`main.py`): `RateLimitRule` after `JwtAuthRule`, `GET /api/v1/telemetry` mounted), full CSRF/XSS-hardened BFF + Live Security Inspector UI, `AT-6`–`AT-7`, and NFR benchmarks
-- [ ] **Milestone D (`T-16a`–`T-19d`, designed, not implemented):** scheduled and "Run now" agent actions on behalf of absent staff users. Covers consented Keycloak offline grants (needs the Keycloak `26.7.x` upgrade), a separate `agent-scheduler` workload, durable DBOS runs, idempotency keys, asynchronous approval by a second manager, refund limits and the `AT-8` attack suite. Design: `DESIGN §10`; spikes: `tests/spikes/RESULTS.md`; plan: ~56h in 15 tasks.
+- [x] **Milestone D (`T-16a`–`T-19d`, implemented):** scheduled and "Run now" agent actions on behalf of absent staff users on Keycloak `26.7.5`. Covers consented offline grants (`/staff-offline` group), `agent-scheduler` (`:8006`), durable DBOS runs, `Idempotency-Key` replay protection, async second-manager refund approval, `$100` unattended cap, `JevDecisionAdapter` + `ScriptedDecisionAdapter`, BFF/UI schedule & approval views, and `AT-8.1`–`AT-8.9` (`tests/integration/test_at8_unattended_delegation.py`, deterministic suite passing). Live full-stack Compose soak for `AT-8` and opt-in `live_decision` run are pending.
 - [ ] **Milestone E (planned):** persistence and restart safety (volumes, OpenBao storage/unseal, restart tests).
 - [ ] **Milestone F (planned):** decision quality (evaluation set, threshold tuning, shadow/auto modes, monitoring).
 

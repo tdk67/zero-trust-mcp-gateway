@@ -394,14 +394,14 @@
         ]
       },
       'keycloak': {
-        label: 'Keycloak 26.2.x',
+        label: 'Keycloak 26.7.5',
         port: ':8080',
         zone: 'zone2',
         pos: [-2.5, 1.05, -10.2],
         size: [2.6, 1.5, 1.9],
         color: 0xf59e0b,
         role: 'OIDC IdP & V2 Token Exchange Broker',
-        desc: 'Identity Provider handling PKCE login, Mailpit email verification, client_credentials workload auth, and RFC 8693 Standard Token Exchange V2 across all 4 hops—narrowing aud and azp while preserving sub, sid, realm_access.roles, and email_verified. Milestone D (planned): upgrade to 26.7.x plus a consent-required agent-scheduler client with staff-only offline_access grants (Spike 0D: on 26.2.5 the offline-session chain breaks at Hop 3).',
+        desc: 'Identity Provider handling PKCE login, Mailpit email verification, client_credentials workload auth, and RFC 8693 Standard Token Exchange V2 across all 4 hops—narrowing aud and azp while preserving sub, sid, realm_access.roles, and email_verified. Upgraded to 26.7.5 in Milestone D with a consent-required agent-scheduler client and /staff-offline group for offline_access delegation (plain access-token exchanges preserve sid without SAME_SESSION).',
         boundaries: 'Segmented across dedicated idp-edge, idp-agent, idp-mcp, and idp-backend networks with Full Scope Allowed disabled so each client only exchanges into its allowed audience/scope ceiling.',
         tags: ['Token Exchange V2', 'Singleton aud', 'Role->Scope Map'],
         links: [
@@ -433,7 +433,7 @@
         size: [2.2, 1.2, 1.6],
         color: 0x8b5cf6,
         role: 'Agent Orchestrator (LLMPort: Det / Adv / Live)',
-        desc: 'Executes interactive, user-initiated prompts only (v1). Exchanges the BFF-minted Agent_Handoff_Token into Token_A (aud="mcp-gateway", azp="ai-agent"). Supports Deterministic, Adversarial and LiveLLM (OpenRouter tool calling) adapters. Scheduled runs are NOT done here: they are the planned agent-scheduler workload (Milestone D).',
+        desc: 'Executes interactive, user-initiated prompts only. Exchanges the BFF-minted Agent_Handoff_Token into Token_A (aud="mcp-gateway", azp="ai-agent"). Supports Deterministic, Adversarial and LiveLLM (OpenRouter tool calling) adapters. Scheduled runs execute in the separate agent-scheduler workload (Milestone D).',
         boundaries: 'Attached only to agent, idp-agent, and llm-egress networks. L4 network-blocked from reaching APISIX (:9080), tickets-api (:8001), upstream MCP servers (:8002), or PostgreSQL (:5432).',
         tags: ['Hop 1 -> Token_A', 'L4 Net Isolated', 'Adversarial Mode'],
         links: [
@@ -442,15 +442,15 @@
         ]
       },
       'agent-scheduler': {
-        label: 'agent-scheduler (planned)',
+        label: 'agent-scheduler',
         port: ':8006',
         zone: 'zone3',
         pos: [-3.0, 0.9, 1.7],
         size: [2.2, 1.1, 1.5],
         color: 0xd97706,
-        role: 'Milestone D (designed, not implemented): Unattended Delegated Runs',
+        role: 'Milestone D (implemented): Unattended Delegated Runs',
         desc: 'Separate workload identity (Keycloak client agent-scheduler) that runs scheduled and Run-now actions for an absent staff user. Holds the user\'s consented Keycloak offline grant (<=7 days), encrypted with OpenBao Transit; refreshes it per run into Token_A (azp="agent-scheduler"). Durable DBOS workflows resume after crashes from the last finished step; a Quartz-style dispatcher skips overlapping slots and coalesces slots missed during downtime into one late run.',
-        boundaries: 'Planned networks: agent (reaches mcp-gateway only), idp-scheduler (Keycloak, OpenBao), data-scheduler (own scheduler DB), llm-egress (Jev). Cannot reach APISIX, tickets-api or MCP servers. The gateway applies UnattendedCeilingRule to every call with azp=="agent-scheduler".',
+        boundaries: 'Networks: agent (reaches mcp-gateway only), idp-scheduler (Keycloak, OpenBao), data-scheduler (own scheduler DB), llm-egress (Jev). Cannot reach APISIX, tickets-api or MCP servers. The gateway applies UnattendedCeilingRule to every call with azp=="agent-scheduler".',
         tags: ['Offline Grant <=7d', 'DBOS Durable', 'Unattended Ceiling'],
         links: [
           { title: 'Keycloak 26.7 Token Exchange', url: 'https://www.keycloak.org/26.7/securing-apps/token-exchange' },
@@ -597,7 +597,7 @@
     ];
 
     // =========================================================================
-    // 2. SCENARIO DEFINITIONS (1-8 implemented in v1; 9-11 Milestone D, designed / planned)
+    // 2. SCENARIO DEFINITIONS (1-8 interactive v1; 9-11 Milestone D implemented)
     // =========================================================================
     const SCENARIOS = [
       {
@@ -1167,10 +1167,9 @@
       },
       {
         id: 'sc9',
-        title: '9. [Planned · Milestone D] Scheduled Unattended Triage via Consented Offline Grant (FR-12)',
+        title: '9. [Milestone D] Scheduled Unattended Triage via Consented Offline Grant (FR-12)',
         reqTag: 'FR-12 / ADR-10..12 / AT-8.8..8.9',
         isAttack: false,
-        planned: true,
         steps: [
           {
             title: 'Diana fills the schedule form (UI only, never an LLM)',
@@ -1313,10 +1312,9 @@
       },
       {
         id: 'sc10',
-        title: '10. [Planned · Milestone D] Unattended Refund Proposal & Async Second-Manager Approval (FR-12)',
+        title: '10. [Milestone D] Unattended Refund Proposal & Async Second-Manager Approval (FR-12)',
         reqTag: 'FR-12 / ADR-13 / AT-8.5..8.6',
         isAttack: false,
-        planned: true,
         steps: [
           {
             title: 'Bob\'s scheduled run proposes a refund -> HITL_REQUIRED',
@@ -1424,10 +1422,9 @@
       },
       {
         id: 'sc11',
-        title: '11. [Planned · Milestone D] Attack: Revoked Grant, Role Drift & Compromised Scheduler (AT-8)',
+        title: '11. [Milestone D] Attack: Revoked Grant, Role Drift & Compromised Scheduler (AT-8)',
         reqTag: 'FR-12 / AT-8.1..8.3',
         isAttack: true,
-        planned: true,
         steps: [
           {
             title: 'AT-8.1: Kill-switch — Diana revokes the grant in the UI',
@@ -1917,10 +1914,7 @@
       stepBadge.textContent = `STEP ${currentStepIdx + 1}/${scenario.steps.length}`;
       scenarioReqTag.textContent = scenario.reqTag;
 
-      if (scenario.planned) {
-        scenarioTypeBadge.textContent = scenario.isAttack ? 'PLANNED · ATTACK / CONTAINMENT' : 'PLANNED · MILESTONE D FLOW';
-        scenarioTypeBadge.className = 'text-[10px] font-mono font-semibold px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30';
-      } else if (scenario.isAttack) {
+      if (scenario.isAttack) {
         scenarioTypeBadge.textContent = 'ATTACK / CONTAINMENT';
         scenarioTypeBadge.className = 'text-[10px] font-mono font-semibold px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30';
       } else {

@@ -1,4 +1,4 @@
-"""Spike 0A: Empirical verification of Keycloak 26.2.5 V2 4-hop Token Exchange & Mailpit."""
+"""Spike 0A: Empirical verification of Keycloak 26.7.5 V2 4-hop Token Exchange & Mailpit."""
 
 from __future__ import annotations
 

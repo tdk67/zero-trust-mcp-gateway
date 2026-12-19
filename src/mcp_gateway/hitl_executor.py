@@ -15,6 +15,7 @@ from src.shared.schemas import (
     HitlApprovalRecord,
     HitlAssertionClaims,
     TokenSummary,
+    TriggerType,
     VerifiedPrincipal,
 )
 
@@ -27,9 +28,15 @@ def build_hitl_assertion_claims(
     clock: ClockPort,
     principal: VerifiedPrincipal,
     claimed: HitlApprovalRecord,
+    trigger_type: TriggerType = TriggerType.INTERACTIVE,
 ) -> HitlAssertionClaims:
     """Construct compact ES256 X-HITL-Assertion claims bound to the claimed approval."""
     now_ts = int(clock.now().timestamp())
+    is_unattended = (
+        principal.azp == cfg.oidc.client_ids.agent_scheduler
+        or trigger_type in (TriggerType.SCHEDULED, TriggerType.RUN_NOW)
+    )
+    grant_sid = principal.sid if is_unattended else None
     return HitlAssertionClaims(
         iss=cfg.hitl.assertion_issuer,
         aud=cfg.apisix.audience_client_id,
@@ -40,6 +47,8 @@ def build_hitl_assertion_claims(
         reason_sha256=hashlib.sha256(claimed.reason.encode("utf-8")).hexdigest(),
         iat=now_ts,
         exp=now_ts + cfg.hitl.assertion_ttl_seconds,
+        trigger_type=trigger_type,
+        grant_sid=grant_sid,
     )
 
 
@@ -65,6 +74,8 @@ async def execute_claimed_hitl_call(
     ]
     | None = None,
     on_http_denial: Callable[..., Any] | None = None,
+    meta: dict[str, Any] | None = None,
+    trigger_type: TriggerType = TriggerType.INTERACTIVE,
 ) -> tuple[dict[str, Any], TokenSummary]:
     """Sign X-HITL-Assertion, execute Hop 2 + upstream call, and commit EXECUTED or FAILED."""
     token_g_summary: TokenSummary | None = None
@@ -76,17 +87,21 @@ async def execute_claimed_hitl_call(
             clock=clock,
             principal=principal,
             claimed=claimed,
+            trigger_type=trigger_type,
         )
         jws = await secrets.sign_hitl_jws(claims)
         token_g = await exchange_hop2()
         token_g_summary = extract_token_summary(token_g)
+        call_kwargs: dict[str, Any] = {"hitl_assertion": jws}
+        if meta is not None:
+            call_kwargs["meta"] = meta
         raw_result = await upstream.call_tool(
             target_server,
             bare_tool,
             arguments,
             token_g,
             correlation_id,
-            hitl_assertion=jws,
+            **call_kwargs,
         )
     except DependencyUnavailable as exc:
         await hitl_repo.mark_failed(claimed.approval_id, clock.now())

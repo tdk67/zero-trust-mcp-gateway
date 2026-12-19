@@ -78,6 +78,10 @@ class FakeAuditPool:
             "injection_flags": args[13],
             "pii_redacted_count": args[14],
             "latency_ms": args[15],
+            "trigger_type": args[16],
+            "grant_id": args[17],
+            "schedule_id": args[18],
+            "run_id": args[19],
         }
         self._store.events.append(row)
         return "INSERT 0 1"
@@ -361,7 +365,7 @@ class TestAuditClient:
 
 
 class TestAlembicMigrationStructure:
-    @pytest.mark.parametrize("db_key", ["tickets", "gateway", "audit"])
+    @pytest.mark.parametrize("db_key", ["tickets", "gateway", "audit", "scheduler"])
     def test_alembic_configs_and_revisions_load_cleanly(self, db_key: str) -> None:
         cfg = build_alembic_config(db_key)
         ini_text = (MIGRATIONS_DIR / db_key / "alembic.ini").read_text(encoding="utf-8")
@@ -369,12 +373,14 @@ class TestAlembicMigrationStructure:
         assert "PASSWORD" not in ini_text.upper()
         script = ScriptDirectory.from_config(cfg)
         heads = script.get_heads()
+        bases = script.get_bases()
         assert len(heads) == 1
-        assert heads[0].startswith("0001_initial_")
+        assert len(bases) == 1
+        assert bases[0].startswith("0001_initial_")
 
     def test_migration_url_sslmode_and_role_targets(self) -> None:
         app_cfg = load_config(profile="default")
-        assert set(MIGRATION_TARGETS.keys()) == {"tickets", "gateway", "audit"}
+        assert set(MIGRATION_TARGETS.keys()) == {"tickets", "gateway", "audit", "scheduler"}
         for db_key, target in MIGRATION_TARGETS.items():
             url = build_async_migration_url(app_cfg, db_key, "pg-pass-placeholder")
             assert url.drivername == "postgresql+asyncpg"
@@ -398,6 +404,13 @@ class TestAlembicMigrationStructure:
             MIGRATIONS_DIR / "audit" / "versions" / "0001_initial_audit.py"
         ).read_text(encoding="utf-8")
         assert "GRANT SELECT ON TABLE lab_epochs TO audit_writer" in audit_mig_src
+        audit_mig2_src = (
+            MIGRATIONS_DIR / "audit" / "versions" / "0002_milestone_d_audit_columns.py"
+        ).read_text(encoding="utf-8")
+        for col in ("trigger_type", "grant_id", "schedule_id", "run_id"):
+            assert col in audit_mig2_src
+        assert "ck_audit_events_trigger_type" in audit_mig2_src
+        assert "audit_writer" not in audit_mig2_src
         assert "consumed_hitl_jtis" in (
             MIGRATIONS_DIR / "tickets" / "versions" / "0001_initial_tickets.py"
         ).read_text(encoding="utf-8")

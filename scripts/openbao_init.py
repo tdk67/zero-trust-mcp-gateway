@@ -94,6 +94,7 @@ class ServiceAccessSpec:
     db_roles: tuple[str, ...] = ()
     transit_read: bool = False
     transit_sign: bool = False
+    delegation_transit_encrypt_decrypt: bool = False
     can_manage_leases: bool = False
     wrap_secret_id: bool = True
     single_use_secret_id: bool = True
@@ -112,6 +113,7 @@ DB_CONNECTION_SPECS: tuple[DbConnectionSpec, ...] = (
             "audit-reader-inspector-role",
         ),
     ),
+    DbConnectionSpec("scheduler-db", "scheduler", ("scheduler-role",)),
 )
 
 DB_ROLE_SPECS: tuple[DbRoleSpec, ...] = (
@@ -120,6 +122,7 @@ DB_ROLE_SPECS: tuple[DbRoleSpec, ...] = (
     DbRoleSpec("audit-writer-gateway-role", "audit-db", "audit_writer"),
     DbRoleSpec("audit-writer-tickets-role", "audit-db", "audit_writer"),
     DbRoleSpec("audit-reader-inspector-role", "audit-db", "audit_reader"),
+    DbRoleSpec("scheduler-role", "scheduler-db", "scheduler_app"),
 )
 
 SERVICE_ACCESS_SPECS: tuple[ServiceAccessSpec, ...] = (
@@ -134,6 +137,14 @@ SERVICE_ACCESS_SPECS: tuple[ServiceAccessSpec, ...] = (
         approle_name="ai-agent-role",
         policy_name="ai-agent-policy",
         keycloak_client_id="ai-agent",
+    ),
+    ServiceAccessSpec(
+        service_name="agent-scheduler",
+        approle_name="scheduler-role",
+        policy_name="scheduler-policy",
+        keycloak_client_id="agent-scheduler",
+        db_roles=("scheduler-role",),
+        delegation_transit_encrypt_decrypt=True,
     ),
     ServiceAccessSpec(
         service_name="mcp-gateway",
@@ -456,6 +467,15 @@ def build_transit_key_spec(cfg: AppConfig) -> dict[str, Any]:
     }
 
 
+def build_delegation_transit_key_spec(cfg: AppConfig) -> dict[str, Any]:
+    """Build non-exportable Transit symmetric key configuration for delegation grant encryption."""
+    return {
+        "type": cfg.openbao.delegation_transit_key_type,
+        "exportable": False,
+        "allow_plaintext_backup": False,
+    }
+
+
 def _hcl_policy(rules: list[tuple[str, list[str]]]) -> str:
     blocks = []
     for path, caps in rules:
@@ -485,6 +505,10 @@ def _policy_rules_for_service(spec: ServiceAccessSpec, cfg: AppConfig) -> list[t
         rules.append((f"{tr}/keys/{hitl_key}", ["read"]))
     if spec.transit_sign:
         rules.append((f"{tr}/sign/{hitl_key}", ["update"]))
+    if spec.delegation_transit_encrypt_decrypt:
+        deleg_key = cfg.openbao.delegation_transit_key_name
+        rules.append((f"{tr}/encrypt/{deleg_key}", ["update"]))
+        rules.append((f"{tr}/decrypt/{deleg_key}", ["update"]))
     if spec.can_manage_leases:
         rules.extend(
             [
@@ -569,6 +593,19 @@ def provision_openbao_core(
             )
     else:
         client.write(transit_path, build_transit_key_spec(cfg))
+
+    # Transit symmetric key for delegation grant refresh tokens (encrypt/decrypt for scheduler-role only)
+    deleg_transit_path = f"{tr}/keys/{cfg.openbao.delegation_transit_key_name}"
+    existing_deleg = client.read(deleg_transit_path)
+    if existing_deleg is not None:
+        existing_deleg_type = extract_transit_key_type(existing_deleg)
+        if existing_deleg_type != cfg.openbao.delegation_transit_key_type:
+            raise ValueError(
+                f"Existing Transit key {cfg.openbao.delegation_transit_key_name!r} has type "
+                f"{existing_deleg_type!r}, expected {cfg.openbao.delegation_transit_key_type!r}"
+            )
+    else:
+        client.write(deleg_transit_path, build_delegation_transit_key_spec(cfg))
 
     # Audit HMAC-SHA256 key (generated once via CSPRNG if absent)
     hmac_kv_path = f"{kv}/data/{cfg.openbao.audit_hmac_kv_path.strip('/')}"

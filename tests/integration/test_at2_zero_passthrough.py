@@ -17,6 +17,24 @@ from tests.support.oidc_harness import REFRESH_TOKEN_TYPE, mint_chain, token_exc
 
 pytestmark = pytest.mark.integration
 
+# T-17b / DESIGN §10.3: Planned AT-2.5 network reachability matrix rows for `agent-scheduler`.
+# Executed once the `agent-scheduler` runtime service is added in T-18c.
+AGENT_SCHEDULER_AT_2_5_MATRIX: dict[str, list[tuple[str, int]]] = {
+    "allowed": [
+        ("mcp-gateway", 8000),
+        ("keycloak", 8080),
+        ("openbao", 8200),
+        ("postgres", 5432),
+    ],
+    "blocked": [
+        ("apisix", 9080),
+        ("tickets-api", 8001),
+        ("tickets-mcp-server", 8002),
+        ("ai-agent", 8004),
+        ("mailpit", 1025),
+    ],
+}
+
 
 def test_at_2_1_2_2_2_4_cross_hop_audience_replay_rejected(
     app_cfg: AppConfig,

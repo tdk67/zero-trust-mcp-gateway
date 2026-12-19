@@ -18,6 +18,7 @@ services:
       - data
       - data-tickets
       - data-gateway
+      - data-scheduler
 
   mailpit:
     image: axllent/mailpit:v1.21.8
@@ -48,6 +49,7 @@ services:
       - data
       - idp-edge
       - idp-agent
+      - idp-scheduler
       - idp-mcp
       - idp-backend
 
@@ -90,6 +92,7 @@ services:
       - data
       - idp-edge
       - idp-agent
+      - idp-scheduler
       - idp-mcp
       - idp-backend
       - smtp
@@ -114,6 +117,7 @@ services:
     volumes:
       - secrets_web_bff:/run/openbao-secrets/web-bff:ro
       - secrets_ai_agent:/run/openbao-secrets/ai-agent:ro
+      - secrets_agent_scheduler:/run/openbao-secrets/agent-scheduler:ro
       - secrets_mcp_gateway:/run/openbao-secrets/mcp-gateway:ro
       - secrets_tickets_mcp:/run/openbao-secrets/tickets-mcp-server:ro
       - secrets_tickets_api:/run/openbao-secrets/tickets-api:ro
@@ -136,6 +140,7 @@ services:
     volumes:
       - secrets_web_bff:/run/openbao-secrets/web-bff:rw
       - secrets_ai_agent:/run/openbao-secrets/ai-agent:rw
+      - secrets_agent_scheduler:/run/openbao-secrets/agent-scheduler:rw
       - secrets_mcp_gateway:/run/openbao-secrets/mcp-gateway:rw
       - secrets_tickets_mcp:/run/openbao-secrets/tickets-mcp-server:rw
       - secrets_tickets_api:/run/openbao-secrets/tickets-api:rw
@@ -432,6 +437,53 @@ services:
       - idp-agent
       - llm-egress
 
+  agent-scheduler:
+    image: ztmcp-python:local
+    command:
+      [
+        "uvicorn",
+        "src.agent_scheduler.main:create_app",
+        "--factory",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8006",
+      ]
+    environment:
+      APP_PROFILE: default
+      EXTERNAL_LLM_API_KEY:
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - secrets_agent_scheduler:/run/openbao-secrets:ro
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8006/health', timeout=2)",
+        ]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      openbao-init:
+        condition: service_completed_successfully
+      db-migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      mcp-gateway:
+        condition: service_started
+    networks:
+      - agent
+      - idp-scheduler
+      - data-scheduler
+      - llm-egress
+
   web-bff:
     image: ztmcp-python:local
     command:
@@ -528,6 +580,12 @@ volumes:
       type: tmpfs
       device: tmpfs
       o: "size=1m,uid=1000,gid=1000,mode=0700"
+  secrets_agent_scheduler:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,uid=1000,gid=1000,mode=0700"
   secrets_mcp_gateway:
     driver: local
     driver_opts:
@@ -573,9 +631,13 @@ networks:
     internal: true
   data-gateway:
     internal: true
+  data-scheduler:
+    internal: true
   idp-edge:
     internal: true
   idp-agent:
+    internal: true
+  idp-scheduler:
     internal: true
   idp-mcp:
     internal: true

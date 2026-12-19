@@ -84,6 +84,61 @@
       <ul id="hitl-list" class="list"></ul>
     </section>
 
+    <section class="panel" id="scheduler-panel" data-scope="grants:manage">
+      <h2>Delegation Grants &amp; Schedules</h2>
+      <p class="hint">Staff with <code>grants:manage</code> can authorize recurring delegated agent runs.</p>
+
+      <form id="form-grant" class="stack">
+        <h3>Request delegation grant</h3>
+        <label for="grant-action">Action</label>
+        <select id="grant-action" required>
+          <option value="triage_new_open_tickets">triage_new_open_tickets</option>
+          <option value="propose_billing_refunds">propose_billing_refunds</option>
+        </select>
+        <label for="grant-lifetime">Grant lifetime (seconds)</label>
+        <input id="grant-lifetime" type="number" min="60" value="86400" required>
+        <button id="btn-create-grant" type="submit">Create grant</button>
+      </form>
+      <p id="grant-form-status" class="status"></p>
+      <div id="grant-authorize-box" class="authorize-box hidden">
+        <span>Consent required: </span>
+        <a id="grant-authorize-link" target="_blank" rel="noopener noreferrer">Open authorization URL</a>
+      </div>
+
+      <div class="row section-head">
+        <h3>Grants</h3>
+        <button id="btn-refresh-grants" type="button">Refresh</button>
+      </div>
+      <p id="grants-status" class="status"></p>
+      <ul id="grants-list" class="list"></ul>
+
+      <form id="form-schedule" class="stack">
+        <h3>Create schedule</h3>
+        <label for="schedule-grant-id">Active grant id</label>
+        <input id="schedule-grant-id" placeholder="Grant id (ACTIVE)" required>
+        <label for="schedule-interval">Interval (seconds)</label>
+        <input id="schedule-interval" type="number" min="1" value="300" required>
+        <label for="schedule-approval-window">Approval window (seconds, optional)</label>
+        <input id="schedule-approval-window" type="number" min="1" placeholder="Default from server">
+        <button id="btn-create-schedule" type="submit">Create schedule</button>
+      </form>
+      <p id="schedule-form-status" class="status"></p>
+
+      <div class="row section-head">
+        <h3>Schedules</h3>
+        <button id="btn-refresh-schedules" type="button">Refresh</button>
+      </div>
+      <p id="schedules-status" class="status"></p>
+      <ul id="schedules-list" class="list"></ul>
+
+      <div class="row section-head">
+        <h3>Run history</h3>
+        <button id="btn-refresh-runs" type="button">Refresh</button>
+      </div>
+      <p id="runs-status" class="status"></p>
+      <ul id="runs-list" class="list"></ul>
+    </section>
+
     <section class="panel" id="inspector-panel">
       <h2>Live Security Inspector</h2>
       <label for="correlation-filter">Filter audit feed by correlation id</label>
@@ -105,6 +160,9 @@
     <p>Ticket <strong id="hitl-ticket"></strong>, amount <strong id="hitl-amount"></strong> cents</p>
     <p>Reason: <span id="hitl-reason"></span></p>
     <p>Requested by <span id="hitl-requester"></span></p>
+    <p>Agent client: <span id="hitl-agent"></span></p>
+    <p>Expires at: <span id="hitl-expires"></span> <span id="hitl-expiry-badge" class="expiry-warning hidden"></span></p>
+    <p id="hitl-distinct-note" class="hint hidden">Distinct approver required for scheduled agent-scheduler proposals.</p>
     <div class="row">
       <button id="hitl-approve" type="button">Approve</button>
       <button id="hitl-reject" type="button" class="danger">Reject</button>

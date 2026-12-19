@@ -38,6 +38,7 @@ class PostgresDatabasesConfig(_StrictModel):
     tickets: NonEmptyStr
     gateway: NonEmptyStr
     audit: NonEmptyStr
+    scheduler: NonEmptyStr
 
 
 class PostgresServiceEndpoint(ServiceEndpoint):
@@ -49,6 +50,7 @@ class PostgresServiceEndpoint(ServiceEndpoint):
 class ServicesConfig(_StrictModel):
     web_bff: ServiceEndpoint
     ai_agent: ServiceEndpoint
+    agent_scheduler: ServiceEndpoint
     mcp_gateway: ServiceEndpoint
     tickets_mcp_server: ServiceEndpoint
     tickets_mcp_mutable: ServiceEndpoint
@@ -65,17 +67,22 @@ class ConfidentialOidcClientConfig(_StrictModel):
     client_type: Literal["confidential"]
     access_token_lifespan_seconds: int = Field(ge=1, le=3600)
     standard_flow: bool
+    consent_required: bool
     exchange_enabled: bool
     lab_only: bool
     redirect_uris: list[str]
     default_scopes: list[str]
     optional_scopes: list[str]
     lab_optional_scopes: list[str]
+    offline_session_max_lifespan_seconds: int | None = Field(ge=60, le=604800)
+    offline_session_idle_timeout_seconds: int | None = Field(ge=60, le=604800)
 
 
 class OidcClientIdsConfig(_StrictModel):
     web_app: NonEmptyStr
     ai_agent: NonEmptyStr
+    agent_scheduler: NonEmptyStr
+    agent_scheduler_api: NonEmptyStr
     mcp_gateway: NonEmptyStr
     tickets_mcp_server: NonEmptyStr
     tickets_mcp_mutable: NonEmptyStr
@@ -121,6 +128,11 @@ class OidcConfig(_StrictModel):
     smtp_from_email: NonEmptyStr
     claims_scope_name: NonEmptyStr
     realm_access_token_lifespan_seconds: int = Field(ge=1, le=3600)
+    offline_session_max_lifespan_seconds: int = Field(ge=60, le=604800)
+    offline_session_idle_timeout_seconds: int = Field(ge=60, le=604800)
+    offline_role: NonEmptyStr
+    offline_scope: NonEmptyStr
+    offline_eligible_roles: list[NonEmptyStr] = Field(min_length=1)
     jwt_leeway_seconds: int = Field(ge=0, le=120)
     jwt_algorithms: list[NonEmptyStr] = Field(min_length=1)
     jwks_cache_ttl_seconds: int = Field(ge=1, le=3600)
@@ -191,16 +203,40 @@ class TicketsConfig(_StrictModel):
     default_page_size: int = Field(ge=1, le=1000)
 
 
+class IdempotencyConfig(_StrictModel):
+    retention_seconds: int = Field(ge=60, le=2_592_000)
+
+
+class UnattendedWindowSecondsConfig(_StrictModel):
+    min: int = Field(ge=1)
+    default: int = Field(ge=1)
+    max: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def _validate_bounds(self) -> UnattendedWindowSecondsConfig:
+        if not (self.min <= self.default <= self.max):
+            raise ValueError(
+                "hitl.unattended_window_seconds invariant violated: min <= default <= max"
+            )
+        return self
+
+
 class HitlConfig(_StrictModel):
     assertion_issuer: NonEmptyStr
     approval_ttl_seconds: int = Field(ge=1, le=300)
     assertion_ttl_seconds: int = Field(ge=1, le=300)
     executing_timeout_seconds: int = Field(ge=1, le=300)
+    unattended_window_seconds: UnattendedWindowSecondsConfig
+    expiry_warning_seconds: int = Field(ge=1)
     decide_scope: NonEmptyStr
     transit_key_name: NonEmptyStr
     transit_key_type: Literal["ecdsa-p256", "ed25519"]
     require_distinct_approver: bool
     max_refund_amount_cents: int = Field(ge=1)
+
+
+class RefundsConfig(_StrictModel):
+    unattended_cap_cents: int = Field(ge=1)
 
 
 class RateLimitBucketConfig(_StrictModel):
@@ -215,6 +251,49 @@ class ApisixRateLimitConfig(RateLimitBucketConfig):
 class RateLimitsConfig(_StrictModel):
     mcp_gateway: RateLimitBucketConfig
     apisix: ApisixRateLimitConfig
+
+
+class UnattendedRateLimitConfig(_StrictModel):
+    requests_per_window: int = Field(ge=1)
+    window_seconds: int = Field(ge=1)
+
+
+class SchedulerActionConfig(_StrictModel):
+    required_role: NonEmptyStr
+    scopes: list[NonEmptyStr] = Field(min_length=1)
+    tool_allowlist: list[NonEmptyStr] = Field(min_length=1)
+
+
+class SchedulerConfig(_StrictModel):
+    min_interval_seconds: int = Field(ge=1)
+    max_grant_lifetime_seconds: int = Field(ge=1, le=604800)
+    dispatcher_poll_seconds: int = Field(ge=1)
+    approval_poll_seconds: int = Field(ge=1)
+    max_tickets_per_run: int = Field(ge=1, le=500)
+    max_tool_calls_per_run: int = Field(ge=1, le=2000)
+    failure_pause_threshold: int = Field(ge=1, le=100)
+    actions: dict[NonEmptyStr, SchedulerActionConfig] = Field(min_length=1)
+
+
+class DecisionQuestionConfig(_StrictModel):
+    id: NonEmptyStr
+    type: Literal["choice", "binary"]
+    prompt: NonEmptyStr
+    options: list[NonEmptyStr] = Field(min_length=2)
+
+
+class DecisionTemplateConfig(_StrictModel):
+    internal_note: NonEmptyStr
+    draft_reply: NonEmptyStr
+
+
+class DecisionConfig(_StrictModel):
+    provider_model: NonEmptyStr
+    endpoint: NonEmptyStr
+    auto_threshold: float = Field(ge=0.0, le=1.0)
+    questions: dict[NonEmptyStr, list[DecisionQuestionConfig]] = Field(min_length=1)
+    amount_regex: NonEmptyStr
+    templates: dict[NonEmptyStr, DecisionTemplateConfig] = Field(min_length=1)
 
 
 class SessionConfig(_StrictModel):
@@ -241,6 +320,7 @@ class OpenBaoDbRolesConfig(_StrictModel):
     audit_writer_gateway: NonEmptyStr
     audit_writer_tickets: NonEmptyStr
     audit_reader_inspector: NonEmptyStr
+    scheduler: NonEmptyStr
 
 
 class OpenBaoConfig(_StrictModel):
@@ -252,6 +332,8 @@ class OpenBaoConfig(_StrictModel):
     approle_mount: NonEmptyStr
     audit_hmac_kv_path: NonEmptyStr
     keycloak_clients_kv_prefix: NonEmptyStr
+    delegation_transit_key_name: NonEmptyStr
+    delegation_transit_key_type: Literal["aes256-gcm96"]
     secret_id_wrap_ttl_seconds: int = Field(ge=10, le=300)
     approle_token_period_seconds: int = Field(ge=10, le=300)
     token_renew_fraction: float = Field(gt=0.0, lt=1.0)
@@ -318,8 +400,13 @@ class AppConfig(_StrictModel):
     apisix: ApisixConfig
     mcp_gateway: McpGatewayConfig
     tickets: TicketsConfig
+    idempotency: IdempotencyConfig
     hitl: HitlConfig
+    refunds: RefundsConfig
     rate_limits: RateLimitsConfig
+    mcp_rate_limit_unattended: UnattendedRateLimitConfig
+    scheduler: SchedulerConfig
+    decision: DecisionConfig
     session: SessionConfig
     openbao: OpenBaoConfig
     testing: TestingConfig
@@ -373,6 +460,7 @@ class AppConfig(_StrictModel):
             "tickets:delete",
             "hitl:decide",
             "audit:read",
+            "grants:manage",
             "tickets:admin_reset",
         )
         for sc in non_cacheable_scopes:
@@ -432,6 +520,18 @@ class AppConfig(_StrictModel):
                         f"Non-lab scope {scope_name!r} references lab-only roles: {sorted(leaked_roles)}"
                     )
 
+        if self.oidc.offline_session_idle_timeout_seconds > self.oidc.offline_session_max_lifespan_seconds:
+            raise ValueError(
+                "oidc.offline_session_idle_timeout_seconds must be <= oidc.offline_session_max_lifespan_seconds"
+            )
+        unknown_offline_roles = set(self.oidc.offline_eligible_roles) - set(self.oidc.roles)
+        if unknown_offline_roles:
+            raise ValueError(
+                f"oidc.offline_eligible_roles references unknown roles: {sorted(unknown_offline_roles)}"
+            )
+        if "customer" in self.oidc.offline_eligible_roles:
+            raise ValueError("oidc.offline_eligible_roles must not include 'customer'")
+
         seen_subs: set[str] = set()
         for uname, ucfg in self.oidc.seed_users.items():
             if ucfg.sub in seen_subs:
@@ -444,6 +544,10 @@ class AppConfig(_StrictModel):
 
         if self.tickets.default_page_size > self.tickets.max_page_size:
             raise ValueError("tickets.default_page_size must be <= tickets.max_page_size")
+        if self.idempotency.retention_seconds < self.hitl.approval_ttl_seconds:
+            raise ValueError(
+                "idempotency.retention_seconds must be >= hitl.approval_ttl_seconds"
+            )
         unknown_see_all = set(self.mcp_gateway.telemetry_see_all_roles) - set(self.oidc.roles)
         if unknown_see_all:
             raise ValueError(
@@ -462,6 +566,10 @@ class AppConfig(_StrictModel):
         if self.hitl.assertion_issuer not in valid_clients:
             raise ValueError(
                 f"hitl.assertion_issuer={self.hitl.assertion_issuer!r} is not declared in oidc.clients"
+            )
+        if self.refunds.unattended_cap_cents > self.hitl.max_refund_amount_cents:
+            raise ValueError(
+                "refunds.unattended_cap_cents must be <= hitl.max_refund_amount_cents"
             )
         if not (
             self.openbao.db_pool_min_size
@@ -486,7 +594,7 @@ class AppConfig(_StrictModel):
 
             for is_lab_bucket, scope_bucket in ((False, base_scopes), (True, lab_scopes)):
                 for scope_name in scope_bucket:
-                    if scope_name == self.oidc.claims_scope_name:
+                    if scope_name in (self.oidc.claims_scope_name, self.oidc.offline_scope):
                         continue
                     if scope_name.startswith("aud-"):
                         target = scope_name.removeprefix("aud-")
@@ -629,6 +737,7 @@ class AppConfig(_StrictModel):
         for req_client in (
             cids.web_app,
             cids.ai_agent,
+            cids.agent_scheduler,
             cids.mcp_gateway,
             cids.tickets_mcp_server,
         ):
@@ -644,6 +753,70 @@ class AppConfig(_StrictModel):
             raise ValueError(
                 f"{cids.ai_agent} must never hold privileged scopes: {sorted(forbidden_agent)}"
             )
+
+        forbidden_scheduler = client_all_scopes[cids.agent_scheduler] & {
+            "tickets:create",
+            "tickets:refund",
+            "tickets:delete",
+            self.hitl.decide_scope,
+            "grants:manage",
+        }
+        if forbidden_scheduler:
+            raise ValueError(
+                f"{cids.agent_scheduler} must never hold forbidden scopes: {sorted(forbidden_scheduler)}"
+            )
+
+        if self.scheduler.max_grant_lifetime_seconds > self.oidc.offline_session_max_lifespan_seconds:
+            raise ValueError(
+                "scheduler.max_grant_lifetime_seconds must be <= "
+                "oidc.offline_session_max_lifespan_seconds"
+            )
+
+        forbidden_unattended_tools = {"create_ticket", "delete_ticket"}
+        for action_name, action_cfg in self.scheduler.actions.items():
+            if action_cfg.required_role not in set(self.oidc.roles):
+                raise ValueError(
+                    f"scheduler.actions[{action_name!r}].required_role={action_cfg.required_role!r} "
+                    f"is not a non-lab role"
+                )
+            if action_cfg.required_role == "customer":
+                raise ValueError(
+                    f"scheduler.actions[{action_name!r}].required_role must not be 'customer'"
+                )
+            unknown_action_scopes = set(action_cfg.scopes) - valid_scopes
+            if unknown_action_scopes:
+                raise ValueError(
+                    f"scheduler.actions[{action_name!r}] references unknown scopes: "
+                    f"{sorted(unknown_action_scopes)}"
+                )
+            ungranted_scopes = set(action_cfg.scopes) - client_all_scopes[cids.agent_scheduler]
+            if ungranted_scopes:
+                raise ValueError(
+                    f"scheduler.actions[{action_name!r}] scopes not permitted for "
+                    f"{cids.agent_scheduler}: {sorted(ungranted_scopes)}"
+                )
+            bad_tools = {t.rsplit(".", 1)[-1] for t in action_cfg.tool_allowlist} & forbidden_unattended_tools
+            if bad_tools:
+                raise ValueError(
+                    f"scheduler.actions[{action_name!r}].tool_allowlist must not include "
+                    f"forbidden unattended tools: {sorted(bad_tools)}"
+                )
+
+        try:
+            re.compile(self.decision.amount_regex)
+        except re.error as exc:
+            raise ValueError(f"decision.amount_regex invalid regex: {exc}") from exc
+
+        triage_questions = self.decision.questions.get("triage_new_open_tickets")
+        if triage_questions:
+            by_id = {q.id: q for q in triage_questions}
+            cat_q = by_id.get("category")
+            if cat_q is not None:
+                missing_templates = set(cat_q.options) - set(self.decision.templates.keys())
+                if missing_templates:
+                    raise ValueError(
+                        f"decision.templates missing entries for categories: {sorted(missing_templates)}"
+                    )
 
         delete_holders = {
             cid for cid, scs in client_all_scopes.items() if "tickets:delete" in scs
@@ -673,8 +846,10 @@ class AppConfig(_StrictModel):
                 f"aud-{cids.mcp_gateway_hitl}",
                 f"aud-{cids.mcp_gateway_telemetry}",
                 f"aud-{cids.ai_agent}",
+                f"aud-{cids.agent_scheduler_api}",
             },
             cids.ai_agent: {f"aud-{cids.mcp_gateway}"},
+            cids.agent_scheduler: {f"aud-{cids.mcp_gateway}"},
             cids.mcp_gateway: {f"aud-{cids.tickets_mcp_server}"},
             cids.tickets_mcp_server: {f"aud-{cids.tickets_api}"},
         }

@@ -2,24 +2,30 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 import asyncpg
 
 from src.shared.config import AppConfig
 from src.shared.db_pool import HotSwappableAsyncpgPool
-from src.shared.errors import ConflictError, ForbiddenError, NotFoundError
+from src.shared.errors import (
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    UnprocessableEntityError,
+)
 from src.shared.ports import ClockPort
-from src.shared.schemas import TicketCategory, TicketRecord, TicketStatus
+from src.shared.schemas import IdempotencyRecord, TicketCategory, TicketRecord, TicketStatus
 from src.tickets_api.seed import build_seed_tickets
 
 _SELECT_COLUMNS = (
     "ticket_id, owner_sub, owner_email, subject, body, status, category, "
-    "internal_note, draft_reply, refund_amount_cents, refunded_by_sub, "
-    "refunded_at, created_at"
+    "charge_amount_cents, internal_note, draft_reply, refund_amount_cents, "
+    "refunded_by_sub, refunded_at, created_at"
 )
 
 
@@ -32,6 +38,7 @@ def _row_to_ticket(row: Mapping[str, Any]) -> TicketRecord:
         body=str(row["body"]),
         status=TicketStatus(str(row["status"])),
         category=TicketCategory(str(row["category"])) if row["category"] is not None else None,
+        charge_amount_cents=int(row["charge_amount_cents"]),
         internal_note=str(row["internal_note"]) if row["internal_note"] is not None else None,
         draft_reply=str(row["draft_reply"]) if row["draft_reply"] is not None else None,
         refund_amount_cents=(
@@ -193,6 +200,18 @@ class PostgresTicketRepository:
                 public_message=f"Ticket {ticket_id} has already been refunded.",
             )
 
+        charge_amount_cents = int(locked["charge_amount_cents"])
+        if amount_cents > charge_amount_cents:
+            raise UnprocessableEntityError(
+                f"Refund amount {amount_cents} exceeds charge {charge_amount_cents}",
+                code="REFUND_EXCEEDS_CHARGE",
+                public_message="Refund amount exceeds the ticket charge amount.",
+                details={
+                    "amount_cents": amount_cents,
+                    "charge_amount_cents": charge_amount_cents,
+                },
+            )
+
         updated = await conn.fetchrow(
             "UPDATE tickets "
             "SET status = $2, refund_amount_cents = $3, refunded_by_sub = $4, refunded_at = $5 "
@@ -251,23 +270,87 @@ class PostgresTicketRepository:
         )
         return result == "DELETE 1"
 
+    async def get_idempotency_record(
+        self,
+        *,
+        key: str,
+        principal_sub: str,
+        azp: str,
+        now: datetime,
+        retention_seconds: int,
+    ) -> IdempotencyRecord | None:
+        cutoff = now - timedelta(seconds=retention_seconds)
+        row = await self._pool.fetchrow(
+            "SELECT key, principal_sub, azp, request_sha256, status_code, response_body, created_at "
+            "FROM idempotency_keys "
+            "WHERE key = $1 AND principal_sub = $2 AND azp = $3 AND created_at >= $4",
+            key,
+            principal_sub,
+            azp,
+            cutoff,
+            idempotent=True,
+        )
+        if row is None:
+            return None
+        raw_body = row["response_body"]
+        parsed_body: dict[str, Any] | None
+        if raw_body is None:
+            parsed_body = None
+        elif isinstance(raw_body, str):
+            parsed_body = json.loads(raw_body)
+        else:
+            parsed_body = dict(raw_body)
+        return IdempotencyRecord(
+            key=str(row["key"]),
+            principal_sub=str(row["principal_sub"]),
+            azp=str(row["azp"]),
+            request_sha256=str(row["request_sha256"]),
+            status_code=int(row["status_code"]),
+            response_body=parsed_body,
+            created_at=row["created_at"],
+        )
+
+    async def store_idempotency_record(self, record: IdempotencyRecord) -> None:
+        encoded_body = (
+            json.dumps(record.response_body) if record.response_body is not None else None
+        )
+        await self._pool.execute(
+            "INSERT INTO idempotency_keys ("
+            "key, principal_sub, azp, request_sha256, status_code, response_body, created_at"
+            ") VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7) "
+            "ON CONFLICT (key, principal_sub, azp) DO UPDATE SET "
+            "request_sha256 = EXCLUDED.request_sha256, "
+            "status_code = EXCLUDED.status_code, "
+            "response_body = EXCLUDED.response_body, "
+            "created_at = EXCLUDED.created_at",
+            record.key,
+            record.principal_sub,
+            record.azp,
+            record.request_sha256,
+            record.status_code,
+            encoded_body,
+            record.created_at,
+        )
+
     async def reset_fixtures(self) -> None:
         fixtures = build_seed_tickets(self._cfg)
 
         async def _reset(conn: asyncpg.Connection) -> None:
+            await conn.execute("DELETE FROM idempotency_keys")
             await conn.execute("DELETE FROM consumed_hitl_jtis")
             await conn.execute("DELETE FROM tickets")
             for t in fixtures:
                 await conn.execute(
                     "INSERT INTO tickets ("
-                    "ticket_id, owner_sub, owner_email, subject, body, status, created_at"
-                    ") VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                    "ticket_id, owner_sub, owner_email, subject, body, status, charge_amount_cents, created_at"
+                    ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
                     t.ticket_id,
                     t.owner_sub,
                     t.owner_email,
                     t.subject,
                     t.body,
                     t.status.value,
+                    t.charge_amount_cents,
                     t.created_at,
                 )
 
@@ -283,14 +366,15 @@ class PostgresTicketRepository:
             for t in fixtures:
                 await conn.execute(
                     "INSERT INTO tickets ("
-                    "ticket_id, owner_sub, owner_email, subject, body, status, created_at"
-                    ") VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (ticket_id) DO NOTHING",
+                    "ticket_id, owner_sub, owner_email, subject, body, status, charge_amount_cents, created_at"
+                    ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (ticket_id) DO NOTHING",
                     t.ticket_id,
                     t.owner_sub,
                     t.owner_email,
                     t.subject,
                     t.body,
                     t.status.value,
+                    t.charge_amount_cents,
                     t.created_at,
                 )
 

@@ -66,6 +66,7 @@ def build_api_router(
         correlation_id: str,
         json_body: Any = None,
         query_params: dict[str, str] | None = None,
+        idempotency_key: str | None = None,
     ) -> Response:
         token = await auth.exchange(
             session,
@@ -84,6 +85,7 @@ def build_api_router(
             unavailable_message="Tickets API gateway unavailable.",
             json_body=json_body,
             query_params=query_params,
+            idempotency_key=idempotency_key,
         )
         return relay(status, body, correlation_id)
 
@@ -107,6 +109,7 @@ def build_api_router(
         request: Request,
         zt_session: str | None = Cookie(default=None),
         x_correlation_id: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ) -> Response:
         session = sessions.get_valid_session(zt_session)
         return await _manual_api(
@@ -116,6 +119,7 @@ def build_api_router(
             op_scope=tool_scopes["create_ticket"],
             correlation_id=sanitize_correlation_id(x_correlation_id),
             json_body=await read_json_body(request),
+            idempotency_key=idempotency_key,
         )
 
     @router.get("/api/tickets")
@@ -156,6 +160,7 @@ def build_api_router(
             request: Request,
             zt_session: str | None = Cookie(default=None),
             x_correlation_id: str | None = Header(default=None),
+            idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
         ) -> Response:
             session = sessions.get_valid_session(zt_session)
             body = await read_json_body(request) if method == "POST" else None
@@ -166,6 +171,7 @@ def build_api_router(
                 op_scope=tool_scopes[tool_name],
                 correlation_id=sanitize_correlation_id(x_correlation_id),
                 json_body=body,
+                idempotency_key=idempotency_key,
             )
 
         router.add_api_route(

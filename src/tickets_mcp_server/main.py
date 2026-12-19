@@ -125,6 +125,11 @@ def create_app(
         if req_ctx is None:
             raise TokenInvalid("Missing authenticated MCP request context")
         try:
+            raw_meta = dict(params.meta) if params.meta else {}
+            raw_idem = raw_meta.get("idempotency_key")
+            idempotency_key = (
+                raw_idem if isinstance(raw_idem, str) and raw_idem.strip() else None
+            )
             return await state.registry.call_tool(
                 tool_name=params.name,
                 arguments=dict(params.arguments or {}),
@@ -133,6 +138,7 @@ def create_app(
                 correlation_id=req_ctx.correlation_id,
                 hitl_assertion=req_ctx.hitl_assertion,
                 api_client=state.api_client,
+                idempotency_key=idempotency_key,
             )
         except ServiceError as exc:
             req_ctx.service_error = exc

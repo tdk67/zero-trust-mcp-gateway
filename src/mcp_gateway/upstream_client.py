@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from datetime import datetime
 from typing import Any
 
 import jwt as pyjwt
 
+from src.shared.audit_client import sanitize_meta_id
 from src.shared.config import AppConfig
 from src.shared.errors import (
     BadRequestError,
@@ -15,7 +18,38 @@ from src.shared.errors import (
     TokenInvalid,
 )
 from src.shared.mcp_session import StreamableHttpMcpClient
-from src.shared.schemas import TokenSummary, ToolDescriptor
+from src.shared.schemas import TokenSummary, ToolDescriptor, TriggerType
+
+_SAFE_META_ID_KEYS = ("idempotency_key", "grant_id", "schedule_id", "run_id")
+_VALID_TRIGGER_TYPES = frozenset(t.value for t in TriggerType)
+
+
+def extract_safe_mcp_meta(raw_meta: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Keep only format-validated _meta propagation keys (never arbitrary user metadata)."""
+    if not raw_meta:
+        return {}
+    out: dict[str, Any] = {}
+    for key in _SAFE_META_ID_KEYS:
+        val = sanitize_meta_id(raw_meta.get(key))
+        if val is not None:
+            out[key] = val
+    raw_trigger = raw_meta.get("trigger_type")
+    if isinstance(raw_trigger, str) and raw_trigger in _VALID_TRIGGER_TYPES:
+        out["trigger_type"] = raw_trigger
+    raw_window = raw_meta.get("approval_window_seconds")
+    if isinstance(raw_window, int) and not isinstance(raw_window, bool):
+        out["approval_window_seconds"] = raw_window
+    raw_grant_exp = raw_meta.get("grant_expires_at")
+    if isinstance(raw_grant_exp, int) and not isinstance(raw_grant_exp, bool):
+        out["grant_expires_at"] = raw_grant_exp
+    elif isinstance(raw_grant_exp, str) and raw_grant_exp.strip():
+        try:
+            parsed = datetime.fromisoformat(raw_grant_exp.replace("Z", "+00:00"))
+        except ValueError:
+            parsed = None
+        if parsed is not None and parsed.tzinfo is not None:
+            out["grant_expires_at"] = raw_grant_exp
+    return out
 
 
 def parse_namespaced_tool(
@@ -141,6 +175,7 @@ class HttpMcpUpstreamClient:
         bearer_token: str,
         correlation_id: str,
         hitl_assertion: str | None = None,
+        meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         url = self._server_url(server_id)
         headers: dict[str, str] = {
@@ -151,7 +186,9 @@ class HttpMcpUpstreamClient:
             headers["X-HITL-Assertion"] = hitl_assertion
 
         try:
-            return await self._mcp.call_tool(url, tool_name, arguments, headers)
+            return await self._mcp.call_tool(
+                url, tool_name, arguments, headers, meta=meta
+            )
         except ServiceError:
             raise
         except Exception as exc:

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import jsonschema
 
@@ -14,11 +15,26 @@ from src.shared.ports import ClockPort, HitlRepositoryPort, PolicyContext
 from src.shared.schemas import (
     TICKET_ID_PATTERN,
     AuditDecision,
+    HitlStatus,
     PolicyDecision,
     RefundTicketRequest,
 )
 
 _TICKET_ID_RE = re.compile(TICKET_ID_PATTERN)
+
+
+def _parse_grant_expires_at(raw: Any) -> datetime | None:
+    """Parse ISO-8601 string or epoch int into a UTC-aware datetime, or None if invalid."""
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return datetime.fromtimestamp(raw, tz=UTC)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is not None:
+            return parsed.astimezone(UTC)
+    return None
 
 
 class HitlRule:
@@ -38,6 +54,7 @@ class HitlRule:
         self._clock = clock
         self._hitl_tools = set(cfg.mcp_gateway.hitl_tools)
         self._tool_scopes = cfg.mcp_gateway.tool_scopes
+        self._unattended_azp = cfg.oidc.client_ids.agent_scheduler
 
     async def evaluate(self, ctx: PolicyContext) -> PolicyDecision | None:
         if ctx.method != "tools/call" or ctx.tool_name not in self._hitl_tools:
@@ -109,12 +126,20 @@ class HitlRule:
                     now=self._clock.now(),
                 )
             except (NotFoundError, ForbiddenError, ConflictError, BadRequestError) as exc:
+                reason_code = exc.code
+                message = exc.public_message
+                if (
+                    exc.code == "HITL_INVALID_STATE"
+                    and exc.details.get("status") == HitlStatus.PENDING.value
+                ):
+                    reason_code = "HITL_AWAITING_DECISION"
+                    message = "Approval request is still pending human decision."
                 return PolicyDecision(
                     allowed=False,
                     decision=AuditDecision.DENY,
-                    reason_code=exc.code,
+                    reason_code=reason_code,
                     http_status=None,
-                    message=exc.public_message,
+                    message=message,
                     details={
                         "tool_name": ctx.tool_name,
                         "approval_id": raw_aid,
@@ -190,6 +215,27 @@ class HitlRule:
                 details={"tool_name": ctx.tool_name},
             )
 
+        is_unattended = ctx.principal.azp == self._unattended_azp
+        if (
+            is_unattended
+            and refund_req.amount_cents > self._cfg.refunds.unattended_cap_cents
+        ):
+            return PolicyDecision(
+                allowed=False,
+                decision=AuditDecision.DENY,
+                reason_code="REFUND_EXCEEDS_UNATTENDED_CAP",
+                http_status=None,
+                message=(
+                    f"Unattended refund amount {refund_req.amount_cents} exceeds cap "
+                    f"{self._cfg.refunds.unattended_cap_cents}."
+                ),
+                details={
+                    "tool_name": ctx.tool_name,
+                    "amount_cents": refund_req.amount_cents,
+                    "unattended_cap_cents": self._cfg.refunds.unattended_cap_cents,
+                },
+            )
+
         params_hash = compute_hitl_params_hash(
             human_sub=ctx.principal.sub,
             sid=ctx.principal.sid,
@@ -198,7 +244,22 @@ class HitlRule:
             amount_cents=refund_req.amount_cents,
             reason=refund_req.reason,
         )
-        expires_at = self._clock.now() + timedelta(seconds=self._cfg.hitl.approval_ttl_seconds)
+        now = self._clock.now()
+        if is_unattended:
+            win_cfg = self._cfg.hitl.unattended_window_seconds
+            mcp_meta = ctx.metadata.get("mcp_meta")
+            raw_window = mcp_meta.get("approval_window_seconds") if isinstance(mcp_meta, dict) else None
+            if isinstance(raw_window, int) and not isinstance(raw_window, bool):
+                window_seconds = max(win_cfg.min, min(raw_window, win_cfg.max))
+            else:
+                window_seconds = win_cfg.default
+            expires_at = now + timedelta(seconds=window_seconds)
+            if isinstance(mcp_meta, dict):
+                grant_exp_dt = _parse_grant_expires_at(mcp_meta.get("grant_expires_at"))
+                if grant_exp_dt is not None and grant_exp_dt < expires_at:
+                    expires_at = grant_exp_dt
+        else:
+            expires_at = now + timedelta(seconds=self._cfg.hitl.approval_ttl_seconds)
         pending = await self._hitl_repo.create_or_get_pending(
             human_sub=ctx.principal.sub,
             sid=ctx.principal.sid,

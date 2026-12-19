@@ -51,6 +51,7 @@ class HitlService:
         self._sync_lab_epoch = sync_lab_epoch
         self._hitl_aud = cfg.oidc.client_ids.mcp_gateway_hitl
         self._web_app_cid = cfg.oidc.client_ids.web_app
+        self._unattended_azp = cfg.oidc.client_ids.agent_scheduler
         self._require_distinct = cfg.hitl.require_distinct_approver
         self._hitl_scope = cfg.hitl.decide_scope
         self._allowed_roles = frozenset(cfg.active_scopes()[self._hitl_scope].allowed_roles)
@@ -206,12 +207,18 @@ class HitlService:
             arguments=args,
             started_ns=started,
         )
+        existing = await self._repo.get_by_id(approval_id)
+        effective_require_distinct = (
+            True
+            if (existing is not None and existing.agent_client_id == self._unattended_azp)
+            else self._require_distinct
+        )
         try:
             approved = await self._repo.approve(
                 approval_id,
                 principal.sub,
                 self._clock.now(),
-                self._require_distinct,
+                effective_require_distinct,
             )
         except (NotFoundError, ForbiddenError, ConflictError, BadRequestError) as exc:
             await self._record_audit(

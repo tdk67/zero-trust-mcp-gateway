@@ -18,9 +18,19 @@ from src.shared.schemas import (
     TicketStatus,
     TriageTicketRequest,
     VerifiedPrincipal,
+    project_ticket_for_principal,
 )
 from src.shared.service_runtime import extract_bearer_token
 from src.tickets_api.service import TicketService
+
+
+def _idempotent_response(
+    *, status_code: int, body: dict[str, Any] | None, corr_id: str
+) -> Response:
+    headers = {"X-Correlation-Id": corr_id}
+    if status_code == 204 or body is None:
+        return Response(status_code=status_code, headers=headers)
+    return JSONResponse(status_code=status_code, content=body, headers=headers)
 
 
 def build_tickets_router(
@@ -69,22 +79,34 @@ def build_tickets_router(
         tickets = await get_service().list_my_tickets(
             principal=principal, correlation_id=corr_id, limit=limit, offset=offset
         )
-        return {"tickets": [t.model_dump(mode="json") for t in tickets]}
+        return {"tickets": [project_ticket_for_principal(t, principal) for t in tickets]}
 
     @api_router.post("/api/v1/tickets", status_code=201)
     async def create_ticket(
         payload: CreateTicketRequest,
-        response: Response,
         auth: tuple[VerifiedPrincipal, str] = Depends(_require_principal),
         x_correlation_id: str | None = Header(default=None),
-    ) -> dict[str, Any]:
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> Response:
         corr_id = sanitize_correlation_id(x_correlation_id)
-        response.headers["X-Correlation-Id"] = corr_id
         principal, _ = auth
-        ticket = await get_service().create_ticket(
-            principal=principal, req=payload, correlation_id=corr_id
+        svc = get_service()
+
+        async def _action() -> tuple[int, dict[str, Any]]:
+            ticket = await svc.create_ticket(
+                principal=principal, req=payload, correlation_id=corr_id
+            )
+            return 201, {"ticket": project_ticket_for_principal(ticket, principal)}
+
+        status_code, body = await svc.execute_idempotent(
+            principal=principal,
+            idempotency_key=idempotency_key,
+            method="POST",
+            path="/api/v1/tickets",
+            payload=payload.model_dump(mode="json"),
+            action=_action,
         )
-        return {"ticket": ticket.model_dump(mode="json")}
+        return _idempotent_response(status_code=status_code, body=body, corr_id=corr_id)
 
     @api_router.get("/api/v1/tickets")
     async def list_all_tickets(
@@ -105,7 +127,7 @@ def build_tickets_router(
             limit=limit,
             offset=offset,
         )
-        return {"tickets": [t.model_dump(mode="json") for t in tickets]}
+        return {"tickets": [project_ticket_for_principal(t, principal) for t in tickets]}
 
     @api_router.get("/api/v1/tickets/{ticket_id}")
     async def get_ticket(
@@ -120,70 +142,120 @@ def build_tickets_router(
         ticket = await get_service().get_ticket(
             principal=principal, ticket_id=ticket_id, correlation_id=corr_id
         )
-        return {"ticket": ticket.model_dump(mode="json")}
+        return {"ticket": project_ticket_for_principal(ticket, principal)}
 
     @api_router.post("/api/v1/tickets/{ticket_id}/triage")
     async def triage_ticket(
         ticket_id: str,
         payload: TriageTicketRequest,
-        response: Response,
         auth: tuple[VerifiedPrincipal, str] = Depends(_require_principal),
         x_correlation_id: str | None = Header(default=None),
-    ) -> dict[str, Any]:
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> Response:
         corr_id = sanitize_correlation_id(x_correlation_id)
-        response.headers["X-Correlation-Id"] = corr_id
         principal, _ = auth
-        ticket = await get_service().triage_ticket(
-            principal=principal, ticket_id=ticket_id, req=payload, correlation_id=corr_id
+        svc = get_service()
+
+        async def _action() -> tuple[int, dict[str, Any]]:
+            ticket = await svc.triage_ticket(
+                principal=principal, ticket_id=ticket_id, req=payload, correlation_id=corr_id
+            )
+            return 200, {"ticket": project_ticket_for_principal(ticket, principal)}
+
+        status_code, body = await svc.execute_idempotent(
+            principal=principal,
+            idempotency_key=idempotency_key,
+            method="POST",
+            path=f"/api/v1/tickets/{ticket_id}/triage",
+            payload=payload.model_dump(mode="json"),
+            action=_action,
         )
-        return {"ticket": ticket.model_dump(mode="json")}
+        return _idempotent_response(status_code=status_code, body=body, corr_id=corr_id)
 
     @api_router.post("/api/v1/tickets/{ticket_id}/refund")
     async def refund_ticket(
         ticket_id: str,
         payload: RefundTicketRequest,
-        response: Response,
         auth: tuple[VerifiedPrincipal, str] = Depends(_require_principal),
         x_correlation_id: str | None = Header(default=None),
         x_hitl_assertion: str | None = Header(default=None),
-    ) -> dict[str, Any]:
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> Response:
         corr_id = sanitize_correlation_id(x_correlation_id)
-        response.headers["X-Correlation-Id"] = corr_id
         principal, _ = auth
-        ticket = await get_service().refund_ticket(
+        svc = get_service()
+
+        async def _action() -> tuple[int, dict[str, Any]]:
+            ticket = await svc.refund_ticket(
+                principal=principal,
+                ticket_id=ticket_id,
+                req=payload,
+                hitl_assertion_jws=x_hitl_assertion,
+                correlation_id=corr_id,
+            )
+            return 200, {"ticket": project_ticket_for_principal(ticket, principal)}
+
+        status_code, body = await svc.execute_idempotent(
             principal=principal,
-            ticket_id=ticket_id,
-            req=payload,
-            hitl_assertion_jws=x_hitl_assertion,
-            correlation_id=corr_id,
+            idempotency_key=idempotency_key,
+            method="POST",
+            path=f"/api/v1/tickets/{ticket_id}/refund",
+            payload=payload.model_dump(mode="json"),
+            action=_action,
         )
-        return {"ticket": ticket.model_dump(mode="json")}
+        return _idempotent_response(status_code=status_code, body=body, corr_id=corr_id)
 
     @api_router.delete("/api/v1/tickets/{ticket_id}", status_code=204)
     async def delete_ticket(
         ticket_id: str,
         auth: tuple[VerifiedPrincipal, str] = Depends(_require_principal),
         x_correlation_id: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ) -> Response:
         corr_id = sanitize_correlation_id(x_correlation_id)
         principal, _ = auth
-        await get_service().delete_ticket(
-            principal=principal, ticket_id=ticket_id, correlation_id=corr_id
+        svc = get_service()
+
+        async def _action() -> tuple[int, dict[str, Any] | None]:
+            await svc.delete_ticket(
+                principal=principal, ticket_id=ticket_id, correlation_id=corr_id
+            )
+            return 204, None
+
+        status_code, body = await svc.execute_idempotent(
+            principal=principal,
+            idempotency_key=idempotency_key,
+            method="DELETE",
+            path=f"/api/v1/tickets/{ticket_id}",
+            payload=None,
+            action=_action,
         )
-        return Response(status_code=204, headers={"X-Correlation-Id": corr_id})
+        return _idempotent_response(status_code=status_code, body=body, corr_id=corr_id)
 
     @api_router.post("/api/v1/admin/reset")
     async def admin_reset(
-        response: Response,
         auth: tuple[VerifiedPrincipal, str] = Depends(_require_principal),
         x_correlation_id: str | None = Header(default=None),
-    ) -> dict[str, Any]:
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> Response:
         corr_id = sanitize_correlation_id(x_correlation_id)
-        response.headers["X-Correlation-Id"] = corr_id
         principal, _ = auth
-        new_epoch = await get_service().admin_reset(
-            principal=principal, correlation_id=corr_id
+        svc = get_service()
+
+        async def _action() -> tuple[int, dict[str, Any]]:
+            new_epoch = await svc.admin_reset(
+                principal=principal, correlation_id=corr_id
+            )
+            return 200, {"lab_run_id": new_epoch}
+
+        status_code, body = await svc.execute_idempotent(
+            principal=principal,
+            idempotency_key=idempotency_key,
+            method="POST",
+            path="/api/v1/admin/reset",
+            payload=None,
+            action=_action,
         )
-        return {"lab_run_id": new_epoch}
+        return _idempotent_response(status_code=status_code, body=body, corr_id=corr_id)
 
     return api_router

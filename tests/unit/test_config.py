@@ -82,6 +82,18 @@ def test_test_profile_applies_deterministic_overrides() -> None:
     assert "lab_admin" in cfg.active_roles()
     assert "lab-admin" in cfg.active_seed_users()
     assert "tickets-mcp-mutable" in cfg.active_servers()
+    assert cfg.mcp_rate_limit_unattended.requests_per_window == 5
+    assert cfg.mcp_rate_limit_unattended.window_seconds == 60
+
+
+def test_scheduler_action_rejects_forbidden_unattended_tools(tmp_path: Path) -> None:
+    raw = _raw_default_config()
+    raw["scheduler"]["actions"]["triage_new_open_tickets"]["tool_allowlist"].append("delete_ticket")
+    bad_path = tmp_path / "bad_sched.json"
+    bad_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    with pytest.raises(ValidationError, match="forbidden unattended tools"):
+        load_config(config_path=bad_path)
 
 
 def test_missing_required_config_key_fails_fast(tmp_path: Path) -> None:

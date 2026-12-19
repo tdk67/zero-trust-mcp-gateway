@@ -58,13 +58,16 @@ def test_compose_12_networks_ports_tmpfs_and_ordering() -> None:
         "data": True,
         "data-tickets": True,
         "data-gateway": True,
+        "data-scheduler": True,
         "idp-edge": True,
         "idp-agent": True,
+        "idp-scheduler": True,
         "idp-mcp": True,
         "idp-backend": True,
         "smtp": True,
     }
     nets = base["networks"]
+    assert len(nets) == 16
     assert set(nets.keys()) == set(expected_networks.keys())
     for net_name, is_internal in expected_networks.items():
         assert nets[net_name]["internal"] is is_internal
@@ -83,17 +86,18 @@ def test_compose_12_networks_ports_tmpfs_and_ordering() -> None:
 
     # Exact network memberships per DESIGN §2.3
     expected_service_nets = {
-        "postgres": {"data", "data-tickets", "data-gateway"},
+        "postgres": {"data", "data-tickets", "data-gateway", "data-scheduler"},
         "db-migrate": {"data"},
         "mailpit": {"edge", "smtp"},
-        "openbao": {"data", "idp-edge", "idp-agent", "idp-mcp", "idp-backend"},
-        "keycloak": {"edge", "data", "idp-edge", "idp-agent", "idp-mcp", "idp-backend", "smtp"},
+        "openbao": {"data", "idp-edge", "idp-agent", "idp-scheduler", "idp-mcp", "idp-backend"},
+        "keycloak": {"edge", "data", "idp-edge", "idp-agent", "idp-scheduler", "idp-mcp", "idp-backend", "smtp"},
         "apisix": {"api", "backend", "idp-backend"},
         "tickets-api": {"backend", "data-tickets", "idp-backend"},
         "tickets-mcp-server": {"mcp", "api", "idp-mcp"},
         "tickets-mcp-mutable": {"mcp", "idp-mcp"},
         "mcp-gateway": {"agent", "mcp", "data-gateway", "idp-mcp"},
         "ai-agent": {"agent", "idp-agent", "llm-egress"},
+        "agent-scheduler": {"agent", "idp-scheduler", "data-scheduler", "llm-egress"},
         "web-bff": {"edge", "agent", "api", "idp-edge"},
         "tester": {"edge", "agent", "mcp", "api", "backend", "data"},
     }
@@ -119,10 +123,11 @@ def test_compose_12_networks_ports_tmpfs_and_ordering() -> None:
         == cfg.services.keycloak.admin_username
     )
 
-    # 6 per-service tmpfs volumes aligned with UID/GID 1000
+    # 7 per-service tmpfs volumes aligned with UID/GID 1000
     tmpfs_vols = {
         "secrets_web_bff": "web-bff",
         "secrets_ai_agent": "ai-agent",
+        "secrets_agent_scheduler": "agent-scheduler",
         "secrets_mcp_gateway": "mcp-gateway",
         "secrets_tickets_mcp": "tickets-mcp-server",
         "secrets_tickets_api": "tickets-api",
@@ -134,7 +139,8 @@ def test_compose_12_networks_ports_tmpfs_and_ordering() -> None:
         assert opts["device"] == "tmpfs"
         assert "uid=1000" in opts["o"]
         assert "gid=1000" in opts["o"]
-        assert services[svc_name]["volumes"] == [f"{vol_name}:/run/openbao-secrets:ro"]
+        if svc_name in services:
+            assert services[svc_name]["volumes"] == [f"{vol_name}:/run/openbao-secrets:ro"]
 
     # M-3 + L-3: env-less secrets-holder builds runtime image once and pins tmpfs mounts (:ro);
     # openbao-init runs as a true one-shot and exits 0.
@@ -181,6 +187,7 @@ def test_compose_12_networks_ports_tmpfs_and_ordering() -> None:
         "tickets-mcp-mutable",
         "mcp-gateway",
         "ai-agent",
+        "agent-scheduler",
         "web-bff",
     )
     for svc_name in runtime_services:

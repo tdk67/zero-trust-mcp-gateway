@@ -22,12 +22,21 @@ from src.shared.schemas import (
     AuditEventRecord,
     DbLease,
     TokenSummary,
+    TriggerType,
     VerifiedPrincipal,
 )
 
 log = logging.getLogger(__name__)
 
 CORRELATION_ID_RE = re.compile(r"^[A-Za-z0-9-]{1,128}$")
+META_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+def sanitize_meta_id(raw: Any) -> str | None:
+    """Validate optional _meta identifiers (idempotency_key, grant_id, schedule_id, run_id)."""
+    if isinstance(raw, str) and META_ID_RE.fullmatch(raw):
+        return raw
+    return None
 
 
 def sanitize_correlation_id(raw: str | None) -> str:
@@ -74,6 +83,10 @@ def build_audit_event(
     principal: VerifiedPrincipal | None = None,
     injection_flags: Sequence[str] = (),
     pii_redacted_count: int = 0,
+    trigger_type: TriggerType = TriggerType.INTERACTIVE,
+    grant_id: str | None = None,
+    schedule_id: str | None = None,
+    run_id: str | None = None,
 ) -> AuditEventRecord:
     """Construct a validated AuditEventRecord with sanitized correlation_id and HMAC digest."""
     return AuditEventRecord(
@@ -93,6 +106,10 @@ def build_audit_event(
         injection_flags=list(injection_flags),
         pii_redacted_count=pii_redacted_count,
         latency_ms=latency_ms,
+        trigger_type=trigger_type,
+        grant_id=grant_id,
+        schedule_id=schedule_id,
+        run_id=run_id,
     )
 
 
@@ -210,6 +227,10 @@ def _row_to_audit_event(row: Mapping[str, Any]) -> AuditEventRecord:
         injection_flags=flags,
         pii_redacted_count=int(row["pii_redacted_count"]),
         latency_ms=int(row["latency_ms"]),
+        trigger_type=TriggerType(str(row["trigger_type"])),
+        grant_id=str(row["grant_id"]) if row["grant_id"] is not None else None,
+        schedule_id=str(row["schedule_id"]) if row["schedule_id"] is not None else None,
+        run_id=str(row["run_id"]) if row["run_id"] is not None else None,
     )
 
 
@@ -245,9 +266,11 @@ class AuditClient:
             "event_id, lab_run_id, correlation_id, timestamp_utc, human_sub, "
             "agent_client_id, source_layer, server_id, tool_or_route, "
             "args_hmac_sha256, token_summary, decision, reason_code, "
-            "injection_flags, pii_redacted_count, latency_ms"
+            "injection_flags, pii_redacted_count, latency_ms, "
+            "trigger_type, grant_id, schedule_id, run_id"
             ") VALUES ("
-            "$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14::jsonb, $15, $16"
+            "$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14::jsonb, $15, $16, "
+            "$17, $18, $19, $20"
             ")"
         )
         try:
@@ -269,6 +292,10 @@ class AuditClient:
                 injection_flags_json,
                 event.pii_redacted_count,
                 event.latency_ms,
+                event.trigger_type.value,
+                event.grant_id,
+                event.schedule_id,
+                event.run_id,
             )
         except AuditUnavailable:
             raise
@@ -303,7 +330,8 @@ class AuditClient:
         query = (
             "SELECT event_id, lab_run_id, correlation_id, timestamp_utc, human_sub, "
             "agent_client_id, source_layer, server_id, tool_or_route, args_hmac_sha256, "
-            "token_summary, decision, reason_code, injection_flags, pii_redacted_count, latency_ms "
+            "token_summary, decision, reason_code, injection_flags, pii_redacted_count, latency_ms, "
+            "trigger_type, grant_id, schedule_id, run_id "
             f"FROM audit_events WHERE {' AND '.join(clauses)} "
             "ORDER BY timestamp_utc ASC, event_id ASC"
         )

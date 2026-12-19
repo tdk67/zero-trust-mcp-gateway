@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
 import httpx
@@ -68,13 +69,23 @@ class GatewayMcpClient:
         correlation_id: str,
         tool_name: str,
         arguments: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+        meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         headers = {
             "Authorization": f"Bearer {token_a}",
             "X-Correlation-Id": correlation_id,
         }
+        call_meta = dict(meta) if meta else {}
+        if idempotency_key is not None:
+            call_meta["idempotency_key"] = idempotency_key
+        elif "idempotency_key" not in call_meta:
+            call_meta["idempotency_key"] = str(uuid.uuid4())
         try:
-            return await self._mcp.call_tool(self._mcp_url, tool_name, arguments, headers)
+            return await self._mcp.call_tool(
+                self._mcp_url, tool_name, arguments, headers, meta=call_meta
+            )
         except ServiceError:
             raise
         except Exception as exc:

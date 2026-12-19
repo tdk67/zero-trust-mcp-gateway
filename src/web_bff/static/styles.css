@@ -78,3 +78,41 @@ dialog {
   max-width: 420px;
 }
 dialog::backdrop { background: rgba(0, 0, 0, 0.6); }
+.section-head { justify-content: space-between; margin-top: 14px; }
+.section-head h3 { margin: 0; }
+.item-meta { font-size: 12px; color: #94a3b8; margin-top: 2px; }
+.item-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.item-actions button { padding: 3px 8px; font-size: 12px; }
+.authorize-box {
+  background: #172554;
+  border: 1px solid #3b82f6;
+  border-radius: 6px;
+  padding: 8px;
+  margin-top: 8px;
+}
+.authorize-box a { color: #93c5fd; word-break: break-all; }
+.expiry-warning {
+  display: inline-block;
+  background: #78350f;
+  color: #fde68a;
+  border: 1px solid #d97706;
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  margin-left: 6px;
+}
+.badge {
+  display: inline-block;
+  background: #1e293b;
+  color: #cbd5e1;
+  border: 1px solid #334166;
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 11px;
+  margin-left: 4px;
+}
+details.run-report { margin-top: 6px; font-size: 12px; }
+details.run-report summary { cursor: pointer; color: #93c5fd; }
+.report-rows { list-style: none; padding-left: 10px; margin: 4px 0 0; }
+.report-rows li { border-left: 2px solid #334166; border-radius: 0; padding: 3px 6px; }

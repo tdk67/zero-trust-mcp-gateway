@@ -20,6 +20,7 @@ from scripts.generate_infra import (
 )
 from scripts.secret_scan import scan_repository
 from src.shared.config import load_config
+from tests.spikes.render_spike_configs import apply_delegation_overlay
 from tests.spikes.render_spike_configs import build_realm_export as build_spike_realm
 from tests.spikes.render_spike_configs import load_spike_config
 
@@ -54,6 +55,9 @@ def test_generated_realms_have_zero_secrets_and_enforce_lab_mode_gating() -> Non
             if client.get("bearerOnly"):
                 assert client["defaultClientScopes"] == []
                 assert client["optionalClientScopes"] == []
+            elif client["clientId"] == "agent-scheduler":
+                assert client["defaultClientScopes"] == ["lab-claims", "aud-agent-scheduler"]
+                assert client["consentRequired"] is True
             else:
                 assert client["defaultClientScopes"] == ["lab-claims"]
         for user in realm["users"]:
@@ -84,8 +88,36 @@ def test_generated_realms_have_zero_secrets_and_enforce_lab_mode_gating() -> Non
     by_cid = {c["clientId"]: c for c in default_realm["clients"]}
     assert by_cid["web-app"]["attributes"]["access.token.lifespan"] == "300"
     assert by_cid["ai-agent"]["attributes"]["access.token.lifespan"] == "300"
+    assert by_cid["agent-scheduler"]["attributes"]["access.token.lifespan"] == "300"
+    assert by_cid["agent-scheduler"]["attributes"]["client.offline.session.max.lifespan"] == "604800"
+    assert by_cid["agent-scheduler"]["attributes"]["client.offline.session.idle.timeout"] == "604800"
+    assert by_cid["agent-scheduler-api"]["bearerOnly"] is True
     assert by_cid["mcp-gateway"]["attributes"]["access.token.lifespan"] == "60"
     assert by_cid["tickets-mcp-server"]["attributes"]["access.token.lifespan"] == "60"
+
+    # Milestone D T-17b: group-based offline_access avoids KC 26.7.5 composite scope-bypass bug
+    for realm in (default_realm, test_realm):
+        assert realm["offlineSessionMaxLifespanEnabled"] is True
+        assert realm["offlineSessionMaxLifespan"] == 604800
+        assert realm["offlineSessionIdleTimeout"] == 604800
+        assert realm["groups"] == [{"name": "staff-offline", "realmRoles": ["offline_access"]}]
+        roles_by_name = {r["name"]: r for r in realm["roles"]["realm"]}
+        assert not roles_by_name["support_agent"].get("composite")
+        assert not roles_by_name["support_manager"].get("composite")
+        users_by_name = {u["username"]: u for u in realm["users"]}
+        assert "erin" in users_by_name
+        assert users_by_name["erin"]["realmRoles"] == ["support_manager"]
+        for staff in ("diana", "bob", "erin"):
+            assert users_by_name[staff]["groups"] == ["/staff-offline"]
+        for cust in ("alice", "charlie"):
+            assert "groups" not in users_by_name[cust]
+        sm_by_scope = {m["clientScope"]: m["roles"] for m in realm["scopeMappings"] if "clientScope" in m}
+        assert sm_by_scope["grants:manage"] == ["support_agent", "support_manager"]
+        assert sm_by_scope["offline_access"] == ["offline_access"]
+        sm_by_client = {m["client"]: m["roles"] for m in realm["scopeMappings"] if "client" in m}
+        assert "offline_access" in sm_by_client["agent-scheduler"]
+        for online_client in ("web-app", "ai-agent", "mcp-gateway", "tickets-mcp-server"):
+            assert "offline_access" not in sm_by_client[online_client]
 
 
 def test_generated_apisix_configs_enforce_hardening_and_profile_limits() -> None:
@@ -205,6 +237,14 @@ def test_shipping_realm_structural_parity_with_verified_spike_realm(
             if cid == "mcp-gateway" and field == "optionalClientScopes":
                 assert "aud-tickets-mcp-mutable" in (sh.get(field) or [])
                 assert [s for s in (sh.get(field) or []) if s != "aud-tickets-mcp-mutable"] == sc.get(field)
+            elif cid == "web-app" and field == "optionalClientScopes":
+                # Milestone D adds Scheduler_API_Token audience & grants:manage scope on web-app
+                assert {"aud-agent-scheduler-api", "grants:manage"}.issubset(set(sh.get(field) or []))
+                assert [
+                    s
+                    for s in (sh.get(field) or [])
+                    if s not in {"aud-agent-scheduler-api", "grants:manage"}
+                ] == sc.get(field)
             else:
                 assert sh.get(field) == sc.get(field), f"Client {cid} mismatch on {field}"
 
@@ -235,6 +275,66 @@ def test_shipping_realm_structural_parity_with_verified_spike_realm(
         assert ship_client_maps[cid] == roles
         assert "lab_admin" not in ship_client_maps[cid]
     assert ship_client_maps["lab-admin"] == {"lab_admin"}
+
+
+def test_shipping_delegation_parity_with_spike_0d_overlay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify T-17b agent-scheduler & offline settings match Spike 0D overlay (with group fix)."""
+    for env_name in (
+        "SPIKE_USER_PASSWORD",
+        "SPIKE_WEB_APP_SECRET",
+        "SPIKE_AI_AGENT_SECRET",
+        "SPIKE_MCP_GW_SECRET",
+        "SPIKE_TMCP_SECRET",
+        "SPIKE_SCHEDULER_SECRET",
+    ):
+        monkeypatch.setenv(env_name, secrets.token_urlsafe(16))
+
+    spike_cfg = load_spike_config()
+    spike_realm = apply_delegation_overlay(build_spike_realm(spike_cfg), spike_cfg)
+    ship_realm = build_realm_export(load_config(profile="test"))
+
+    assert ship_realm["offlineSessionMaxLifespanEnabled"] == spike_realm["offlineSessionMaxLifespanEnabled"]
+    assert ship_realm["offlineSessionMaxLifespan"] == spike_realm["offlineSessionMaxLifespan"]
+    assert ship_realm["offlineSessionIdleTimeout"] == spike_realm["offlineSessionIdleTimeout"]
+
+    spike_cs = {cs["name"]: cs for cs in spike_realm["clientScopes"]}
+    ship_cs = {cs["name"]: cs for cs in ship_realm["clientScopes"]}
+    for sname in ("offline_access", "aud-agent-scheduler"):
+        assert ship_cs[sname] == spike_cs[sname]
+
+    spike_sched = next(c for c in spike_realm["clients"] if c["clientId"] == "agent-scheduler")
+    ship_sched = next(c for c in ship_realm["clients"] if c["clientId"] == "agent-scheduler")
+    for field in (
+        "publicClient",
+        "standardFlowEnabled",
+        "consentRequired",
+        "directAccessGrantsEnabled",
+        "serviceAccountsEnabled",
+        "fullScopeAllowed",
+        "defaultClientScopes",
+        "optionalClientScopes",
+    ):
+        if field == "optionalClientScopes":
+            assert set(ship_sched[field]) == set(spike_sched[field]), f"agent-scheduler mismatch on {field}"
+        else:
+            assert ship_sched[field] == spike_sched[field], f"agent-scheduler mismatch on {field}"
+    assert ship_sched["redirectUris"] == ["http://localhost:3000/grants/callback"]
+    for attr in (
+        "access.token.lifespan",
+        "standard.token.exchange.enabled",
+        "pkce.code.challenge.method",
+        "client.offline.session.max.lifespan",
+        "client.offline.session.idle.timeout",
+    ):
+        assert ship_sched["attributes"][attr] == spike_sched["attributes"][attr]
+
+    # Intentional T-17b security fix: staff roles are NOT composites of offline_access
+    ship_roles = {r["name"]: r for r in ship_realm["roles"]["realm"]}
+    assert not ship_roles["support_agent"].get("composite")
+    assert not ship_roles["support_manager"].get("composite")
+    assert ship_realm["groups"] == [{"name": "staff-offline", "realmRoles": ["offline_access"]}]
 
 
 def test_default_realm_matches_test_realm_minus_lab_only_entities() -> None:

@@ -54,6 +54,18 @@ def _op_scope(scope_name: str) -> dict[str, Any]:
     }
 
 
+def _offline_scope(scope_name: str) -> dict[str, Any]:
+    return {
+        "name": scope_name,
+        "protocol": "openid-connect",
+        "attributes": {
+            "include.in.token.scope": "true",
+            "display.on.consent.screen": "true",
+        },
+        "protocolMappers": [],
+    }
+
+
 def _claims_scope(claims_scope_name: str) -> dict[str, Any]:
     return {
         "name": claims_scope_name,
@@ -135,12 +147,16 @@ def _confidential_client(
         attrs["standard.token.exchange.enableRefreshRequestedTokenType"] = "SAME_SESSION"
     if ccfg.standard_flow:
         attrs["pkce.code.challenge.method"] = "S256"
+    if ccfg.offline_session_max_lifespan_seconds is not None:
+        attrs["client.offline.session.max.lifespan"] = str(ccfg.offline_session_max_lifespan_seconds)
+    if ccfg.offline_session_idle_timeout_seconds is not None:
+        attrs["client.offline.session.idle.timeout"] = str(ccfg.offline_session_idle_timeout_seconds)
     optional_scopes = list(ccfg.optional_scopes)
     if lab_mode:
         for sc in ccfg.lab_optional_scopes:
             if sc not in optional_scopes:
                 optional_scopes.append(sc)
-    return {
+    client_doc: dict[str, Any] = {
         "clientId": cid,
         "enabled": True,
         "publicClient": False,
@@ -154,6 +170,9 @@ def _confidential_client(
         "optionalClientScopes": optional_scopes,
         "attributes": attrs,
     }
+    if ccfg.consent_required:
+        client_doc["consentRequired"] = True
+    return client_doc
 
 
 def _resource_only_client(cid: str) -> dict[str, Any]:
@@ -182,12 +201,18 @@ def build_realm_export(cfg: AppConfig) -> dict[str, Any]:
 
     client_scopes = [
         _claims_scope(cfg.oidc.claims_scope_name),
+        _offline_scope(cfg.oidc.offline_scope),
         *[_aud_scope(cid) for cid in active_clients],
         *[_op_scope(sname) for sname in active_scopes],
     ]
 
-    users = [
-        {
+    offline_eligible = set(cfg.oidc.offline_eligible_roles)
+    # Assign `offline_access` via a dedicated group instead of making staff roles composites
+    # of `offline_access`: on Keycloak 26.7.5, a composite realm role whose child is mapped by
+    # the `offline_access` clientScope bypasses clientScope->role filtering for all scopes.
+    users = []
+    for uname, ucfg in active_users.items():
+        user_doc: dict[str, Any] = {
             "id": ucfg.sub,
             "username": uname,
             "email": ucfg.email,
@@ -197,8 +222,9 @@ def build_realm_export(cfg: AppConfig) -> dict[str, Any]:
             "emailVerified": True,
             "realmRoles": [ucfg.role],
         }
-        for uname, ucfg in active_users.items()
-    ]
+        if ucfg.role in offline_eligible:
+            user_doc["groups"] = ["/staff-offline"]
+        users.append(user_doc)
 
     clients: list[dict[str, Any]] = []
     confidential_cids: list[str] = []
@@ -220,11 +246,19 @@ def build_realm_export(cfg: AppConfig) -> dict[str, Any]:
     default_role_name = f"default-roles-{cfg.oidc.realm}"
     realm_roles = [
         *[{"name": r} for r in active_roles],
+        {"name": cfg.oidc.offline_role},
         {
             "name": default_role_name,
             "composite": True,
             "composites": {"realm": ["customer"]},
         },
+    ]
+
+    groups = [
+        {
+            "name": "staff-offline",
+            "realmRoles": [cfg.oidc.offline_role],
+        }
     ]
 
     client_scope_mappings: list[dict[str, Any]] = []
@@ -242,10 +276,13 @@ def build_realm_export(cfg: AppConfig) -> dict[str, Any]:
             for role in active_scopes[sname].allowed_roles
         }
         narrowed_roles = [role for role in active_roles if role in needed_roles]
+        if cfg.oidc.offline_scope in configured_scopes:
+            narrowed_roles.append(cfg.oidc.offline_role)
         client_scope_mappings.append({"client": cid, "roles": narrowed_roles})
 
     scope_mappings = [
         *client_scope_mappings,
+        {"clientScope": cfg.oidc.offline_scope, "roles": [cfg.oidc.offline_role]},
         *[{"clientScope": sname, "roles": list(scfg.allowed_roles)} for sname, scfg in active_scopes.items()],
     ]
 
@@ -258,6 +295,9 @@ def build_realm_export(cfg: AppConfig) -> dict[str, Any]:
         "loginWithEmailAllowed": True,
         "duplicateEmailsAllowed": False,
         "accessTokenLifespan": cfg.oidc.realm_access_token_lifespan_seconds,
+        "offlineSessionMaxLifespanEnabled": True,
+        "offlineSessionMaxLifespan": cfg.oidc.offline_session_max_lifespan_seconds,
+        "offlineSessionIdleTimeout": cfg.oidc.offline_session_idle_timeout_seconds,
         "defaultRole": {"name": default_role_name},
         "smtpServer": {
             "host": cfg.services.mailpit_smtp.host,
@@ -268,6 +308,7 @@ def build_realm_export(cfg: AppConfig) -> dict[str, Any]:
             "ssl": "false",
         },
         "roles": {"realm": realm_roles},
+        "groups": groups,
         "users": users,
         "clientScopes": client_scopes,
         "clients": clients,

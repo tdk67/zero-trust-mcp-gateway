@@ -60,6 +60,12 @@ class AuditDecision(StrEnum):
     RUG_PULL_BLOCKED = "RUG_PULL_BLOCKED"
 
 
+class TriggerType(StrEnum):
+    INTERACTIVE = "interactive"
+    SCHEDULED = "scheduled"
+    RUN_NOW = "run_now"
+
+
 class AgentMode(StrEnum):
     DETERMINISTIC = "deterministic"
     ADVERSARIAL = "adversarial"
@@ -119,12 +125,64 @@ class TicketRecord(_StrictDTO):
     body: str
     status: TicketStatus
     category: TicketCategory | None = None
+    charge_amount_cents: int = Field(ge=0, default=0)
     internal_note: str | None = None
     draft_reply: str | None = None
     refund_amount_cents: int | None = None
     refunded_by_sub: str | None = None
     refunded_at: AwareDatetime | None = None
     created_at: AwareDatetime
+
+
+class CustomerTicketRecord(_StrictDTO):
+    """Customer-facing ticket projection excluding internal triage fields."""
+
+    ticket_id: str
+    owner_sub: str
+    owner_email: str
+    subject: str
+    body: str
+    status: TicketStatus
+    category: TicketCategory | None = None
+    charge_amount_cents: int = Field(ge=0, default=0)
+    refund_amount_cents: int | None = None
+    refunded_by_sub: str | None = None
+    refunded_at: AwareDatetime | None = None
+    created_at: AwareDatetime
+
+
+class IdempotencyRecord(_StrictDTO):
+    """Stored response record for HTTP Idempotency-Key replay and conflict detection."""
+
+    key: str = Field(min_length=1)
+    principal_sub: str = Field(min_length=1)
+    azp: str = Field(min_length=1)
+    request_sha256: str = Field(min_length=64, max_length=64)
+    status_code: int = Field(ge=100, le=599)
+    response_body: dict[str, Any] | None = None
+    created_at: AwareDatetime
+
+
+def project_ticket_for_principal(
+    ticket: TicketRecord, principal: VerifiedPrincipal
+) -> dict[str, Any]:
+    """Return full TicketRecord for tickets:read_all holders; strip internal fields otherwise."""
+    if "tickets:read_all" in principal.effective_permissions:
+        return ticket.model_dump(mode="json")
+    return CustomerTicketRecord(
+        ticket_id=ticket.ticket_id,
+        owner_sub=ticket.owner_sub,
+        owner_email=ticket.owner_email,
+        subject=ticket.subject,
+        body=ticket.body,
+        status=ticket.status,
+        category=ticket.category,
+        charge_amount_cents=ticket.charge_amount_cents,
+        refund_amount_cents=ticket.refund_amount_cents,
+        refunded_by_sub=ticket.refunded_by_sub,
+        refunded_at=ticket.refunded_at,
+        created_at=ticket.created_at,
+    ).model_dump(mode="json")
 
 
 class CreateTicketRequest(_StrictDTO):
@@ -170,6 +228,8 @@ class HitlAssertionClaims(_StrictDTO):
     reason_sha256: str
     iat: int
     exp: int
+    trigger_type: TriggerType = TriggerType.INTERACTIVE
+    grant_sid: str | None = None
 
 
 class ToolDescriptor(_StrictDTO):
@@ -206,6 +266,10 @@ class AuditEventRecord(_StrictDTO):
     injection_flags: list[str] = Field(default_factory=list)
     pii_redacted_count: int = Field(ge=0, default=0)
     latency_ms: int = Field(ge=0)
+    trigger_type: TriggerType = TriggerType.INTERACTIVE
+    grant_id: str | None = None
+    schedule_id: str | None = None
+    run_id: str | None = None
 
 
 class PolicyDecision(_StrictDTO):

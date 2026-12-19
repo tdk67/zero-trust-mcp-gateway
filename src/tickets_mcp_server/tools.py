@@ -191,7 +191,7 @@ def _build_base_tools(cfg: AppConfig) -> list[mcp_types.Tool]:
 
 
 _ToolHandler = Callable[
-    [dict[str, Any], VerifiedPrincipal, str, str, str | None, TicketsApiClient],
+    [dict[str, Any], VerifiedPrincipal, str, str, str | None, TicketsApiClient, str | None],
     Awaitable[tuple[int, dict[str, Any]]],
 ]
 
@@ -272,6 +272,7 @@ class TicketToolRegistry:
         correlation_id: str,
         hitl_assertion: str | None,
         api_client: TicketsApiClient | None,
+        idempotency_key: str | None = None,
     ) -> mcp_types.CallToolResult:
         if tool_name not in self._tools:
             err = {
@@ -312,6 +313,7 @@ class TicketToolRegistry:
                 correlation_id,
                 hitl_assertion,
                 api_client,
+                idempotency_key,
             )
         except ValidationError as exc:
             return _tool_result(
@@ -332,6 +334,7 @@ class TicketToolRegistry:
         correlation_id: str,
         _hitl_assertion: str | None,
         api_client: TicketsApiClient,
+        _idempotency_key: str | None,
     ) -> tuple[int, dict[str, Any]]:
         page = self._list_my_args.model_validate(arguments)
         return await api_client.list_my_tickets(
@@ -350,6 +353,7 @@ class TicketToolRegistry:
         correlation_id: str,
         _hitl_assertion: str | None,
         api_client: TicketsApiClient,
+        idempotency_key: str | None,
     ) -> tuple[int, dict[str, Any]]:
         req = CreateTicketRequest.model_validate(arguments)
         return await api_client.create_ticket(
@@ -358,6 +362,7 @@ class TicketToolRegistry:
             correlation_id=correlation_id,
             subject=req.subject,
             body=req.body,
+            idempotency_key=idempotency_key,
         )
 
     async def _handle_list_all_tickets(
@@ -368,6 +373,7 @@ class TicketToolRegistry:
         correlation_id: str,
         _hitl_assertion: str | None,
         api_client: TicketsApiClient,
+        _idempotency_key: str | None,
     ) -> tuple[int, dict[str, Any]]:
         page = self._list_all_args.model_validate(arguments)
         return await api_client.list_all_tickets(
@@ -387,6 +393,7 @@ class TicketToolRegistry:
         correlation_id: str,
         _hitl_assertion: str | None,
         api_client: TicketsApiClient,
+        idempotency_key: str | None,
     ) -> tuple[int, dict[str, Any]]:
         tid = _extract_valid_ticket_id(arguments, correlation_id)
         if isinstance(tid, tuple):
@@ -402,6 +409,7 @@ class TicketToolRegistry:
             category=triage_req.category,
             internal_note=triage_req.internal_note,
             draft_reply=triage_req.draft_reply,
+            idempotency_key=idempotency_key,
         )
 
     async def _handle_issue_refund(
@@ -412,6 +420,7 @@ class TicketToolRegistry:
         correlation_id: str,
         hitl_assertion: str | None,
         api_client: TicketsApiClient,
+        idempotency_key: str | None,
     ) -> tuple[int, dict[str, Any]]:
         tid = _extract_valid_ticket_id(arguments, correlation_id)
         if isinstance(tid, tuple):
@@ -427,6 +436,7 @@ class TicketToolRegistry:
             amount_cents=refund_req.amount_cents,
             reason=refund_req.reason,
             hitl_assertion=hitl_assertion,
+            idempotency_key=idempotency_key,
         )
 
     async def _handle_delete_ticket(
@@ -437,6 +447,7 @@ class TicketToolRegistry:
         correlation_id: str,
         _hitl_assertion: str | None,
         api_client: TicketsApiClient,
+        idempotency_key: str | None,
     ) -> tuple[int, dict[str, Any]]:
         extra = set(arguments.keys()) - {"ticket_id"}
         if extra:
@@ -453,6 +464,7 @@ class TicketToolRegistry:
             subject_token=subject_token,
             correlation_id=correlation_id,
             ticket_id=tid,
+            idempotency_key=idempotency_key,
         )
 
 

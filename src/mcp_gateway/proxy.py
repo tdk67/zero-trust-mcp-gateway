@@ -20,6 +20,7 @@ from src.mcp_gateway.response_pipeline import (
 from src.mcp_gateway.rules.tool_pin import ToolPinRule
 from src.mcp_gateway.upstream_client import (
     HttpMcpUpstreamClient,
+    extract_safe_mcp_meta,
     parse_namespaced_tool,
     require_token_summary_from_jwt,
 )
@@ -52,6 +53,7 @@ from src.shared.schemas import (
     RequestedTokenType,
     TokenSummary,
     ToolDescriptor,
+    TriggerType,
     VerifiedPrincipal,
 )
 from src.shared.token_cache import TokenExchangeCache
@@ -65,6 +67,7 @@ __all__ = ["HttpMcpUpstreamClient", "McpGatewayProxy", "parse_namespaced_tool"]
 _DECISION_ERRORS: dict[int, type[ServiceError]] = {
     401: AuthError,
     429: RateLimitExceededError,
+    503: DependencyUnavailable,
 }
 
 class McpGatewayProxy:
@@ -202,6 +205,10 @@ class McpGatewayProxy:
         token_summary_override: TokenSummary | None = None,
         injection_flags: Sequence[str] = (),
         pii_redacted_count: int = 0,
+        trigger_type: TriggerType = TriggerType.INTERACTIVE,
+        grant_id: str | None = None,
+        schedule_id: str | None = None,
+        run_id: str | None = None,
     ) -> None:
         audit, resolved_key, epoch = (
             (self._audit, hmac_key, lab_run_id)
@@ -228,6 +235,10 @@ class McpGatewayProxy:
             principal=principal,
             injection_flags=injection_flags,
             pii_redacted_count=pii_redacted_count,
+            trigger_type=trigger_type,
+            grant_id=grant_id,
+            schedule_id=schedule_id,
+            run_id=run_id,
         )
         if token_summary_override is not None:
             event = event.model_copy(update={"token_summary": token_summary_override})
@@ -500,8 +511,22 @@ class McpGatewayProxy:
         correlation_id: str,
         server_id: str | None = None,
         server_access_verified: bool = False,
+        meta: dict[str, Any] | None = None,
     ) -> mcp_types.CallToolResult:
         started = time.monotonic_ns()
+        safe_meta = extract_safe_mcp_meta(meta)
+        raw_trigger = safe_meta.get("trigger_type")
+        if principal.azp == "agent-scheduler":
+            trigger_type = (
+                TriggerType(raw_trigger)
+                if raw_trigger in (TriggerType.SCHEDULED.value, TriggerType.RUN_NOW.value)
+                else TriggerType.SCHEDULED
+            )
+        else:
+            trigger_type = TriggerType.INTERACTIVE
+        grant_id = safe_meta.get("grant_id")
+        schedule_id = safe_meta.get("schedule_id")
+        run_id = safe_meta.get("run_id")
         epoch = await self.sync_lab_epoch()
         _, pre_hmac_key, resolved_epoch = await self._require_audit_ready(lab_run_id=epoch)
         try:
@@ -520,6 +545,10 @@ class McpGatewayProxy:
                 started_ns=started,
                 lab_run_id=resolved_epoch,
                 hmac_key=pre_hmac_key,
+                trigger_type=trigger_type,
+                grant_id=grant_id,
+                schedule_id=schedule_id,
+                run_id=run_id,
             )
             raise
         namespaced_name = f"{target_server}.{bare_tool}"
@@ -565,6 +594,11 @@ class McpGatewayProxy:
                 arguments=dict(arguments),
                 principal=principal,
                 descriptor=descriptor,
+                metadata={
+                    "bearer_token": subject_token,
+                    "mcp_meta": safe_meta,
+                    "trigger_type": trigger_type.value,
+                },
             )
             decision = await self._policy.evaluate_request(ctx)
             if not decision.allowed:
@@ -579,6 +613,10 @@ class McpGatewayProxy:
                     started_ns=started,
                     lab_run_id=resolved_epoch,
                     hmac_key=pre_hmac_key,
+                    trigger_type=trigger_type,
+                    grant_id=grant_id,
+                    schedule_id=schedule_id,
+                    run_id=run_id,
                 )
                 if decision.http_status is not None:
                     self._raise_http_decision(
@@ -621,6 +659,10 @@ class McpGatewayProxy:
                 started_ns=started,
                 lab_run_id=resolved_epoch,
                 hmac_key=pre_hmac_key,
+                trigger_type=trigger_type,
+                grant_id=grant_id,
+                schedule_id=schedule_id,
+                run_id=run_id,
             )
             return mcp_types.CallToolResult(
                 content=[mcp_types.TextContent(type="text", text=json.dumps(err_payload))],
@@ -650,6 +692,10 @@ class McpGatewayProxy:
                 token_summary_override=token_summary_override,
                 injection_flags=injection_flags,
                 pii_redacted_count=pii_redacted_count,
+                trigger_type=trigger_type,
+                grant_id=grant_id,
+                schedule_id=schedule_id,
+                run_id=run_id,
             )
 
         def _scan_call_response(res: dict[str, Any]) -> Awaitable[Any]:
@@ -690,6 +736,8 @@ class McpGatewayProxy:
                 record_audit=_audit_call,
                 scan_response=_scan_call_response,
                 on_http_denial=self._raise_http_decision,
+                meta=safe_meta or None,
+                trigger_type=trigger_type,
             )
         else:
             raw_result = await execute_standard_tool_call(
@@ -708,5 +756,6 @@ class McpGatewayProxy:
                 scan_response=_scan_call_response,
                 record_audit=_audit_call,
                 on_http_denial=self._raise_http_decision,
+                meta=safe_meta or None,
             )
         return build_mcp_call_result(raw_result)

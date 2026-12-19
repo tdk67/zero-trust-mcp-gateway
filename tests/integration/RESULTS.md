@@ -2,7 +2,7 @@
 
 **Recorded:** 2026-12-11 (post-`review_07` hardening)
 **Environment:** Windows 11 + WSL2 (`Ubuntu-24.04`, Docker Engine `29.1.4`, Docker Compose `v5.0.1`)
-**Stack Images:** `ztmcp-python:local` (shared runtime), `ztmcp-python-tester:local` (tester), `quay.io/keycloak/keycloak:26.2.5` (`--optimized`), `apache/apisix:3.11.0-debian`, `ghcr.io/openbao/openbao:2.1.0`, `postgres:16-alpine` (`tmpfs`), `axllent/mailpit:v1.21.8`, `traefik/whoami:v1.10` (`compose.conformance.yml` stub for `tickets-api` prior to `T-04`)
+**Stack Images:** `ztmcp-python:local` (shared runtime), `ztmcp-python-tester:local` (tester), `quay.io/keycloak/keycloak:26.7.5` (`--optimized`, upgraded from `26.2.5` in `T-17a`), `apache/apisix:3.11.0-debian`, `ghcr.io/openbao/openbao:2.1.0`, `postgres:16-alpine` (`tmpfs`), `axllent/mailpit:v1.21.8`, `traefik/whoami:v1.10` (`compose.conformance.yml` stub for `tickets-api` prior to `T-04`)
 
 ## Commands Executed
 
@@ -150,3 +150,32 @@ docker compose -f docker-compose.yml -f docker-compose.test.yml down -v
 | Full Live Integration Suite (`tests/integration/ -v`) | **37 passed, 1 skipped** (`CONFORMANCE_WHOAMI_STUB` skipped against real `tickets-api`) | `49.70s` (zero regressions across Milestone A + Milestone B) |
 | Static hygiene (`ruff check`, `secret_scan.py`, `generate_infra.py --check`, `pin_tools.py --check`) | **Passed (`0` findings)** | `5` infra files + `12` tool pins up to date |
 | Runtime `assert` statements in `src/` | **0** | `Select-String '^\s*assert\b'` over `src/` |
+
+---
+
+## Task `T-17a` — Keycloak `26.7.5` Upgrade Integration Run
+
+**Recorded:** 2026-12-18
+**Environment:** Windows 11 + WSL2 (`Ubuntu-24.04`, Docker Engine `29.1.4`), full `test`-profile Compose stack (`docker-compose.yml` + `docker-compose.test.yml`) with `infra/docker/Dockerfile.keycloak` pinned to `quay.io/keycloak/keycloak:26.7.5`
+
+### Commands Executed
+
+```bash
+wsl -d Ubuntu-24.04 -- docker compose build keycloak
+wsl -d Ubuntu-24.04 -- docker compose -f docker-compose.yml -f docker-compose.test.yml up -d --build --wait
+wsl -d Ubuntu-24.04 -- docker compose -f docker-compose.yml -f docker-compose.test.yml run --rm --no-deps tester uv run pytest tests/integration/ -v
+wsl -d Ubuntu-24.04 -- docker compose -f docker-compose.yml -f docker-compose.test.yml down -v
+```
+
+### Summary
+
+| Check | Result | Timing / Evidence |
+|---|---|---|
+| Keycloak `26.7.5` image build (`Dockerfile.keycloak`) | **Passed** | `zerotrustmcpgateway-keycloak:latest` built cleanly in `26s` |
+| Full-stack build & cold boot (`up -d --build --wait`) | **Passed (`<= 120s` `NFR-3` budget)** | **`1m47s` (`107s`)** across all Compose services + healthchecks |
+| Full Live Integration Suite (`tests/integration/ -v`, 38 items) | **21 passed, 16 failed, 1 skipped** (`CONFORMANCE_WHOAMI_STUB`) | `38.21s` — **all** `test_realm_conformance.py` (incl. `test_shipping_role_gated_scope_omission`), `test_shared_adapters_contract.py`, `test_migrations_and_audit.py`, `test_at5_gateway_governance.py`, and `test_at_4_2/4_4/4_5` passed |
+
+### Failure Breakdown
+
+- **14 / 16 failures (pre-existing Milestone C mismatch, unrelated to Keycloak `26.7.5`):** `web-bff` `/auth/callback` returns `303 See Other`, while `tests/integration/conftest.py:228` and `tests/integration/test_walking_skeleton.py:48` still assert `== 200` (`test_at_1_1..1_3`, `test_at_2_3`, `test_at_3_1..3_4`, `test_at_4_1/4_3/4_6`, `test_t_auth_1`, `test_t_crud_1`, `test_t_disc_1`, `test_alice_4hop_walking_skeleton_via_web_bff`).
+- **2 / 16 failures (Keycloak `26.7.5` self-registration change):** `test_pkce_login_and_mailpit_self_registration_smoke` and `test_t_auth_2_mailpit_self_reg_and_unverified_token_403` fail after email verification because `26.7.5` sets `requiredActions=['UPDATE_PASSWORD']` and rejects the initial password on subsequent login (`Invalid username or password.`). See `tests/spikes/RESULTS.md` for full diagnostics.

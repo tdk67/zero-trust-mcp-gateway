@@ -108,7 +108,7 @@ def test_postgres_init_sql_enforces_isolation_and_append_only_audit() -> None:
     sql = sql_path.read_text(encoding="utf-8")
 
     assert "REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;" in sql
-    for db in ("keycloak", "tickets", "gateway", "audit"):
+    for db in ("keycloak", "tickets", "gateway", "audit", "scheduler"):
         assert f"CREATE DATABASE {db};" in sql
         assert f"REVOKE ALL ON DATABASE {db} FROM PUBLIC;" in sql
 
@@ -116,21 +116,27 @@ def test_postgres_init_sql_enforces_isolation_and_append_only_audit() -> None:
         "tickets_owner",
         "gateway_owner",
         "audit_owner",
+        "scheduler_owner",
         "tickets_app",
         "gateway_app",
         "audit_writer",
         "audit_reader",
+        "scheduler_app",
     ):
         assert f"CREATE ROLE {role} NOLOGIN;" in sql
 
-    for owner in ("tickets_owner", "gateway_owner", "audit_owner"):
+    for owner in ("tickets_owner", "gateway_owner", "audit_owner", "scheduler_owner"):
         assert f"GRANT {owner} TO postgres;" not in sql
 
     table_grants = _parse_table_grants(sql)
     assert table_grants["tickets_app"] == {"SELECT", "INSERT", "UPDATE", "DELETE"}
     assert table_grants["gateway_app"] == {"SELECT", "INSERT", "UPDATE", "DELETE"}
+    assert table_grants["scheduler_app"] == {"SELECT", "INSERT", "UPDATE", "DELETE"}
     assert table_grants["audit_writer"] == {"INSERT"}
     assert table_grants["audit_reader"] == {"SELECT"}
+    assert "CREATE SCHEMA scheduler AUTHORIZATION scheduler_owner;" in sql
+    assert "CREATE SCHEMA dbos AUTHORIZATION scheduler_owner;" in sql
+    assert "GRANT USAGE ON SCHEMA scheduler, dbos TO scheduler_app;" in sql
     assert "GRANT USAGE ON SEQUENCES TO audit_writer;" in sql
     assert "GRANT USAGE, SELECT ON SEQUENCES TO audit_writer;" not in sql
 
@@ -160,6 +166,13 @@ def test_openbao_core_provisioning_default_and_idempotency() -> None:
         "exportable": False,
         "allow_plaintext_backup": False,
     }
+    # Delegation grant Transit key is non-exportable AES-256-GCM96
+    deleg_transit = fake.store["transit/keys/delegation-grant"]
+    assert deleg_transit == {
+        "type": "aes256-gcm96",
+        "exportable": False,
+        "allow_plaintext_backup": False,
+    }
 
     # Audit HMAC key created
     hmac_doc = fake.store["secret/data/audit/hmac-key"]
@@ -172,14 +185,16 @@ def test_openbao_core_provisioning_default_and_idempotency() -> None:
     assert len(fake.auth_calls) == 1
     assert fake.store["secret/data/audit/hmac-key"]["data"]["key_hex"] == hmac_hex
 
-    # 3 isolated DB connections (L-2: bootstrap_user and sslmode from config.json)
+    # 4 isolated DB connections (L-2: bootstrap_user and sslmode from config.json)
     tickets_conn = fake.store["database/config/tickets-db"]
     gateway_conn = fake.store["database/config/gateway-db"]
     audit_conn = fake.store["database/config/audit-db"]
+    scheduler_conn = fake.store["database/config/scheduler-db"]
     assert tickets_conn["username"] == cfg.services.postgres.bootstrap_user
     assert f"?sslmode={cfg.services.postgres.sslmode}" in tickets_conn["connection_url"]
     assert tickets_conn["allowed_roles"] == ["tickets-api-role"]
     assert gateway_conn["allowed_roles"] == ["gateway-role"]
+    assert scheduler_conn["allowed_roles"] == ["scheduler-role"]
     assert audit_conn["allowed_roles"] == [
         "audit-writer-gateway-role",
         "audit-writer-tickets-role",
@@ -187,13 +202,14 @@ def test_openbao_core_provisioning_default_and_idempotency() -> None:
     ]
     assert tickets_conn["plugin_name"] == "postgresql-database-plugin"
 
-    # 5 dynamic PG roles with <=300s TTLs & pg_terminate_backend revocation
+    # 6 dynamic PG roles with <=300s TTLs & pg_terminate_backend revocation
     expected_pg_roles = {
         "tickets-api-role": ("tickets-db", "tickets_app"),
         "gateway-role": ("gateway-db", "gateway_app"),
         "audit-writer-gateway-role": ("audit-db", "audit_writer"),
         "audit-writer-tickets-role": ("audit-db", "audit_writer"),
         "audit-reader-inspector-role": ("audit-db", "audit_reader"),
+        "scheduler-role": ("scheduler-db", "scheduler_app"),
     }
     for rname, (db_name, pg_group) in expected_pg_roles.items():
         r = fake.store[f"database/roles/{rname}"]
@@ -206,11 +222,12 @@ def test_openbao_core_provisioning_default_and_idempotency() -> None:
         assert f"REVOKE {pg_group}" in rev_sql
         assert 'DROP ROLE IF EXISTS "{{name}}"' in rev_sql
 
-    # Exactly 5 periodic-token AppRoles in default profile (no tester-role, no token_max_ttl)
+    # Exactly 6 periodic-token AppRoles in default profile (no tester-role, no token_max_ttl)
     approles = {k for k in fake.store if k.startswith("auth/approle/role/")}
     assert approles == {
         "auth/approle/role/web-bff-role",
         "auth/approle/role/ai-agent-role",
+        "auth/approle/role/scheduler-role",
         "auth/approle/role/mcp-gateway-role",
         "auth/approle/role/tickets-mcp-role",
         "auth/approle/role/tickets-api-role",
@@ -234,6 +251,16 @@ def test_openbao_core_provisioning_default_and_idempotency() -> None:
     assert "secret/data/keycloak/clients/ai-agent" in agent_pol
     assert "database/" not in agent_pol
     assert "transit/" not in agent_pol
+
+    sched_pol = fake.store["sys/policies/acl/scheduler-policy"]["policy"]
+    assert "secret/data/keycloak/clients/agent-scheduler" in sched_pol
+    assert "database/creds/scheduler-role" in sched_pol
+    assert "transit/encrypt/delegation-grant" in sched_pol
+    assert "transit/decrypt/delegation-grant" in sched_pol
+    assert "hitl-assertion" not in sched_pol
+    assert "audit/hmac-key" not in sched_pol
+    for other_pol_name in ("web-bff-policy", "ai-agent-policy", "mcp-gateway-policy", "tickets-mcp-policy", "tickets-api-policy"):
+        assert "delegation-grant" not in fake.store[f"sys/policies/acl/{other_pol_name}"]["policy"]
 
     tmcp_pol = fake.store["sys/policies/acl/tickets-mcp-policy"]["policy"]
     assert "secret/data/keycloak/clients/tickets-mcp-server" in tmcp_pol
@@ -297,6 +324,7 @@ def test_openbao_core_provisioning_test_profile_adds_tester_role() -> None:
     assert "auth/token/revoke-accessor" in tester_pol
     assert "transit/keys/hitl-assertion" in tester_pol
     assert "transit/sign/hitl-assertion" in tester_pol
+    assert "delegation-grant" not in tester_pol
 
 
 def test_transit_key_type_mismatch_and_malformed_shapes_raise_value_error() -> None:

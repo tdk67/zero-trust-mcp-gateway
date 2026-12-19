@@ -25,6 +25,7 @@ from src.web_bff.api_routes import build_api_router
 from src.web_bff.auth_routes import build_auth_router
 from src.web_bff.auth_service import BffAuthService
 from src.web_bff.gateway_routes import build_gateway_router
+from src.web_bff.scheduler_routes import build_scheduler_router
 from src.web_bff.security import install_browser_security
 from src.web_bff.session_store import InMemorySessionStore
 
@@ -162,6 +163,11 @@ def create_app(
     )
     app.include_router(
         build_gateway_router(
+            cfg=resolved_cfg, sessions=state.session_store, auth=auth, get_http=_get_http
+        )
+    )
+    app.include_router(
+        build_scheduler_router(
             cfg=resolved_cfg, sessions=state.session_store, auth=auth, get_http=_get_http
         )
     )

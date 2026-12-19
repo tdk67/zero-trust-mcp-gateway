@@ -33,6 +33,8 @@ class SessionRecord:
     refresh_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Decoded (never raw) token claims and tool list from the latest chat, for the Inspector.
     last_agent_turn: dict[str, Any] | None = None
+    # Single-use OAuth states for pending delegation grant consents bound to this session.
+    pending_grant_states: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True, slots=True)

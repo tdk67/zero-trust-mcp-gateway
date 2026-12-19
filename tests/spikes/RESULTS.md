@@ -85,3 +85,60 @@ docker compose --env-file .env -f tests/spikes/compose.spike.yml down -v
 | E6 | Same workflow ID started twice | Executes once (1 step attempt) |
 
 **Result:** 5/5 (E4 3/3 repeated).
+
+---
+
+# Task `T-17a` — Keycloak `26.7.5` Upgrade Re-Run (Spikes 0A, 0B, 0D) & `SAME_SESSION` Decision
+
+**Recorded:** 2026-12-18 · **Environment:** Windows 11 + WSL2 (`Ubuntu-24.04`, Docker Engine `29.1.4`)
+**Pinned Spike Image (`tests/spikes/compose.spike.yml`):** `quay.io/keycloak/keycloak:26.7.5` (`start-dev --import-realm`)
+**Other images:** `apache/apisix:3.11.0-debian`, `axllent/mailpit:v1.21.8`, `traefik/whoami:v1.10`, `postgres:16-alpine`, `ghcr.io/openbao/openbao:2.1.0`
+
+## Commands Executed
+
+```bash
+uv run python tests/spikes/render_spike_configs.py
+wsl -d Ubuntu-24.04 -- docker compose --env-file .env -f tests/spikes/compose.spike.yml up -d --wait
+uv run --group spike pytest tests/spikes/test_spike_0a_keycloak.py tests/spikes/test_spike_0b_apisix.py tests/spikes/test_spike_0d_offline_delegation.py -m spike -v -s
+uv run --group spike pytest tests/spikes/test_spike_0b_apisix.py::test_rate_limit_isolated_by_sub_and_azp -m spike -v -s
+uv run --group spike pytest tests/spikes/test_spike_0a_keycloak.py::test_mailpit_self_registration_and_verification -m spike -v -s
+wsl -d Ubuntu-24.04 -- docker compose --env-file .env -f tests/spikes/compose.spike.yml down -v
+```
+
+> Note: On first `start-dev`, Keycloak `26.7.5` Quarkus augmentation + import took `~134s`, just past the `24 × 5s = 120s` healthcheck retry window; a second `up -d --wait` immediately reported all services healthy.
+
+## Combined Run Summary
+
+| Suite | Result | Key Metrics / Observations |
+|---|---|---|
+| **Spike 0A** (`test_spike_0a_keycloak.py`) | **5 passed, 2 failed** | `REFRESH_TOKEN_TYPE` exchange latency (`100` calls): `p50=72.3ms, p95=99.6ms` (`< 150ms`). Failures documented below (both are genuine `26.7.5` findings, not flakes). |
+| **Spike 0B** (`test_spike_0b_apisix.py`) | **4 passed, 1 failed** (5/5 on isolated re-run) | Overhead (`100` samples): `direct p50=4.3ms p95=9.6ms \| APISIX p50=7.7ms p95=14.8ms \| overhead_p95=5.2ms` (`< 50ms`). `test_rate_limit_isolated_by_sub_and_azp` hit `401` on `kc_admin.create_ephemeral_user` (admin token expiry during the 11-min run) and **passed in `30.72s`** on isolated re-run. |
+| **Spike 0D** (`test_spike_0d_offline_delegation.py`) | **8 passed, 0 failed** | All D1–D8 pass on `26.7.5`. D3 full 4-hop chain keeps identical `sid` (`eMdyChycYcUI5OGtSPY3T8Vz`) across `agent-scheduler` → `mcp-gateway` → `tickets-mcp-server` → `tickets-api`. D8 latency (`127.0.0.1`): `p50=120.2ms, p95=130.6ms`. |
+
+## `SAME_SESSION` Decision (Interactive 4-Hop Chain on `26.7.5`)
+
+**Evidence (Bob, plain access-token exchanges, NO `requested_token_type=refresh_token`):**
+- `0.User_Token`: `sid=t2wNBcLwzH7azyIqxFCYyj8U`, `azp=web-app`, `aud=web-app`
+- `1d.Agent_Handoff`: `sid=t2wNBcLwzH7azyIqxFCYyj8U`, `azp=web-app`, `aud=ai-agent`, `jti_prefix=onrtte`
+- `2.Token_A`: `sid=t2wNBcLwzH7azyIqxFCYyj8U`, `azp=ai-agent`, `aud=mcp-gateway`, `jti_prefix=ntrtte`
+- `3.Token_G`: `sid=t2wNBcLwzH7azyIqxFCYyj8U`, `azp=mcp-gateway`, `aud=tickets-mcp-server`, `jti_prefix=ntrtte`
+- `4.Token_B`: `sid=t2wNBcLwzH7azyIqxFCYyj8U`, `azp=tickets-mcp-server`, `aud=tickets-api`, `jti_prefix=ntrtte`
+- `ALL SIDs EQUAL?: True`
+
+**Decision:** On Keycloak `26.7.5`, plain access-token exchanges preserve `sid` across the entire 4-hop interactive chain without needing `REFRESH_TOKEN_TYPE` (`SAME_SESSION`) hops. Production code in `src/` is **unchanged** in `T-17a`; dropping `REFRESH_TOKEN_TYPE` from the interactive chain is now verified safe as a follow-up simplification.
+
+## Two Genuine `26.7.5` Regressions / Blockers Discovered (for `T-17b`)
+
+1. **CRITICAL — `offline_access` realm role bypasses `clientScope -> role` filtering on `26.7.5`:**
+   - `test_support_agent_cannot_upscope_refund_downstream` failed: Diana (`support_agent`) received `{'tickets:read_all', 'tickets:refund'}` on Hop 2 (expected `{'tickets:read_all'}`).
+   - Diagnostic proof (live `clientScope` check confirmed `tickets:refund`, `tickets:delete`, `hitl:decide` map ONLY to `support_manager`):
+     - `ephem customer` (roles: `['customer']`): 1-hop `web-app -> tickets-api` → `tickets:read_own`
+     - `ephem customer` **+ `offline_access` role** (roles: `['offline_access', 'customer']`): 1-hop `web-app -> tickets-api` → `tickets:read_own tickets:refund tickets:delete tickets:read_all hitl:decide`
+     - `ephem support_agent` / `diana` (roles: `['support_agent', 'offline_access']` via `apply_delegation_overlay`): 1-hop `web-app -> tickets-api` → all 5 scopes; Hop 2 → `tickets:refund tickets:read_all`
+     - On the **shipping realm** (no `offline_access` overlay yet), `test_shipping_role_gated_scope_omission` **PASSED**.
+   - **Follow-up (`T-17b`):** Do not add `offline_access` as a composite of `support_agent`/`support_manager` in the shipping realm until this Keycloak `26.7.5` scope-filtering interaction is resolved or mitigated.
+
+2. **Self-registration flow change (`UPDATE_PASSWORD` required action after email verification):**
+   - `test_mailpit_self_registration_and_verification` failed on `26.7.5` (and re-run confirmed): after clicking the Mailpit `action-token` link, Keycloak `26.7.5` redirects to `required-action?execution=UPDATE_PASSWORD` with `user.emailVerified=True, requiredActions=['UPDATE_PASSWORD']`, and subsequent PKCE login returns `200 Invalid username or password.`.
+   - Same failure reproduced on the shipping realm in `tests/integration/test_harness_smoke.py::test_pkce_login_and_mailpit_self_registration_smoke` and `tests/integration/test_auth_and_crud.py::test_t_auth_2_mailpit_self_reg_and_unverified_token_403`.
+   - **Follow-up (`T-17b`):** Inspect the `26.7.5` registration flow / `verify-email` required-action handling and fix either the realm registration flow or the action-token verification flow.

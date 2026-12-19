@@ -8,6 +8,7 @@ from typing import Any, Protocol, runtime_checkable
 from src.shared.audit_client import build_token_summary
 from src.shared.config import AppConfig, ConfidentialOidcClientConfig
 from src.shared.errors import BadRequestError
+from src.shared.orchestration import normalize_tool_result
 from src.shared.ports import ClockPort, IdentityProviderPort, LLMPort
 from src.shared.schemas import (
     AgentMode,
@@ -120,11 +121,13 @@ class AgentOrchestrator:
         async def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             return await self._mcp.call_tool(token_a, correlation_id, name, arguments)
 
-        turn_out = await adapter.run_turn(
-            prompt=prompt,
-            principal_roles=sorted(token_a_principal.roles),
-            tools=tools,
-            call_tool=_call_tool,
+        turn_out = normalize_tool_result(
+            await adapter.run_turn(
+                prompt=prompt,
+                principal_roles=sorted(token_a_principal.roles),
+                tools=tools,
+                call_tool=_call_tool,
+            )
         )
         return {
             "reply": turn_out.get("reply", ""),

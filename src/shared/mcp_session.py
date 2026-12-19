@@ -132,6 +132,8 @@ class StreamableHttpMcpClient:
         tool_name: str,
         arguments: dict[str, Any],
         headers: dict[str, str],
+        *,
+        meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         token = _REQUEST_HEADERS.set(dict(headers))
         try:
@@ -140,7 +142,11 @@ class StreamableHttpMcpClient:
             ) as (read_stream, write_stream):
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
-                    res = await session.call_tool(tool_name, arguments=arguments)
+                    res = await session.call_tool(
+                        tool_name,
+                        arguments=arguments,
+                        meta=meta,  # type: ignore[arg-type]
+                    )
                     content_items = [
                         item.model_dump(by_alias=True, exclude_none=True)
                         for item in res.content

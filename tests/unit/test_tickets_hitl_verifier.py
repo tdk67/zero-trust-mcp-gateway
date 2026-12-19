@@ -27,6 +27,7 @@ from src.shared.errors import (
     ForbiddenError,
     NotFoundError,
     TokenInvalid,
+    UnprocessableEntityError,
 )
 from src.shared.openbao_transport import b64url_encode
 from src.shared.schemas import (
@@ -35,6 +36,7 @@ from src.shared.schemas import (
     DbLease,
     ExchangedToken,
     HitlAssertionClaims,
+    IdempotencyRecord,
     RequestedTokenType,
     TicketCategory,
     TicketRecord,
@@ -143,6 +145,7 @@ class _InMemoryTicketRepo:
             t.ticket_id: t for t in build_seed_tickets(cfg)
         }
         self.consumed_jtis: set[str] = set()
+        self.idempotency: dict[tuple[str, str, str], IdempotencyRecord] = {}
 
     async def list_by_owner(
         self, owner_sub: str, *, limit: int | None = None, offset: int = 0
@@ -176,6 +179,15 @@ class _InMemoryTicketRepo:
             raise NotFoundError("Not found", code="TICKET_NOT_FOUND")
         if cur.status == TicketStatus.REFUNDED:
             raise ConflictError("Already refunded", code="ALREADY_REFUNDED")
+        if amount_cents > cur.charge_amount_cents:
+            raise UnprocessableEntityError(
+                "Refund exceeds charge",
+                code="REFUND_EXCEEDS_CHARGE",
+                details={
+                    "amount_cents": amount_cents,
+                    "charge_amount_cents": cur.charge_amount_cents,
+                },
+            )
         upd = cur.model_copy(
             update={
                 "status": TicketStatus.REFUNDED,
@@ -186,6 +198,25 @@ class _InMemoryTicketRepo:
         )
         self.tickets[ticket_id] = upd
         return upd
+
+    async def get_idempotency_record(
+        self,
+        *,
+        key: str,
+        principal_sub: str,
+        azp: str,
+        now: datetime,
+        retention_seconds: int,
+    ) -> IdempotencyRecord | None:
+        rec = self.idempotency.get((key, principal_sub, azp))
+        if rec is None:
+            return None
+        if rec.created_at < now - timedelta(seconds=retention_seconds):
+            return None
+        return rec
+
+    async def store_idempotency_record(self, record: IdempotencyRecord) -> None:
+        self.idempotency[(record.key, record.principal_sub, record.azp)] = record
 
     async def refund_with_assertion(
         self, ticket_id: str, amount_cents: int, refunded_by_sub: str, now: datetime, consumed_jti: str
@@ -200,6 +231,7 @@ class _InMemoryTicketRepo:
         return self.tickets.pop(ticket_id, None) is not None
 
     async def reset_fixtures(self) -> None:
+        self.idempotency.clear()
         self.consumed_jtis.clear()
 
 
@@ -276,7 +308,11 @@ def test_tickets_api_verifies_hitl_jws_claims_expiry_and_audits_all_branches() -
         # 1. Untrusted azp -> 403 PRIVILEGE_CEILING_DENIED + UNTRUSTED_REFUND_AZP audit
         r_azp = client.post(
             "/api/v1/tickets/T-002/refund",
-            headers={"Authorization": "Bearer agent-tok", "X-Correlation-Id": "corr-azp"},
+            headers={
+                "Authorization": "Bearer agent-tok",
+                "X-Correlation-Id": "corr-azp",
+                "Idempotency-Key": "k-azp",
+            },
             json=body,
         )
         assert r_azp.status_code == 403
@@ -289,7 +325,11 @@ def test_tickets_api_verifies_hitl_jws_claims_expiry_and_audits_all_branches() -
         # 2. Missing X-HITL-Assertion -> 403 HITL_ASSERTION_REQUIRED + audit
         r_missing = client.post(
             "/api/v1/tickets/T-002/refund",
-            headers={"Authorization": "Bearer tmcp-tok", "X-Correlation-Id": "corr-missing"},
+            headers={
+                "Authorization": "Bearer tmcp-tok",
+                "X-Correlation-Id": "corr-missing",
+                "Idempotency-Key": "k-missing",
+            },
             json=body,
         )
         assert r_missing.status_code == 403
@@ -310,7 +350,12 @@ def test_tickets_api_verifies_hitl_jws_claims_expiry_and_audits_all_branches() -
         for cid, bad_jws, expected_reason in bad_jws_cases:
             r_bad = client.post(
                 "/api/v1/tickets/T-002/refund",
-                headers={"Authorization": "Bearer tmcp-tok", "X-HITL-Assertion": bad_jws, "X-Correlation-Id": cid},
+                headers={
+                    "Authorization": "Bearer tmcp-tok",
+                    "X-HITL-Assertion": bad_jws,
+                    "X-Correlation-Id": cid,
+                    "Idempotency-Key": f"k-{cid}",
+                },
                 json=body,
             )
             assert r_bad.status_code == 403
@@ -331,7 +376,12 @@ def test_tickets_api_verifies_hitl_jws_claims_expiry_and_audits_all_branches() -
             cid = f"corr-mis-{idx}"
             r_mis = client.post(
                 "/api/v1/tickets/T-002/refund",
-                headers={"Authorization": "Bearer tmcp-tok", "X-HITL-Assertion": bad_claims, "X-Correlation-Id": cid},
+                headers={
+                    "Authorization": "Bearer tmcp-tok",
+                    "X-HITL-Assertion": bad_claims,
+                    "X-Correlation-Id": cid,
+                    "Idempotency-Key": f"k-{cid}",
+                },
                 json=body,
             )
             assert r_mis.status_code == 403
@@ -346,7 +396,12 @@ def test_tickets_api_verifies_hitl_jws_claims_expiry_and_audits_all_branches() -
         clock.advance(15.0)
         r_exp = client.post(
             "/api/v1/tickets/T-002/refund",
-            headers={"Authorization": "Bearer tmcp-tok", "X-HITL-Assertion": exp_jws, "X-Correlation-Id": "corr-exp"},
+            headers={
+                "Authorization": "Bearer tmcp-tok",
+                "X-HITL-Assertion": exp_jws,
+                "X-Correlation-Id": "corr-exp",
+                "Idempotency-Key": "k-exp",
+            },
             json=body,
         )
         assert r_exp.status_code == 403
@@ -361,7 +416,11 @@ def test_tickets_api_verifies_hitl_jws_claims_expiry_and_audits_all_branches() -
         hmac_fails["fail"] = True
         r_aud_fail = client.post(
             "/api/v1/tickets/T-002/refund",
-            headers={"Authorization": "Bearer tmcp-tok", "X-HITL-Assertion": valid_jws},
+            headers={
+                "Authorization": "Bearer tmcp-tok",
+                "X-HITL-Assertion": valid_jws,
+                "Idempotency-Key": "k-aud-fail",
+            },
             json=body,
         )
         assert r_aud_fail.status_code == 503
@@ -373,7 +432,12 @@ def test_tickets_api_verifies_hitl_jws_claims_expiry_and_audits_all_branches() -
         # 7. Valid ES256 assertion refunds T-002, consumes jti, and logs ALLOW / STEP_UP_REFUND_OK
         r_ok = client.post(
             "/api/v1/tickets/T-002/refund",
-            headers={"Authorization": "Bearer tmcp-tok", "X-HITL-Assertion": valid_jws, "X-Correlation-Id": "corr-ok"},
+            headers={
+                "Authorization": "Bearer tmcp-tok",
+                "X-HITL-Assertion": valid_jws,
+                "X-Correlation-Id": "corr-ok",
+                "Idempotency-Key": "k-ok",
+            },
             json=body,
         )
         assert r_ok.status_code == 200
@@ -387,7 +451,12 @@ def test_tickets_api_verifies_hitl_jws_claims_expiry_and_audits_all_branches() -
         # 8. Replaying same JTI returns 403 HITL_ASSERTION_REPLAYED + DENY audit
         r_rep = client.post(
             "/api/v1/tickets/T-002/refund",
-            headers={"Authorization": "Bearer tmcp-tok", "X-HITL-Assertion": valid_jws, "X-Correlation-Id": "corr-rep"},
+            headers={
+                "Authorization": "Bearer tmcp-tok",
+                "X-HITL-Assertion": valid_jws,
+                "X-Correlation-Id": "corr-rep",
+                "Idempotency-Key": "k-rep",
+            },
             json=body,
         )
         assert r_rep.status_code == 403
@@ -401,7 +470,12 @@ def test_tickets_api_verifies_hitl_jws_claims_expiry_and_audits_all_branches() -
         fresh_jws = _sign(secrets_port, jti="hitl-jti-fresh")
         r_409 = client.post(
             "/api/v1/tickets/T-002/refund",
-            headers={"Authorization": "Bearer tmcp-tok", "X-HITL-Assertion": fresh_jws, "X-Correlation-Id": "corr-409"},
+            headers={
+                "Authorization": "Bearer tmcp-tok",
+                "X-HITL-Assertion": fresh_jws,
+                "X-Correlation-Id": "corr-409",
+                "Idempotency-Key": "k-409",
+            },
             json=body,
         )
         assert r_409.status_code == 409
@@ -429,6 +503,7 @@ def test_postgres_ticket_repository_refund_tx_atomic_jti_and_rollback_on_409() -
                 "body": t2.body,
                 "status": "OPEN",
                 "category": None,
+                "charge_amount_cents": t2.charge_amount_cents,
                 "internal_note": None,
                 "draft_reply": None,
                 "refund_amount_cents": None,

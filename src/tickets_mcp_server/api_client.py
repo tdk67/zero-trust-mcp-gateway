@@ -79,6 +79,7 @@ class TicketsApiClient:
         json_body: dict[str, Any] | None = None,
         params: dict[str, str] | None = None,
         hitl_assertion: str | None = None,
+        idempotency_key: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         token_b = await self._exchange_hop3(
             principal=principal,
@@ -91,6 +92,8 @@ class TicketsApiClient:
         }
         if hitl_assertion:
             headers["X-HITL-Assertion"] = hitl_assertion
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
 
         try:
             resp = await self._http.request(
@@ -153,6 +156,7 @@ class TicketsApiClient:
         correlation_id: str,
         subject: str,
         body: str,
+        idempotency_key: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         return await self._call_api(
             method="POST",
@@ -162,6 +166,7 @@ class TicketsApiClient:
             op_scope=self._cfg.mcp_gateway.tool_scopes["create_ticket"],
             correlation_id=correlation_id,
             json_body={"subject": subject, "body": body},
+            idempotency_key=idempotency_key,
         )
 
     async def list_all_tickets(
@@ -197,6 +202,7 @@ class TicketsApiClient:
         category: TicketCategory,
         internal_note: str,
         draft_reply: str,
+        idempotency_key: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         safe_id = quote(ticket_id, safe="")
         return await self._call_api(
@@ -211,6 +217,7 @@ class TicketsApiClient:
                 "internal_note": internal_note,
                 "draft_reply": draft_reply,
             },
+            idempotency_key=idempotency_key,
         )
 
     async def issue_refund(
@@ -223,6 +230,7 @@ class TicketsApiClient:
         amount_cents: int,
         reason: str,
         hitl_assertion: str | None = None,
+        idempotency_key: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         safe_id = quote(ticket_id, safe="")
         return await self._call_api(
@@ -234,6 +242,7 @@ class TicketsApiClient:
             correlation_id=correlation_id,
             json_body={"amount_cents": amount_cents, "reason": reason},
             hitl_assertion=hitl_assertion,
+            idempotency_key=idempotency_key,
         )
 
     async def delete_ticket(
@@ -243,6 +252,7 @@ class TicketsApiClient:
         subject_token: str,
         correlation_id: str,
         ticket_id: str,
+        idempotency_key: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         safe_id = quote(ticket_id, safe="")
         return await self._call_api(
@@ -252,4 +262,5 @@ class TicketsApiClient:
             subject_token=subject_token,
             op_scope=self._cfg.mcp_gateway.tool_scopes["delete_ticket"],
             correlation_id=correlation_id,
+            idempotency_key=idempotency_key,
         )

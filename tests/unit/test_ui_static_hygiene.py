@@ -87,10 +87,17 @@ def test_required_controls_exist() -> None:
         "btn-list-mine", "btn-list-all", "form-create", "form-triage", "form-refund", "form-delete",
         "form-chat", "chat-mode", "chat-prompt",
         "hitl-list", "hitl-dialog", "hitl-ticket", "hitl-amount", "hitl-approve", "hitl-reject",
+        "hitl-agent", "hitl-expires", "hitl-expiry-badge", "hitl-distinct-note",
+        "scheduler-panel", "form-grant", "grant-action", "grant-lifetime", "btn-create-grant",
+        "grant-authorize-box", "grant-authorize-link", "grants-list", "btn-refresh-grants",
+        "form-schedule", "schedule-grant-id", "schedule-interval", "schedule-approval-window",
+        "btn-create-schedule", "schedules-list", "btn-refresh-schedules",
+        "runs-list", "btn-refresh-runs",
         "correlation-filter", "claims-user", "claims-agent", "tools-list", "audit-feed",
     }
     assert required <= c.ids, sorted(required - c.ids)
     assert {"deterministic", "live_llm"} <= set(c.options["chat-mode"])
+    assert {"triage_new_open_tickets", "propose_billing_refunds"} == set(c.options["grant-action"])
 
 
 def test_app_js_has_no_unsafe_sinks() -> None:
@@ -99,6 +106,8 @@ def test_app_js_has_no_unsafe_sinks() -> None:
     for storage in ("localStorage", "sessionStorage", "document.cookie"):
         assert storage not in APP_JS, f"tokens/session must not touch {storage}"
     assert "textContent" in APP_JS
+    assert "Idempotency-Key" in APP_JS
+    assert "crypto.randomUUID()" in APP_JS
 
 
 def _bff_routes() -> set[tuple[str, str]]:
@@ -130,5 +139,28 @@ def test_every_ui_call_targets_an_existing_bff_route() -> None:
         ("POST", "/api/hitl/{}/approve"),
         ("POST", "/api/hitl/{}/reject"),
         ("POST", "/api/chat"),
+        ("POST", "/api/grants"),
+        ("GET", "/api/grants"),
+        ("POST", "/api/grants/{}/revoke"),
+        ("POST", "/api/schedules"),
+        ("GET", "/api/schedules"),
+        ("POST", "/api/schedules/{}/pause"),
+        ("POST", "/api/schedules/{}/resume"),
+        ("POST", "/api/schedules/{}/end"),
+        ("POST", "/api/schedules/{}/run-now"),
+        ("GET", "/api/runs"),
     ]:
         assert required in ui_routes, required
+
+
+def test_scheduler_ui_hygiene_and_inspector_fields() -> None:
+    """T-19b: safe URL check, expiry warning, distinct-approver note, and trigger_type telemetry."""
+    css = (STATIC_DIR / "styles.css").read_text(encoding="utf-8")
+    assert "isSafeHttpUrl" in APP_JS
+    assert 'parsed.protocol === "http:"' in APP_JS
+    assert 'parsed.protocol === "https:"' in APP_JS
+    assert "expiry-warning" in APP_JS and ".expiry-warning" in css
+    assert "agent-scheduler" in APP_JS
+    assert "e.trigger_type" in APP_JS
+    assert "e.grant_id" in APP_JS and "e.schedule_id" in APP_JS and "e.run_id" in APP_JS
+    assert 'data-scope="grants:manage"' in INDEX_HTML

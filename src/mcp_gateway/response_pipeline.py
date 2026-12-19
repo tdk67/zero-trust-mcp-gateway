@@ -129,6 +129,7 @@ async def execute_standard_tool_call(
     ],
     record_audit: Callable[..., Awaitable[None]],
     on_http_denial: Callable[..., Any],
+    meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute standard (non-HITL) Hop 2 call, run response policy fail-closed, and audit."""
     try:
@@ -144,12 +145,16 @@ async def execute_standard_tool_call(
         raise
 
     try:
+        call_kwargs: dict[str, Any] = {}
+        if meta is not None:
+            call_kwargs["meta"] = meta
         raw_result = await upstream.call_tool(
             target_server,
             bare_tool,
             arguments,
             token_g,
             correlation_id,
+            **call_kwargs,
         )
     except DependencyUnavailable:
         await record_audit(

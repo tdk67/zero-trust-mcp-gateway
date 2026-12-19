@@ -42,6 +42,7 @@ from src.mcp_gateway.rules.privilege_ceiling import (
 from src.mcp_gateway.rules.response_scan import ResponseScanRule
 from src.mcp_gateway.rules.schema_validation import SchemaValidationRule
 from src.mcp_gateway.rules.tool_pin import ToolPinRule
+from src.mcp_gateway.rules.unattended_ceiling import UnattendedCeilingRule
 from src.shared.audit_client import (
     AsyncpgAuditPool,
     AuditClient,
@@ -56,7 +57,7 @@ from src.shared.errors import (
     service_error_headers,
     service_error_to_http,
 )
-from src.shared.jwt_auth import JwtAuthAdapter
+from src.shared.jwt_auth import HttpTokenIntrospector, JwtAuthAdapter
 from src.shared.openbao_client import OpenBaoClient
 from src.shared.ports import (
     AuditRepositoryPort,
@@ -67,6 +68,7 @@ from src.shared.ports import (
     McpUpstreamPort,
     SecretsPort,
     SystemClock,
+    TokenIntrospectionPort,
     ToolPinRepositoryPort,
 )
 from src.shared.schemas import ToolDescriptor, VerifiedPrincipal
@@ -114,6 +116,7 @@ class _RuntimeState:
         hitl_repo: HitlRepositoryPort | None,
         secrets: SecretsPort | None,
         tool_pin_repo: ToolPinRepositoryPort | None,
+        introspector: TokenIntrospectionPort | None,
     ) -> None:
         self.cfg = cfg
         self.clock = clock
@@ -127,6 +130,7 @@ class _RuntimeState:
         self.hitl_repo = hitl_repo
         self.secrets = secrets
         self.tool_pin_repo = tool_pin_repo
+        self.introspector = introspector
         self.openbao_client: OpenBaoClient | None = None
         self.telemetry_service: TelemetryService | None = None
         self.gateway_pool: HotSwappableAsyncpgPool | None = None
@@ -153,6 +157,8 @@ def create_app(
     secrets: SecretsPort | None = None,
     tool_pin_repo: ToolPinRepositoryPort | None = None,
     rate_limiter: RateLimiterPort | None = None,
+    unattended_rate_limiter: RateLimiterPort | None = None,
+    introspector: TokenIntrospectionPort | None = None,
 ) -> FastAPI:
     """Create the mcp-gateway FastAPI + low-level MCP Streamable HTTP app."""
     resolved_cfg = cfg if cfg is not None else load_config()
@@ -171,6 +177,7 @@ def create_app(
         hitl_repo=hitl_repo,
         secrets=secrets,
         tool_pin_repo=tool_pin_repo,
+        introspector=introspector,
     )
 
     async def _on_list_tools(
@@ -199,6 +206,7 @@ def create_app(
         if req_ctx is None or state.proxy is None:
             raise TokenInvalid("Missing gateway request context")
         try:
+            raw_meta = dict(params.meta) if params.meta else None
             return await state.proxy.call_tool(
                 principal=req_ctx.principal,
                 subject_token=req_ctx.raw_token,
@@ -207,6 +215,7 @@ def create_app(
                 correlation_id=req_ctx.correlation_id,
                 server_id=req_ctx.server_id,
                 server_access_verified=req_ctx.server_id is not None,
+                meta=raw_meta,
             )
         except ServiceError as exc:
             req_ctx.service_error = exc
@@ -228,6 +237,7 @@ def create_app(
         owns_idp = state.idp is None
         owns_upstream = state.upstream is None
         owns_audit = state.audit is None
+        owns_introspector = state.introspector is None
         if owns_idp or owns_audit:
             bao = await startup_openbao_from_config(resolved_cfg, resolved_clock)
             state.openbao_client = bao
@@ -238,6 +248,13 @@ def create_app(
                 state.idp = JwtAuthAdapter.from_config(
                     resolved_cfg,
                     clock=resolved_clock,
+                    client_id=mcp_gw_cid,
+                    client_secret_provider=make_openbao_secret_provider(bao, mcp_gw_cid),
+                )
+
+            if state.introspector is None:
+                state.introspector = HttpTokenIntrospector.from_config(
+                    resolved_cfg,
                     client_id=mcp_gw_cid,
                     client_secret_provider=make_openbao_secret_provider(bao, mcp_gw_cid),
                 )
@@ -328,6 +345,15 @@ def create_app(
                     count=rate_cfg.count,
                     time_window_seconds=rate_cfg.time_window_seconds,
                 )
+            u_limiter = unattended_rate_limiter
+            if u_limiter is None and state.gateway_pool is not None:
+                u_rate_cfg = resolved_cfg.mcp_rate_limit_unattended
+                u_limiter = RateLimiter(
+                    pool=state.gateway_pool,
+                    clock=resolved_clock,
+                    count=u_rate_cfg.requests_per_window,
+                    time_window_seconds=u_rate_cfg.window_seconds,
+                )
             state.policy = PolicyRegistry(
                 request_rules=[
                     JwtAuthRule(
@@ -336,7 +362,15 @@ def create_app(
                         clock=resolved_clock,
                         leeway_seconds=resolved_cfg.oidc.jwt_leeway_seconds,
                     ),
-                    RateLimitRule(limiter=limiter),
+                    UnattendedCeilingRule(
+                        cfg=resolved_cfg,
+                        introspector=state.introspector,
+                    ),
+                    RateLimitRule(
+                        limiter=limiter,
+                        unattended_limiter=u_limiter,
+                        unattended_azp=resolved_cfg.oidc.client_ids.agent_scheduler,
+                    ),
                     AllowlistRule(resolved_cfg),
                     PrivilegeCeilingRule(resolved_cfg),
                     tool_pin_rule,
@@ -404,6 +438,12 @@ def create_app(
                     await state.upstream.aclose()
                 if owns_idp and state.idp is not None and hasattr(state.idp, "aclose"):
                     await state.idp.aclose()
+                if (
+                    owns_introspector
+                    and state.introspector is not None
+                    and hasattr(state.introspector, "aclose")
+                ):
+                    await state.introspector.aclose()
                 if state.gateway_pool is not None:
                     await state.gateway_pool.close()
                 if state.audit_writer_pool is not None:

@@ -148,6 +148,14 @@ class ConflictError(ServiceError):
     default_public_message = "Resource state conflict."
 
 
+class UnprocessableEntityError(ServiceError):
+    """Domain invariant or idempotency payload mismatch (HTTP 422)."""
+
+    default_code = "UNPROCESSABLE_ENTITY"
+    default_http_status = 422
+    default_public_message = "Request could not be processed."
+
+
 class LLMTimeoutError(ServiceError):
     """Live LLM request exceeded timeout (HTTP 504)."""
 

@@ -569,3 +569,122 @@ class JwtAuthAdapter:
             expires_at=expires_at,
             scope=granted_scope,
         )
+
+
+class HttpTokenIntrospector:
+    """RFC 7662 HTTP token introspection client implementing TokenIntrospectionPort."""
+
+    def __init__(
+        self,
+        *,
+        introspection_endpoint: str,
+        client_id: str,
+        client_secret: str | None = None,
+        client_secret_provider: Callable[[], Awaitable[str]] | None = None,
+        timeout_seconds: float,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        if not isinstance(introspection_endpoint, str) or not introspection_endpoint.strip():
+            raise ValueError("introspection_endpoint must be a non-empty string")
+        if not isinstance(client_id, str) or not client_id.strip():
+            raise ValueError("client_id must be a non-empty string")
+        if client_secret is not None and client_secret_provider is not None:
+            raise ValueError("Provide either client_secret or client_secret_provider, not both")
+        if client_secret is None and client_secret_provider is None:
+            raise ValueError("client_secret or client_secret_provider is required")
+        if client_secret is not None and (not isinstance(client_secret, str) or not client_secret.strip()):
+            raise ValueError("client_secret must be a non-empty string")
+        if timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be > 0")
+
+        self._endpoint = introspection_endpoint.strip()
+        self._client_id = client_id.strip()
+        self._client_secret = client_secret
+        self._client_secret_provider = client_secret_provider
+        self._cached_client_secret: str | None = None
+        self._secret_lock = asyncio.Lock()
+        self._owns_client = client is None
+        self._client = client if client is not None else httpx.AsyncClient(timeout=timeout_seconds)
+
+    @classmethod
+    def from_config(
+        cls,
+        cfg: AppConfig,
+        *,
+        client_id: str,
+        client_secret: str | None = None,
+        client_secret_provider: Callable[[], Awaitable[str]] | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> HttpTokenIntrospector:
+        """Construct HttpTokenIntrospector strictly from validated AppConfig."""
+        endpoint = f"{cfg.oidc.token_endpoint.rstrip('/')}/introspect"
+        return cls(
+            introspection_endpoint=endpoint,
+            client_id=client_id,
+            client_secret=client_secret,
+            client_secret_provider=client_secret_provider,
+            timeout_seconds=float(cfg.timeouts.http_seconds),
+            client=client,
+        )
+
+    async def _resolve_client_secret(self) -> str:
+        if self._client_secret is not None:
+            return self._client_secret
+        if self._client_secret_provider is None:
+            raise IdpUnavailable(
+                "OIDC client secret provider is not configured",
+                log_context={"client_id": self._client_id},
+            )
+        async with self._secret_lock:
+            if self._cached_client_secret is None:
+                secret = await self._client_secret_provider()
+                if not isinstance(secret, str) or not secret.strip():
+                    raise IdpUnavailable(
+                        "Client secret provider returned empty secret",
+                        log_context={"client_id": self._client_id},
+                    )
+                self._cached_client_secret = secret
+            return self._cached_client_secret
+
+    async def introspect_token(self, token: str) -> dict[str, Any]:
+        """POST an RFC 7662 introspection request and return the parsed JSON object."""
+        secret = await self._resolve_client_secret()
+        form_data = {
+            "client_id": self._client_id,
+            "client_secret": secret,
+            "token": token,
+        }
+        try:
+            resp = await self._client.post(self._endpoint, data=form_data)
+        except httpx.HTTPError as exc:
+            raise IdpUnavailable(
+                "Token introspection request failed",
+                log_context={"introspection_endpoint": self._endpoint, "error": str(exc)},
+            ) from exc
+        if resp.status_code != 200:
+            if resp.status_code in (401, 403):
+                self._cached_client_secret = None
+            raise IdpUnavailable(
+                f"Token introspection endpoint returned HTTP {resp.status_code}",
+                log_context={
+                    "introspection_endpoint": self._endpoint,
+                    "status_code": resp.status_code,
+                },
+            )
+        try:
+            body = resp.json()
+        except ValueError as exc:
+            raise IdpUnavailable(
+                "Token introspection endpoint returned invalid JSON",
+                log_context={"introspection_endpoint": self._endpoint},
+            ) from exc
+        if not isinstance(body, dict):
+            raise IdpUnavailable(
+                "Token introspection response root must be a JSON object",
+                log_context={"introspection_endpoint": self._endpoint},
+            )
+        return body
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()

@@ -26,6 +26,7 @@ from src.shared.schemas import (
     DbLease,
     ExchangedToken,
     HitlAssertionClaims,
+    IdempotencyRecord,
     RequestedTokenType,
     TicketCategory,
     TicketRecord,
@@ -61,6 +62,7 @@ class _InMemoryTicketRepo:
             t.ticket_id: t for t in build_seed_tickets(cfg)
         }
         self._consumed_jtis: set[str] = set()
+        self._idempotency: dict[tuple[str, str, str], IdempotencyRecord] = {}
         self._seq = 100
 
     async def list_by_owner(
@@ -129,13 +131,22 @@ class _InMemoryTicketRepo:
         refunded_by_sub: str,
         now: datetime,
     ) -> TicketRecord:
-        from src.shared.errors import ConflictError, NotFoundError
+        from src.shared.errors import ConflictError, NotFoundError, UnprocessableEntityError
 
         cur = self._tickets.get(ticket_id)
         if cur is None:
             raise NotFoundError("Not found", code="TICKET_NOT_FOUND")
         if cur.status == TicketStatus.REFUNDED:
             raise ConflictError("Already refunded", code="ALREADY_REFUNDED")
+        if amount_cents > cur.charge_amount_cents:
+            raise UnprocessableEntityError(
+                "Refund exceeds charge",
+                code="REFUND_EXCEEDS_CHARGE",
+                details={
+                    "amount_cents": amount_cents,
+                    "charge_amount_cents": cur.charge_amount_cents,
+                },
+            )
         upd = cur.model_copy(
             update={
                 "status": TicketStatus.REFUNDED,
@@ -166,7 +177,27 @@ class _InMemoryTicketRepo:
     async def delete_ticket(self, ticket_id: str) -> bool:
         return self._tickets.pop(ticket_id, None) is not None
 
+    async def get_idempotency_record(
+        self,
+        *,
+        key: str,
+        principal_sub: str,
+        azp: str,
+        now: datetime,
+        retention_seconds: int,
+    ) -> IdempotencyRecord | None:
+        rec = self._idempotency.get((key, principal_sub, azp))
+        if rec is None:
+            return None
+        if rec.created_at < now - timedelta(seconds=retention_seconds):
+            return None
+        return rec
+
+    async def store_idempotency_record(self, record: IdempotencyRecord) -> None:
+        self._idempotency[(record.key, record.principal_sub, record.azp)] = record
+
     async def reset_fixtures(self) -> None:
+        self._idempotency.clear()
         self._consumed_jtis.clear()
         self._tickets = {t.ticket_id: t for t in build_seed_tickets(self._cfg)}
 
@@ -414,7 +445,7 @@ def test_tickets_mine_create_and_missing_email_fail_closed() -> None:
         audit.epoch_reads = 0
         create_r = client.post(
             "/api/v1/tickets",
-            headers={"Authorization": "Bearer alice-tok"},
+            headers={"Authorization": "Bearer alice-tok", "Idempotency-Key": "k-create-1"},
             json={"subject": "New issue", "body": "Help please"},
         )
         assert create_r.status_code == 201
@@ -422,7 +453,7 @@ def test_tickets_mine_create_and_missing_email_fail_closed() -> None:
 
         no_email = client.post(
             "/api/v1/tickets",
-            headers={"Authorization": "Bearer alice-no-email"},
+            headers={"Authorization": "Bearer alice-no-email", "Idempotency-Key": "k-create-no-email"},
             json={"subject": "New issue", "body": "Help please"},
         )
         assert no_email.status_code == 401
@@ -483,7 +514,7 @@ def test_tickets_triage_rbac_and_status_transition() -> None:
         assert (
             client.post(
                 "/api/v1/tickets/T-001/triage",
-                headers={"Authorization": "Bearer alice-tok"},
+                headers={"Authorization": "Bearer alice-tok", "Idempotency-Key": "k-tri-deny"},
                 json=triage_body,
             ).status_code
             == 403
@@ -491,7 +522,7 @@ def test_tickets_triage_rbac_and_status_transition() -> None:
         audit.epoch_reads = 0
         tri_r = client.post(
             "/api/v1/tickets/T-001/triage",
-            headers={"Authorization": "Bearer diana-tok"},
+            headers={"Authorization": "Bearer diana-tok", "Idempotency-Key": "k-tri-ok"},
             json=triage_body,
         )
         assert tri_r.status_code == 200
@@ -506,14 +537,14 @@ def test_tickets_refund_rbac_bounds_audit_and_double_refund_conflict() -> None:
         assert (
             client.post(
                 "/api/v1/tickets/T-002/refund",
-                headers={"Authorization": "Bearer diana-tok"},
+                headers={"Authorization": "Bearer diana-tok", "Idempotency-Key": "k-ref-deny"},
                 json=refund_body,
             ).status_code
             == 403
         )
         too_big = client.post(
             "/api/v1/tickets/T-002/refund",
-            headers={"Authorization": "Bearer bob-tok"},
+            headers={"Authorization": "Bearer bob-tok", "Idempotency-Key": "k-ref-big"},
             json={"amount_cents": 99_999_999, "reason": "Exceeds cap"},
         )
         assert too_big.status_code == 400
@@ -525,14 +556,14 @@ def test_tickets_refund_rbac_bounds_audit_and_double_refund_conflict() -> None:
 
         ref1 = client.post(
             "/api/v1/tickets/T-002/refund",
-            headers={"Authorization": "Bearer bob-tok"},
+            headers={"Authorization": "Bearer bob-tok", "Idempotency-Key": "k-ref-1"},
             json=refund_body,
         )
         assert ref1.status_code == 200
         assert ref1.json()["ticket"]["status"] == "REFUNDED"
         ref2 = client.post(
             "/api/v1/tickets/T-002/refund",
-            headers={"Authorization": "Bearer bob-tok"},
+            headers={"Authorization": "Bearer bob-tok", "Idempotency-Key": "k-ref-2"},
             json=refund_body,
         )
         assert ref2.status_code == 409
@@ -543,10 +574,16 @@ def test_tickets_delete_and_fail_closed_audit_503() -> None:
     app_tuple = app
     with TestClient(app_tuple) as client:
         assert (
-            client.delete("/api/v1/tickets/T-005", headers={"Authorization": "Bearer diana-tok"}).status_code
+            client.delete(
+                "/api/v1/tickets/T-005",
+                headers={"Authorization": "Bearer diana-tok", "Idempotency-Key": "k-del-deny"},
+            ).status_code
             == 403
         )
-        del_r = client.delete("/api/v1/tickets/T-005", headers={"Authorization": "Bearer bob-tok"})
+        del_r = client.delete(
+            "/api/v1/tickets/T-005",
+            headers={"Authorization": "Bearer bob-tok", "Idempotency-Key": "k-del-ok"},
+        )
         assert del_r.status_code == 204
         assert client.get("/api/v1/tickets/T-005", headers={"Authorization": "Bearer bob-tok"}).status_code == 404
 
@@ -565,15 +602,31 @@ def test_admin_reset_rbac_and_epoch_bump_without_gateway_http() -> None:
     with TestClient(app) as client:
         created_id = client.post(
             "/api/v1/tickets",
-            headers={"Authorization": "Bearer alice-tok"},
+            headers={"Authorization": "Bearer alice-tok", "Idempotency-Key": "k-rst-create"},
             json={"subject": "Temp", "body": "Will reset"},
         ).json()["ticket"]["ticket_id"]
-        assert client.delete("/api/v1/tickets/T-005", headers={"Authorization": "Bearer bob-tok"}).status_code == 204
-        assert client.post("/api/v1/admin/reset", headers={"Authorization": "Bearer bob-tok"}).status_code == 403
+        assert (
+            client.delete(
+                "/api/v1/tickets/T-005",
+                headers={"Authorization": "Bearer bob-tok", "Idempotency-Key": "k-rst-del"},
+            ).status_code
+            == 204
+        )
+        assert (
+            client.post(
+                "/api/v1/admin/reset",
+                headers={"Authorization": "Bearer bob-tok", "Idempotency-Key": "k-rst-deny"},
+            ).status_code
+            == 403
+        )
 
         rst = client.post(
             "/api/v1/admin/reset",
-            headers={"Authorization": "Bearer admin-tok", "X-Correlation-Id": "corr-reset-1"},
+            headers={
+                "Authorization": "Bearer admin-tok",
+                "X-Correlation-Id": "corr-reset-1",
+                "Idempotency-Key": "k-rst-admin",
+            },
         )
         assert rst.status_code == 200
         assert rst.json()["lab_run_id"] == 2
@@ -632,7 +685,7 @@ def test_locally_signed_jwt_enforces_azp_web_app_on_delete_at_api_layer() -> Non
         tmcp_jwt = _mint_rs256("tickets-mcp-server")
         denied = client.delete(
             "/api/v1/tickets/T-005",
-            headers={"Authorization": f"Bearer {tmcp_jwt}"},
+            headers={"Authorization": f"Bearer {tmcp_jwt}", "Idempotency-Key": "k-azp-deny"},
         )
         assert denied.status_code == 403
         body = denied.json()
@@ -643,7 +696,7 @@ def test_locally_signed_jwt_enforces_azp_web_app_on_delete_at_api_layer() -> Non
         web_jwt = _mint_rs256("web-app")
         ok = client.delete(
             "/api/v1/tickets/T-005",
-            headers={"Authorization": f"Bearer {web_jwt}"},
+            headers={"Authorization": f"Bearer {web_jwt}", "Idempotency-Key": "k-azp-ok"},
         )
         assert ok.status_code == 204
         assert any(e.decision == AuditDecision.DENY and e.reason_code == "PRIVILEGE_CEILING_DENIED" for e in audit.events)
@@ -674,7 +727,10 @@ def test_admin_reset_disabled_when_lab_mode_false() -> None:
         hmac_key_provider=lambda: asyncio.sleep(0, result=b"h" * 32),
     )
     with TestClient(app) as client:
-        r = client.post("/api/v1/admin/reset", headers={"Authorization": "Bearer admin-tok"})
+        r = client.post(
+            "/api/v1/admin/reset",
+            headers={"Authorization": "Bearer admin-tok", "Idempotency-Key": "k-nolab-rst"},
+        )
         assert r.status_code == 403
         assert r.json()["error_code"] == "LAB_MODE_REQUIRED"
         assert any(

@@ -63,7 +63,7 @@ def test_provision_all_default_syncs_secrets_orders_wrapping_last_and_is_idempot
         secrets_dir=secrets_dir,
     )
 
-    expected_clients = {"web-app", "ai-agent", "mcp-gateway", "tickets-mcp-server"}
+    expected_clients = {"web-app", "ai-agent", "agent-scheduler", "mcp-gateway", "tickets-mcp-server"}
     assert set(summary["synced"]["clients"]) == expected_clients
     assert set(kc.client_secrets.keys()) == expected_clients
     assert len(set(kc.client_secrets.values())) == len(expected_clients)
@@ -73,16 +73,30 @@ def test_provision_all_default_syncs_secrets_orders_wrapping_last_and_is_idempot
         assert len(kv_doc["data"]["client_secret"]) >= 32
 
     # Bearer-only and lab-only clients are excluded
-    for excluded_cid in ("tickets-api", "mcp-gateway-hitl", "mcp-gateway-telemetry", "lab-admin", "test-short-ttl"):
+    for excluded_cid in (
+        "tickets-api",
+        "agent-scheduler-api",
+        "mcp-gateway-hitl",
+        "mcp-gateway-telemetry",
+        "lab-admin",
+        "test-short-ttl",
+    ):
         assert excluded_cid not in kc.client_secrets
 
     # Local demo user passwords pushed for non-lab users only
-    assert set(kc.user_passwords.keys()) == {"alice", "charlie", "diana", "bob"}
+    assert set(kc.user_passwords.keys()) == {"alice", "charlie", "diana", "bob", "erin"}
     assert "lab-admin" not in kc.user_passwords
     assert all(pw == demo_pw for pw in kc.user_passwords.values())
 
-    # Wrapped secret_id files written for all 5 services (no tester in default profile)
-    expected_services = {"web-bff", "ai-agent", "mcp-gateway", "tickets-mcp-server", "tickets-api"}
+    # Wrapped secret_id files written for all 6 services (no tester in default profile)
+    expected_services = {
+        "web-bff",
+        "ai-agent",
+        "agent-scheduler",
+        "mcp-gateway",
+        "tickets-mcp-server",
+        "tickets-api",
+    }
     assert set(summary["delivered"].keys()) == expected_services
     assert not (secrets_dir / "tester" / "approle.json").exists()
 
@@ -142,12 +156,13 @@ def test_provision_all_test_profile_includes_lab_entities_and_unwrapped_tester(
     assert set(kc.client_secrets.keys()) == {
         "web-app",
         "ai-agent",
+        "agent-scheduler",
         "mcp-gateway",
         "tickets-mcp-server",
         "lab-admin",
         "test-short-ttl",
     }
-    assert set(kc.user_passwords.keys()) == {"alice", "charlie", "diana", "bob", "lab-admin"}
+    assert set(kc.user_passwords.keys()) == {"alice", "charlie", "diana", "bob", "erin", "lab-admin"}
     assert "tester" in summary["delivered"]
 
     tester_payload = json.loads((secrets_dir / "tester" / "approle.json").read_text(encoding="utf-8"))

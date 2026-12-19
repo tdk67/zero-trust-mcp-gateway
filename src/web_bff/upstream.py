@@ -22,16 +22,20 @@ async def forward_json(
     unavailable_message: str,
     json_body: Any = None,
     query_params: dict[str, str] | None = None,
+    idempotency_key: str | None = None,
 ) -> tuple[int, Any]:
     """Send one request with the exchanged token; return ``(status, parsed JSON or None)``."""
+    headers = {
+        "Authorization": f"Bearer {bearer_token}",
+        "X-Correlation-Id": correlation_id,
+    }
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key
     try:
         resp = await http.request(
             method,
             url,
-            headers={
-                "Authorization": f"Bearer {bearer_token}",
-                "X-Correlation-Id": correlation_id,
-            },
+            headers=headers,
             json=json_body,
             params=query_params,
         )

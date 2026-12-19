@@ -1,4 +1,4 @@
-"""Spike 0D (Milestone D, T-16a): Keycloak 26.2.5 offline delegation for unattended agent runs.
+"""Spike 0D (Milestone D, T-16a): Keycloak 26.7.5 offline delegation for unattended agent runs.
 
 Answers, against a live Keycloak, the questions DESIGN §10 leaves open:
   D1  Can web-bff mint an offline grant by token exchange (no extra consent)?

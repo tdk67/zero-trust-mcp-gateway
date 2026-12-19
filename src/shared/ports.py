@@ -13,6 +13,7 @@ from src.shared.schemas import (
     ExchangedToken,
     HitlApprovalRecord,
     HitlAssertionClaims,
+    IdempotencyRecord,
     PolicyDecision,
     RequestedTokenType,
     TicketCategory,
@@ -53,6 +54,13 @@ class IdentityProviderPort(Protocol):
         scope: str,
         requested_token_type: RequestedTokenType,
     ) -> ExchangedToken: ...
+
+
+@runtime_checkable
+class TokenIntrospectionPort(Protocol):
+    """RFC 7662 OAuth 2.0 token introspection boundary."""
+
+    async def introspect_token(self, token: str) -> dict[str, Any]: ...
 
 
 @runtime_checkable
@@ -116,6 +124,18 @@ class TicketRepositoryPort(Protocol):
     ) -> TicketRecord: ...
 
     async def delete_ticket(self, ticket_id: str) -> bool: ...
+
+    async def get_idempotency_record(
+        self,
+        *,
+        key: str,
+        principal_sub: str,
+        azp: str,
+        now: datetime,
+        retention_seconds: int,
+    ) -> IdempotencyRecord | None: ...
+
+    async def store_idempotency_record(self, record: IdempotencyRecord) -> None: ...
 
     async def reset_fixtures(self) -> None: ...
 
@@ -207,6 +227,8 @@ class HitlRepositoryPort(Protocol):
         exclude_requester_sub: str | None = None,
     ) -> list[HitlApprovalRecord]: ...
 
+    async def get_by_id(self, approval_id: str) -> HitlApprovalRecord | None: ...
+
     async def approve(
         self, approval_id: str, approver_sub: str, now: datetime, require_distinct: bool
     ) -> HitlApprovalRecord: ...
@@ -240,6 +262,7 @@ class McpUpstreamPort(Protocol):
         bearer_token: str,
         correlation_id: str,
         hitl_assertion: str | None = None,
+        meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
 
 
@@ -254,3 +277,14 @@ class LLMPort(Protocol):
         tools: Sequence[ToolDescriptor],
         call_tool: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]],
     ) -> dict[str, Any]: ...
+
+
+@runtime_checkable
+class DecisionPort(Protocol):
+    """Structured decision boundary returning per-question option probabilities."""
+
+    async def decide(
+        self,
+        state: dict[str, Any],
+        questions: list[dict[str, Any]],
+    ) -> dict[str, dict[str, float]]: ...

@@ -188,6 +188,14 @@ class PostgresHitlRepository:
             )
         return [_row_to_hitl(r) for r in rows]
 
+    async def get_by_id(self, approval_id: str) -> HitlApprovalRecord | None:
+        row = await self._pool.fetchrow(
+            f"SELECT {_HITL_COLUMNS} FROM hitl_approvals WHERE approval_id = $1",
+            approval_id,
+            idempotent=True,
+        )
+        return _row_to_hitl(row) if row is not None else None
+
     async def _decide(
         self,
         *,
@@ -468,6 +476,10 @@ class InMemoryHitlRepository:
                 matches,
                 key=lambda r: (-r.created_at.timestamp(), r.approval_id),
             )
+
+    async def get_by_id(self, approval_id: str) -> HitlApprovalRecord | None:
+        async with self._lock:
+            return self._rows.get(approval_id)
 
     async def _decide(
         self,

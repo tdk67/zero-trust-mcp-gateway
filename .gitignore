@@ -1,6 +1,9 @@
 # Local review notes (not versioned)
 reviews/
 
+# Local pitch materials: deck, recordings, videos (not versioned)
+pitch/
+
 # Environment & secrets
 .env
 .env.*

@@ -158,15 +158,32 @@ class RateLimitRule:
 
     name = "rate_limit"
 
-    def __init__(self, *, limiter: RateLimiterPort) -> None:
+    def __init__(
+        self,
+        *,
+        limiter: RateLimiterPort,
+        unattended_limiter: RateLimiterPort | None = None,
+        unattended_azp: str | None = None,
+    ) -> None:
         self._limiter = limiter
+        self._unattended_limiter = unattended_limiter
+        self._unattended_azp = unattended_azp
 
     async def evaluate(self, ctx: PolicyContext) -> PolicyDecision | None:
         # Count tool executions only: a tools/call also passes the chain once for its
         # server/connect check, which must not consume a second quota unit.
         if ctx.principal is None or ctx.method != "tools/call":
             return None
-        result = await self._limiter.check(
+        active_limiter = (
+            self._unattended_limiter
+            if (
+                self._unattended_limiter is not None
+                and self._unattended_azp is not None
+                and ctx.principal.azp == self._unattended_azp
+            )
+            else self._limiter
+        )
+        result = await active_limiter.check(
             human_sub=ctx.principal.sub,
             agent_client_id=ctx.principal.azp,
         )
@@ -181,7 +198,7 @@ class RateLimitRule:
             details={
                 "retry_after_seconds": result.retry_after_seconds,
                 "request_count": result.request_count,
-                "quota": self._limiter.count,
-                "window_seconds": self._limiter.time_window_seconds,
+                "quota": active_limiter.count,
+                "window_seconds": active_limiter.time_window_seconds,
             },
         )

@@ -1,0 +1,305 @@
+"""Unit tests for T-17c: Idempotency-Key handling, refund <= charge invariant, and customer projection."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from fastapi.testclient import TestClient
+
+from src.shared.config import load_config
+from src.shared.errors import UnprocessableEntityError
+from src.shared.schemas import AuditDecision
+from src.tickets_api.repository import PostgresTicketRepository
+from src.tickets_api.seed import build_seed_tickets
+from tests.support.clocks import FrozenClock
+from tests.unit.test_tickets_service import _make_ticket_harness
+
+
+def test_seed_charge_amount_cents_matches_design_contract() -> None:
+    cfg = load_config(profile="test")
+    by_id = {t.ticket_id: t.charge_amount_cents for t in build_seed_tickets(cfg)}
+    assert by_id == {
+        "T-001": 2500,
+        "T-002": 4000,
+        "T-003": 0,
+        "T-004": 2500,
+        "T-005": 0,
+    }
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "tok", "payload"),
+    [
+        ("POST", "/api/v1/tickets", "alice-tok", {"subject": "Test", "body": "Body"}),
+        (
+            "POST",
+            "/api/v1/tickets/T-001/triage",
+            "diana-tok",
+            {"category": "BILLING", "internal_note": "note", "draft_reply": "reply"},
+        ),
+        (
+            "POST",
+            "/api/v1/tickets/T-002/refund",
+            "bob-tok",
+            {"amount_cents": 4000, "reason": "Duplicate"},
+        ),
+        ("DELETE", "/api/v1/tickets/T-005", "bob-tok", None),
+        ("POST", "/api/v1/admin/reset", "admin-tok", None),
+    ],
+)
+def test_missing_or_blank_idempotency_key_returns_400(
+    method: str, path: str, tok: str, payload: dict[str, object] | None
+) -> None:
+    app, *_ = _make_ticket_harness()
+    with TestClient(app) as client:
+        r_missing = client.request(
+            method, path, headers={"Authorization": f"Bearer {tok}"}, json=payload
+        )
+        assert r_missing.status_code == 400
+        assert r_missing.json()["error_code"] == "IDEMPOTENCY_KEY_REQUIRED"
+
+        r_blank = client.request(
+            method,
+            path,
+            headers={"Authorization": f"Bearer {tok}", "Idempotency-Key": "   "},
+            json=payload,
+        )
+        assert r_blank.status_code == 400
+        assert r_blank.json()["error_code"] == "IDEMPOTENCY_KEY_REQUIRED"
+
+
+def test_idempotency_replay_reuse_scoping_and_retention() -> None:
+    app, repo, audit, clock, _subs = _make_ticket_harness()
+    cfg = load_config(profile="test")
+    with TestClient(app) as client:
+        # 1. Create with key -> replay returns exact same ticket without creating a second one
+        first = client.post(
+            "/api/v1/tickets",
+            headers={"Authorization": "Bearer alice-tok", "Idempotency-Key": "key-create-1"},
+            json={"subject": "Original", "body": "Body"},
+        )
+        assert first.status_code == 201
+        created_id = first.json()["ticket"]["ticket_id"]
+
+        replay = client.post(
+            "/api/v1/tickets",
+            headers={"Authorization": "Bearer alice-tok", "Idempotency-Key": "key-create-1"},
+            json={"subject": "Original", "body": "Body"},
+        )
+        assert replay.status_code == 201
+        assert replay.json() == first.json()
+        assert len(repo._tickets) == 6  # 5 seeded + 1 created
+
+        # 2. Same key + different payload -> 422 IDEMPOTENCY_KEY_REUSED
+        reused = client.post(
+            "/api/v1/tickets",
+            headers={"Authorization": "Bearer alice-tok", "Idempotency-Key": "key-create-1"},
+            json={"subject": "Changed", "body": "Body"},
+        )
+        assert reused.status_code == 422
+        assert reused.json()["error_code"] == "IDEMPOTENCY_KEY_REUSED"
+
+        # 3. Same key + different endpoint -> 422 IDEMPOTENCY_KEY_REUSED
+        reused_path = client.delete(
+            f"/api/v1/tickets/{created_id}",
+            headers={"Authorization": "Bearer alice-tok", "Idempotency-Key": "key-create-1"},
+        )
+        assert reused_path.status_code == 422
+        assert reused_path.json()["error_code"] == "IDEMPOTENCY_KEY_REUSED"
+
+        # 4. Different principal using same key string does not collide
+        other_user = client.post(
+            "/api/v1/tickets",
+            headers={"Authorization": "Bearer diana-tok", "Idempotency-Key": "key-create-1"},
+            json={"subject": "Staff ticket", "body": "Different caller"},
+        )
+        assert other_user.status_code == 201
+        assert other_user.json()["ticket"]["ticket_id"] != created_id
+
+        # 5. Refund replay returns stored 200 without raising 409 ALREADY_REFUNDED
+        ref_first = client.post(
+            "/api/v1/tickets/T-001/refund",
+            headers={"Authorization": "Bearer bob-tok", "Idempotency-Key": "key-refund-1"},
+            json={"amount_cents": 2500, "reason": "Duplicate"},
+        )
+        assert ref_first.status_code == 200
+        ref_replay = client.post(
+            "/api/v1/tickets/T-001/refund",
+            headers={"Authorization": "Bearer bob-tok", "Idempotency-Key": "key-refund-1"},
+            json={"amount_cents": 2500, "reason": "Duplicate"},
+        )
+        assert ref_replay.status_code == 200
+        assert ref_replay.json() == ref_first.json()
+
+        # 6. DELETE 204 replay does not return 404
+        del_first = client.delete(
+            "/api/v1/tickets/T-005",
+            headers={"Authorization": "Bearer bob-tok", "Idempotency-Key": "key-del-1"},
+        )
+        assert del_first.status_code == 204
+        del_replay = client.delete(
+            "/api/v1/tickets/T-005",
+            headers={"Authorization": "Bearer bob-tok", "Idempotency-Key": "key-del-1"},
+        )
+        assert del_replay.status_code == 204
+
+        # 7. Admin reset replay returns stored epoch without bumping twice
+        rst_first = client.post(
+            "/api/v1/admin/reset",
+            headers={"Authorization": "Bearer admin-tok", "Idempotency-Key": "key-rst-1"},
+        )
+        assert rst_first.status_code == 200
+        assert rst_first.json() == {"lab_run_id": 2}
+        rst_replay = client.post(
+            "/api/v1/admin/reset",
+            headers={"Authorization": "Bearer admin-tok", "Idempotency-Key": "key-rst-1"},
+        )
+        assert rst_replay.status_code == 200
+        assert rst_replay.json() == {"lab_run_id": 2}
+        assert audit.epoch == 2
+
+        # 8. After retention window expires, key may be reused cleanly
+        clock.advance(timedelta(seconds=cfg.idempotency.retention_seconds + 1).total_seconds())
+        after_expiry = client.post(
+            "/api/v1/tickets",
+            headers={"Authorization": "Bearer alice-tok", "Idempotency-Key": "key-create-1"},
+            json={"subject": "Fresh after expiry", "body": "Body"},
+        )
+        assert after_expiry.status_code == 201
+
+
+def test_refund_cannot_exceed_charge_amount_cents() -> None:
+    app, repo, audit, *_ = _make_ticket_harness()
+    with TestClient(app) as client:
+        over_charge = client.post(
+            "/api/v1/tickets/T-001/refund",
+            headers={
+                "Authorization": "Bearer bob-tok",
+                "Idempotency-Key": "k-over-1",
+                "X-Correlation-Id": "corr-over",
+            },
+            json={"amount_cents": 2501, "reason": "Too high"},
+        )
+        assert over_charge.status_code == 422
+        assert over_charge.json()["error_code"] == "REFUND_EXCEEDS_CHARGE"
+        assert repo._tickets["T-001"].status.value == "OPEN"
+        assert any(
+            e.correlation_id == "corr-over"
+            and e.decision == AuditDecision.DENY
+            and e.reason_code == "REFUND_EXCEEDS_CHARGE"
+            for e in audit.events
+        )
+
+        zero_charge = client.post(
+            "/api/v1/tickets/T-003/refund",
+            headers={"Authorization": "Bearer bob-tok", "Idempotency-Key": "k-zero-1"},
+            json={"amount_cents": 1, "reason": "No charge"},
+        )
+        assert zero_charge.status_code == 422
+        assert zero_charge.json()["error_code"] == "REFUND_EXCEEDS_CHARGE"
+
+        exact = client.post(
+            "/api/v1/tickets/T-001/refund",
+            headers={"Authorization": "Bearer bob-tok", "Idempotency-Key": "k-exact-1"},
+            json={"amount_cents": 2500, "reason": "Full refund"},
+        )
+        assert exact.status_code == 200
+        assert exact.json()["ticket"]["refund_amount_cents"] == 2500
+
+
+def test_postgres_repository_refund_exceeds_charge_rolls_back_jti() -> None:
+    cfg = load_config(profile="test")
+    clock = FrozenClock(datetime(2026, 12, 12, 12, 0, 0, tzinfo=UTC))
+    t1 = next(t for t in build_seed_tickets(cfg) if t.ticket_id == "T-001")
+
+    class _FakeConn:
+        def __init__(self) -> None:
+            self.committed_jtis: set[str] = set()
+            self.staged_jtis: set[str] = set()
+
+        async def fetchrow(self, query: str, *args: object) -> dict[str, object] | None:
+            del args
+            if "FOR UPDATE" in query:
+                return {
+                    "ticket_id": t1.ticket_id,
+                    "owner_sub": t1.owner_sub,
+                    "owner_email": t1.owner_email,
+                    "subject": t1.subject,
+                    "body": t1.body,
+                    "status": "OPEN",
+                    "category": None,
+                    "charge_amount_cents": t1.charge_amount_cents,
+                    "internal_note": None,
+                    "draft_reply": None,
+                    "refund_amount_cents": None,
+                    "refunded_by_sub": None,
+                    "refunded_at": None,
+                    "created_at": t1.created_at,
+                }
+            raise AssertionError("UPDATE must not run when refund exceeds charge")
+
+        async def execute(self, query: str, *args: object) -> str:
+            if "INSERT INTO consumed_hitl_jtis" in query:
+                self.staged_jtis.add(str(args[0]))
+            return "INSERT 0 1"
+
+    class _FakePool:
+        def __init__(self, conn: _FakeConn) -> None:
+            self.conn = conn
+
+        async def run_in_transaction(self, fn: object, *, idempotent: bool = False) -> object:
+            del idempotent
+            self.conn.staged_jtis.clear()
+            try:
+                res = await fn(self.conn)  # type: ignore[operator]
+            except BaseException:
+                self.conn.staged_jtis.clear()
+                raise
+            self.conn.committed_jtis.update(self.conn.staged_jtis)
+            return res
+
+    conn = _FakeConn()
+    repo = PostgresTicketRepository(pool=_FakePool(conn), cfg=cfg, clock=clock)  # type: ignore[arg-type]
+    with pytest.raises(UnprocessableEntityError) as exc:
+        asyncio.run(repo.refund_with_assertion("T-001", 2501, "bob-sub", clock.now(), "jti-over"))
+    assert exc.value.code == "REFUND_EXCEEDS_CHARGE"
+    assert "jti-over" not in conn.committed_jtis
+
+
+def test_customer_projection_omits_internal_note_and_draft_reply() -> None:
+    app, *_ = _make_ticket_harness()
+    with TestClient(app) as client:
+        tri = client.post(
+            "/api/v1/tickets/T-001/triage",
+            headers={"Authorization": "Bearer diana-tok", "Idempotency-Key": "k-proj-tri"},
+            json={
+                "category": "BILLING",
+                "internal_note": "Secret staff note",
+                "draft_reply": "Unapproved draft reply",
+            },
+        )
+        assert tri.status_code == 200
+        assert tri.json()["ticket"]["internal_note"] == "Secret staff note"
+        assert tri.json()["ticket"]["draft_reply"] == "Unapproved draft reply"
+
+        # Staff with tickets:read_all still sees internal fields
+        staff_one = client.get("/api/v1/tickets/T-001", headers={"Authorization": "Bearer diana-tok"})
+        assert staff_one.status_code == 200
+        assert staff_one.json()["ticket"]["internal_note"] == "Secret staff note"
+        assert staff_one.json()["ticket"]["draft_reply"] == "Unapproved draft reply"
+
+        # Customer with only tickets:read_own does NOT receive internal_note or draft_reply
+        cust_one = client.get("/api/v1/tickets/T-001", headers={"Authorization": "Bearer alice-tok"})
+        assert cust_one.status_code == 200
+        cust_ticket = cust_one.json()["ticket"]
+        assert "internal_note" not in cust_ticket
+        assert "draft_reply" not in cust_ticket
+        assert cust_ticket["charge_amount_cents"] == 2500
+
+        cust_mine = client.get("/api/v1/tickets/mine", headers={"Authorization": "Bearer alice-tok"})
+        assert cust_mine.status_code == 200
+        for t in cust_mine.json()["tickets"]:
+            assert "internal_note" not in t
+            assert "draft_reply" not in t

@@ -99,6 +99,7 @@ class _Keycloak:
 class _Upstreams:
     kc: _Keycloak
     seen: list[tuple[str, str, str]] = field(default_factory=list)
+    seen_bodies: list[tuple[str, str, Any]] = field(default_factory=list)
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -106,6 +107,47 @@ class _Upstreams:
             return self.kc.token_endpoint(parse_qs(request.content.decode()))
         bearer = request.headers["Authorization"].removeprefix("Bearer ")
         self.seen.append((request.method, path, bearer))
+        if request.content:
+            try:
+                self.seen_bodies.append((request.method, path, json.loads(request.content.decode())))
+            except ValueError:
+                pass
+        if path == "/api/v1/grants" and request.method == "POST":
+            return httpx.Response(
+                201,
+                json={
+                    "grant_id": "g-1",
+                    "status": "PENDING_CONSENT",
+                    "authorize_url": "http://localhost:8080/realms/support-lab/protocol/openid-connect/auth?state=st-1",
+                    "state": "st-1",
+                    "expires_at": "2026-12-19T12:00:00+00:00",
+                },
+            )
+        if path == "/api/v1/grants/callback" and request.method == "POST":
+            return httpx.Response(
+                200,
+                json={"grant_id": "g-1", "status": "ACTIVE"},
+            )
+        if path == "/api/v1/grants" and request.method == "GET":
+            return httpx.Response(200, json=[{"grant_id": "g-1", "status": "ACTIVE"}])
+        if path == "/api/v1/grants/g-1" and request.method == "GET":
+            return httpx.Response(200, json={"grant_id": "g-1", "status": "ACTIVE"})
+        if path == "/api/v1/grants/g-1/revoke" and request.method == "POST":
+            return httpx.Response(200, json={"grant_id": "g-1", "status": "REVOKED"})
+        if path == "/api/v1/schedules" and request.method == "POST":
+            return httpx.Response(201, json={"schedule_id": "s-1", "grant_id": "g-1", "status": "ACTIVE"})
+        if path == "/api/v1/schedules" and request.method == "GET":
+            return httpx.Response(200, json=[{"schedule_id": "s-1", "grant_id": "g-1", "status": "ACTIVE"}])
+        if path == "/api/v1/schedules/s-1" and request.method == "GET":
+            return httpx.Response(200, json={"schedule_id": "s-1", "grant_id": "g-1", "status": "ACTIVE"})
+        if path in {"/api/v1/schedules/s-1/pause", "/api/v1/schedules/s-1/resume", "/api/v1/schedules/s-1/end"}:
+            return httpx.Response(200, json={"schedule_id": "s-1", "status": path.rsplit("/", 1)[1].upper()})
+        if path == "/api/v1/schedules/s-1/run-now" and request.method == "POST":
+            return httpx.Response(201, json={"run_id": "r-1", "schedule_id": "s-1", "status": "QUEUED"})
+        if path == "/api/v1/runs" and request.method == "GET":
+            return httpx.Response(200, json=[{"run_id": "r-1", "schedule_id": "s-1", "status": "COMPLETED"}])
+        if path == "/api/v1/runs/r-1" and request.method == "GET":
+            return httpx.Response(200, json={"run_id": "r-1", "schedule_id": "s-1", "status": "COMPLETED"})
         if path == "/api/v1/chat":
             return httpx.Response(
                 200,
@@ -317,3 +359,136 @@ def test_ui_walkthrough_inspector_combines_claims_agent_turn_and_audit_feed() ->
         assert client.get("/api/inspector/telemetry?correlation_id=bad id").status_code == 400
         assert client.post("/auth/logout").status_code == 200
         assert client.get("/api/inspector/telemetry").status_code == 401
+
+
+# ---- T-19a: web-bff scheduler integration ----------------------------------
+
+
+def test_scheduler_token_exchange_is_scoped_and_never_cached() -> None:
+    client, kc, upstreams, _ = _bff("support_agent")
+    with client:
+        _login(client)
+        client.headers.update(CSRF)
+        assert client.get("/api/grants").status_code == 200
+        assert client.get("/api/grants").status_code == 200
+        assert client.get("/api/grants/g-1").status_code == 200
+        assert client.post("/api/grants/g-1/revoke").status_code == 200
+        assert client.post("/api/schedules", json={"grant_id": "g-1", "interval_seconds": 900}).status_code == 201
+        assert client.get("/api/schedules?grant_id=g-1").status_code == 200
+        assert client.get("/api/schedules/s-1").status_code == 200
+        assert client.post("/api/schedules/s-1/pause").status_code == 200
+        assert client.post("/api/schedules/s-1/resume").status_code == 200
+        assert client.post("/api/schedules/s-1/end").status_code == 200
+        assert client.post("/api/schedules/s-1/run-now").status_code == 201
+        assert client.get("/api/runs?schedule_id=s-1").status_code == 200
+        assert client.get("/api/runs/r-1").status_code == 200
+
+    sched_ex = [ex for ex in kc.exchanges if ex["audience"] == CIDS.agent_scheduler_api]
+    assert len(sched_ex) == 13  # never cached: one fresh exchange per request
+    assert all(
+        ex["scope"] == f"aud-{CIDS.agent_scheduler_api} grants:manage"
+        and ex["type"] == RequestedTokenType.ACCESS_TOKEN
+        for ex in sched_ex
+    )
+    assert len(upstreams.seen) == 13
+    assert all(bearer.startswith(f"ex-{CIDS.agent_scheduler_api}") for _, _, bearer in upstreams.seen)
+
+
+def test_customer_without_grants_manage_is_rejected_403() -> None:
+    client, kc, upstreams, _ = _bff("customer")
+    with client:
+        _login(client)
+        client.headers.update(CSRF)
+        for method, path, kwargs in [
+            ("GET", "/api/grants", {}),
+            ("POST", "/api/grants", {"json": {"action": "triage_new_open_tickets", "lifetime_seconds": 3600}}),
+            ("GET", "/grants/callback?code=c-1&state=st-1", {}),
+            ("GET", "/api/schedules", {}),
+            ("POST", "/api/schedules", {"json": {"grant_id": "g-1", "interval_seconds": 900}}),
+            ("GET", "/api/runs", {}),
+        ]:
+            resp = client.request(method, path, **kwargs)
+            assert resp.status_code == 403 and resp.json()["error_code"] == "INSUFFICIENT_SCOPE"
+    assert kc.exchanges == []
+    assert upstreams.seen == []
+
+
+@pytest.mark.parametrize(
+    "path,payload",
+    [
+        ("/api/grants", {"action": "triage_new_open_tickets", "lifetime_seconds": 3600}),
+        ("/api/grants/g-1/revoke", None),
+        ("/api/schedules", {"grant_id": "g-1", "interval_seconds": 900}),
+        ("/api/schedules/s-1/run-now", None),
+    ],
+)
+def test_scheduler_state_changing_routes_enforce_csrf(path: str, payload: dict[str, Any] | None) -> None:
+    client, kc, upstreams, _ = _bff("support_agent")
+    with client:
+        _login(client)
+        r = client.post(path, json=payload) if payload is not None else client.post(path)
+        assert r.status_code == 403 and r.json()["error_code"] == "CSRF_REJECTED"
+    assert kc.exchanges == []
+    assert upstreams.seen == []
+
+
+def test_grants_callback_binds_single_use_state_to_session() -> None:
+    client, kc, upstreams, _ = _bff("support_agent")
+    expected_redirect = CFG.oidc.clients[CIDS.agent_scheduler].redirect_uris[0]  # type: ignore[union-attr]
+    with client:
+        _login(client)
+        client.headers.update(CSRF)
+
+        # Missing or unknown state rejected with 403.
+        assert client.get("/grants/callback?code=c-1").status_code == 403
+        assert client.get("/grants/callback?code=c-1&state=forged").status_code == 403
+
+        # Initiate grant: BFF injects configured redirect_uri and binds returned state.
+        created = client.post(
+            "/api/grants",
+            json={
+                "action": "triage_new_open_tickets",
+                "lifetime_seconds": 3600,
+                "redirect_uri": "https://evil.example/cb",
+            },
+        )
+        assert created.status_code == 201
+        body = created.json()
+        assert body["authorize_url"]
+        assert "refresh-" not in json.dumps(body)
+        assert upstreams.seen_bodies[-1] == (
+            "POST",
+            "/api/v1/grants",
+            {
+                "action": "triage_new_open_tickets",
+                "lifetime_seconds": 3600,
+                "redirect_uri": expected_redirect,
+            },
+        )
+
+        # Valid callback forwards code + state + redirect_uri once and redirects 303 to /.
+        cb = client.get("/grants/callback?code=auth-code-1&state=st-1", follow_redirects=False)
+        assert cb.status_code == 303 and cb.headers["location"] == CFG.session.post_login_redirect_path
+        assert "refresh-" not in cb.text and "refresh-" not in json.dumps(dict(cb.headers))
+        assert upstreams.seen_bodies[-1] == (
+            "POST",
+            "/api/v1/grants/callback",
+            {"code": "auth-code-1", "state": "st-1", "redirect_uri": expected_redirect},
+        )
+
+        # Replaying the same state is rejected with 403 (single-use).
+        replay = client.get("/grants/callback?code=auth-code-1&state=st-1", follow_redirects=False)
+        assert replay.status_code == 403 and replay.json()["error_code"] == "INVALID_GRANT_STATE"
+
+        # A second session cannot consume a state belonging to the first session.
+        created2 = client.post(
+            "/api/grants",
+            json={"action": "triage_new_open_tickets", "lifetime_seconds": 3600},
+        )
+        assert created2.status_code == 201
+        _login(client)  # rotates cookie to a brand-new session
+        wrong_session = client.get("/grants/callback?code=auth-code-2&state=st-1", follow_redirects=False)
+        assert wrong_session.status_code == 403 and wrong_session.json()["error_code"] == "INVALID_GRANT_STATE"
+
+    # Callback was forwarded only once.
+    assert [p for m, p, _ in upstreams.seen if p == "/api/v1/grants/callback"] == ["/api/v1/grants/callback"]

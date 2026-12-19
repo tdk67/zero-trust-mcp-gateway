@@ -41,6 +41,10 @@ services:
     environment:
       APP_PROFILE: test
 
+  agent-scheduler:
+    environment:
+      APP_PROFILE: test
+
   web-bff:
     environment:
       APP_PROFILE: test

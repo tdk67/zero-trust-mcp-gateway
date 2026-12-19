@@ -41,6 +41,11 @@ MIGRATION_TARGETS: dict[str, MigrationTarget] = {
         owner_role="audit_owner",
         app_roles=("audit_writer", "audit_reader"),
     ),
+    "scheduler": MigrationTarget(
+        db_key="scheduler",
+        owner_role="scheduler_owner",
+        app_roles=("scheduler_app",),
+    ),
 }
 
 def resolve_db_name(cfg: AppConfig, db_key: str) -> str:
@@ -49,6 +54,7 @@ def resolve_db_name(cfg: AppConfig, db_key: str) -> str:
         "tickets": cfg.services.postgres.databases.tickets,
         "gateway": cfg.services.postgres.databases.gateway,
         "audit": cfg.services.postgres.databases.audit,
+        "scheduler": cfg.services.postgres.databases.scheduler,
     }
     if db_key not in db_map:
         raise ValueError(f"Unknown migration database key: {db_key!r}")
