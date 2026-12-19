@@ -48,6 +48,7 @@ from src.tickets_api.main import create_app as create_api_app
 from src.tickets_api.seed import build_seed_tickets
 from src.tickets_mcp_server.tools import TicketToolRegistry
 from tests.support.clocks import FrozenClock
+from tests.unit._tickets_fixtures import InMemoryIdempotencyMixin
 
 
 def _raw_default_config() -> dict[str, Any]:
@@ -144,7 +145,7 @@ class _RealEs256TransitSecrets:
         return f"{signing_input}.{b64url_encode(raw_sig)}"
 
 
-class _InMemoryTicketRepo:
+class _InMemoryTicketRepo(InMemoryIdempotencyMixin):
     def __init__(self, cfg: AppConfig) -> None:
         self.tickets: dict[str, TicketRecord] = {
             t.ticket_id: t for t in build_seed_tickets(cfg)
@@ -155,6 +156,8 @@ class _InMemoryTicketRepo:
         )
         self.consumed_jtis: set[str] = set()
         self.idempotency: dict[tuple[str, str, str], IdempotencyRecord] = {}
+        self._idempotency = self.idempotency
+        self._idempotency_lock = None
 
     async def list_by_owner(
         self, owner_sub: str, *, limit: int | None = None, offset: int = 0
@@ -209,23 +212,6 @@ class _InMemoryTicketRepo:
         res = await self.refund_manual(ticket_id, amount_cents, refunded_by_sub, now)
         self.consumed_jtis.add(consumed_jti)
         return res
-
-    async def get_idempotency_record(
-        self,
-        *,
-        key: str,
-        principal_sub: str,
-        azp: str,
-        now: datetime,
-        retention_seconds: int,
-    ) -> IdempotencyRecord | None:
-        rec = self.idempotency.get((key, principal_sub, azp))
-        if rec is None or rec.created_at < now - timedelta(seconds=retention_seconds):
-            return None
-        return rec
-
-    async def store_idempotency_record(self, record: IdempotencyRecord) -> None:
-        self.idempotency[(record.key, record.principal_sub, record.azp)] = record
 
     async def delete_ticket(self, ticket_id: str) -> bool:
         return self.tickets.pop(ticket_id, None) is not None

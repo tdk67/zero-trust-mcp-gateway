@@ -12,6 +12,8 @@ from src.agent_scheduler.actions import (
     ACTION_REGISTRY,
     ActionContext,
     ActionOutcome,
+    _interpret_refund_response,
+    extract_tickets,
     map_hitl_status_to_outcome,
     propose_billing_refunds,
     triage_new_open_tickets,
@@ -393,3 +395,26 @@ def test_registry_and_hitl_status_mapping() -> None:
     assert map_hitl_status_to_outcome("EXPIRED") == ActionOutcome.EXPIRED
     with pytest.raises(ValueError):
         map_hitl_status_to_outcome("UNKNOWN")
+
+
+def test_mcp_structured_content_unwrapping() -> None:
+    mcp_list = {
+        "content": [{"type": "text", "text": "{}"}],
+        "structuredContent": {"tickets": [{"ticket_id": "T-001", "status": "OPEN"}]},
+        "isError": False,
+    }
+    assert extract_tickets(mcp_list) == [{"ticket_id": "T-001", "status": "OPEN"}]
+
+    mcp_hitl = {
+        "content": [{"type": "text", "text": "{}"}],
+        "structuredContent": {"error_code": "HITL_REQUIRED", "approval_id": "apr-9"},
+        "isError": True,
+    }
+    res = _interpret_refund_response(
+        ticket_id="T-002",
+        amount_cents=4000,
+        raw_res=mcp_hitl,
+        resolution={},
+    )
+    assert res.outcome == ActionOutcome.PROPOSED
+    assert res.approval_id == "apr-9"

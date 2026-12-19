@@ -46,7 +46,9 @@ def test_at_3_1_list_my_tickets_schema_and_query_param_rejection(
     mine_schema = next(t for t in tools if t["name"] == "tickets-mcp-server.list_my_tickets")[
         "inputSchema"
     ]
-    assert mine_schema["properties"] == {}
+    assert set(mine_schema["properties"].keys()) == {"limit", "offset"}
+    assert "user_id" not in mine_schema["properties"]
+    assert "owner_id" not in mine_schema["properties"]
     assert mine_schema["additionalProperties"] is False
 
     bad_gw = httpx.post(

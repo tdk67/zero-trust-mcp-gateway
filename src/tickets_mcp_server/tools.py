@@ -12,7 +12,7 @@ import mcp.types as mcp_types
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, create_model
 
 from src.shared.config import AppConfig
-from src.shared.errors import DependencyUnavailable
+from src.shared.errors import BadRequestError, DependencyUnavailable
 from src.shared.schemas import (
     TICKET_ID_PATTERN,
     CreateTicketRequest,
@@ -196,14 +196,14 @@ _ToolHandler = Callable[
 ]
 
 
-def _extract_valid_ticket_id(arguments: dict[str, Any], correlation_id: str) -> str | tuple[int, dict[str, Any]]:
+def _extract_valid_ticket_id(arguments: dict[str, Any]) -> str:
     ticket_id = str(arguments.get("ticket_id", "")).strip()
     if not _TICKET_ID_RE.fullmatch(ticket_id):
-        return 400, {
-            "error_code": "SCHEMA_VALIDATION_ERROR",
-            "message": f"ticket_id must match {TICKET_ID_PATTERN}",
-            "correlation_id": correlation_id,
-        }
+        raise BadRequestError(
+            f"ticket_id must match {TICKET_ID_PATTERN}",
+            code="SCHEMA_VALIDATION_ERROR",
+            public_message=f"ticket_id must match {TICKET_ID_PATTERN}",
+        )
     return ticket_id
 
 
@@ -315,6 +315,15 @@ class TicketToolRegistry:
                 api_client,
                 idempotency_key,
             )
+        except BadRequestError as exc:
+            return _tool_result(
+                {
+                    "error_code": exc.code,
+                    "message": exc.public_message,
+                    "correlation_id": correlation_id,
+                },
+                is_error=True,
+            )
         except ValidationError as exc:
             return _tool_result(
                 {
@@ -395,9 +404,7 @@ class TicketToolRegistry:
         api_client: TicketsApiClient,
         idempotency_key: str | None,
     ) -> tuple[int, dict[str, Any]]:
-        tid = _extract_valid_ticket_id(arguments, correlation_id)
-        if isinstance(tid, tuple):
-            return tid
+        tid = _extract_valid_ticket_id(arguments)
         triage_req = TriageTicketRequest.model_validate(
             {k: v for k, v in arguments.items() if k != "ticket_id"}
         )
@@ -422,9 +429,7 @@ class TicketToolRegistry:
         api_client: TicketsApiClient,
         idempotency_key: str | None,
     ) -> tuple[int, dict[str, Any]]:
-        tid = _extract_valid_ticket_id(arguments, correlation_id)
-        if isinstance(tid, tuple):
-            return tid
+        tid = _extract_valid_ticket_id(arguments)
         refund_req = RefundTicketRequest.model_validate(
             {k: v for k, v in arguments.items() if k != "ticket_id"}
         )
@@ -451,14 +456,12 @@ class TicketToolRegistry:
     ) -> tuple[int, dict[str, Any]]:
         extra = set(arguments.keys()) - {"ticket_id"}
         if extra:
-            return 400, {
-                "error_code": "SCHEMA_VALIDATION_ERROR",
-                "message": "delete_ticket requires only ticket_id",
-                "correlation_id": correlation_id,
-            }
-        tid = _extract_valid_ticket_id(arguments, correlation_id)
-        if isinstance(tid, tuple):
-            return tid
+            raise BadRequestError(
+                "delete_ticket requires only ticket_id",
+                code="SCHEMA_VALIDATION_ERROR",
+                public_message="delete_ticket requires only ticket_id",
+            )
+        tid = _extract_valid_ticket_id(arguments)
         return await api_client.delete_ticket(
             principal=principal,
             subject_token=subject_token,

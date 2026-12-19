@@ -224,6 +224,7 @@ def test_mcp_gateway_end_to_end_response_scan_and_fail_closed_audit() -> None:
     )
     app = create_app(
         rate_limiter=UnlimitedRateLimiter(),
+        unattended_rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_StubIdp(_alice_principal(exp_ts)),
@@ -352,9 +353,19 @@ def test_mcp_gateway_end_to_end_response_scan_and_fail_closed_audit() -> None:
 
 
 def test_response_pipeline_size_cap_and_fail_fast_wiring() -> None:
-    cfg_raw = load_config(profile="test").model_dump(mode="json")
+    base_cfg = load_config(profile="test")
+    # Config validator rejects max_response_bytes smaller than worst-case page size.
+    cfg_raw = base_cfg.model_dump(mode="json")
     cfg_raw["mcp_gateway"]["max_response_bytes"] = 1024
-    cfg = AppConfig.model_validate(cfg_raw)
+    with pytest.raises(ValueError, match="MAX_TICKET_JSON_BYTES"):
+        AppConfig.model_validate(cfg_raw)
+    cfg = base_cfg.model_copy(
+        update={
+            "mcp_gateway": base_cfg.mcp_gateway.model_copy(
+                update={"max_response_bytes": 1024}
+            )
+        }
+    )
     clock = FrozenClock(datetime(2026, 12, 12, 12, 0, 0, tzinfo=UTC))
     exp_ts = int((clock.now() + timedelta(minutes=5)).timestamp())
 
@@ -363,6 +374,7 @@ def test_response_pipeline_size_cap_and_fail_fast_wiring() -> None:
         with TestClient(
             create_app(
                 rate_limiter=UnlimitedRateLimiter(),
+        unattended_rate_limiter=UnlimitedRateLimiter(),
                 cfg=cfg,
                 clock=clock,
                 idp=_StubIdp(_alice_principal(exp_ts)),
@@ -377,6 +389,7 @@ def test_response_pipeline_size_cap_and_fail_fast_wiring() -> None:
     audit_big = _RecordingAudit()
     app_big = create_app(
         rate_limiter=UnlimitedRateLimiter(),
+        unattended_rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_StubIdp(_alice_principal(exp_ts)),
@@ -400,6 +413,7 @@ def test_response_pipeline_size_cap_and_fail_fast_wiring() -> None:
     audit_jwt = _RecordingAudit()
     app_bad_jwt = create_app(
         rate_limiter=UnlimitedRateLimiter(),
+        unattended_rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_StubIdp(_alice_principal(exp_ts), opaque_hop2=True),
@@ -501,6 +515,7 @@ def test_hitl_resume_response_scan_and_executor_guards() -> None:
     toggler = _ToggleResponseRule(ResponseScanRule(cfg))
     app = create_app(
         rate_limiter=UnlimitedRateLimiter(),
+        unattended_rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_StubIdp(_bob_principal(exp_ts)),
@@ -621,6 +636,7 @@ def test_pagination_limit_offset_works() -> None:
     )
     app = create_app(
         rate_limiter=UnlimitedRateLimiter(),
+        unattended_rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_StubIdp(_bob_principal(exp_ts)),  # Bob has read_all permission for list_all_tickets
@@ -744,6 +760,7 @@ def test_pagination_page_size_within_max_response_bytes() -> None:
     upstream = _StubUpstream(cfg, [big_payload])
     app = create_app(
         rate_limiter=UnlimitedRateLimiter(),
+        unattended_rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_StubIdp(_alice_principal(exp_ts)),

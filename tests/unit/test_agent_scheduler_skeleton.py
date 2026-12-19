@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
@@ -11,14 +13,26 @@ from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
 
 from migrations.runner import MIGRATIONS_DIR, build_alembic_config, build_dbos_migration_url
+from src.agent_scheduler.crypto import InMemoryGrantCipher
 from src.agent_scheduler.db import (
     DynamicDbCredentialProvider,
     build_dbos_config,
     build_dbos_engine,
+    build_sync_openbao_db_refresher,
 )
 from src.agent_scheduler.main import create_app
+from src.agent_scheduler.repository import (
+    GrantRecord,
+    GrantStatus,
+    InMemoryGrantRepository,
+)
+from src.agent_scheduler.schedule_repository import (
+    InMemoryScheduleRunRepository,
+    RunTriggerType,
+    ScheduleRecord,
+)
 from src.shared.config import load_config
-from src.shared.schemas import DbLease
+from src.shared.schemas import DbLease, VerifiedPrincipal
 
 
 def _lease(username: str, password: str) -> DbLease:
@@ -46,6 +60,90 @@ class _FakeDbosRuntime:
 class _FakeOpenBao:
     def __init__(self, *, healthy: bool = True) -> None:
         self.healthy = healthy
+
+
+class _FakeOidcClient:
+    async def exchange_authorization_code(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    async def refresh_offline_token(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    async def exchange_token_for_audience(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    async def revoke_token(self, token: str) -> None:
+        del token
+        return None
+
+
+class _FakeAuthAdapter:
+    def __init__(self, principal: VerifiedPrincipal | None = None) -> None:
+        self._principal = principal
+
+    async def verify_access_token(
+        self, _token: str, *, expected_audience: str
+    ) -> VerifiedPrincipal:
+        del expected_audience
+        assert self._principal is not None
+        return self._principal
+
+
+class _AsyncRecordingLauncher:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    async def __call__(
+        self,
+        *,
+        run_id: str,
+        schedule: ScheduleRecord,
+        grant: GrantRecord,
+        trigger_type: RunTriggerType,
+        slot: datetime | None,
+        late: bool,
+        coalesced: int,
+    ) -> None:
+        self.calls.append(
+            {
+                "run_id": run_id,
+                "schedule_id": schedule.schedule_id,
+                "grant_id": grant.grant_id,
+                "trigger_type": trigger_type,
+                "slot": slot,
+                "late": late,
+                "coalesced": coalesced,
+            }
+        )
+
+
+def _skeleton_app(
+    *,
+    cfg: Any,
+    openbao_client: _FakeOpenBao,
+    provider: DynamicDbCredentialProvider,
+    engine: sa.Engine,
+    factory: Any,
+    grant_repo: InMemoryGrantRepository | None = None,
+    sched_repo: InMemoryScheduleRunRepository | None = None,
+    launcher: _AsyncRecordingLauncher | None = None,
+    auth_adapter: _FakeAuthAdapter | None = None,
+) -> Any:
+    g_repo = grant_repo or InMemoryGrantRepository()
+    s_repo = sched_repo or InMemoryScheduleRunRepository(grant_repo=g_repo)
+    return create_app(
+        cfg=cfg,
+        openbao_client=openbao_client,  # type: ignore[arg-type]
+        credential_provider=provider,
+        engine=engine,
+        dbos_factory=factory,
+        grant_repository=g_repo,
+        grant_cipher=InMemoryGrantCipher(),
+        oidc_client=_FakeOidcClient(),
+        auth_adapter=auth_adapter or _FakeAuthAdapter(),  # type: ignore[arg-type]
+        schedule_repository=s_repo,
+        run_launcher=launcher,
+    )
 
 
 class TestSchedulerConfig:
@@ -85,7 +183,7 @@ class TestSchedulerMigrations:
     def test_scheduler_migration_structure_and_dbos_url(self) -> None:
         cfg = build_alembic_config("scheduler")
         script = ScriptDirectory.from_config(cfg)
-        assert script.get_heads() == ["0001_initial_scheduler"]
+        assert script.get_heads() == ["0002_nullable_run_outcome"]
 
         mig_src = (
             MIGRATIONS_DIR / "scheduler" / "versions" / "0001_initial_scheduler.py"
@@ -139,6 +237,44 @@ class TestDynamicCredentialProviderAndDbosConfig:
         assert provider.current_lease() is not None
         assert provider.current_lease().username == "v-role-2"
 
+    def test_sync_openbao_refresher_does_not_deadlock_event_loop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import httpx
+
+        cfg = load_config(profile="test")
+
+        class _TokenBao:
+            def current_token_snapshot(self) -> str:
+                return "tok-live"
+
+        class _Resp:
+            status_code = 200
+
+            def json(self) -> dict[str, Any]:
+                return {
+                    "lease_id": "lease-sync-1",
+                    "lease_duration": 180,
+                    "data": {"username": "v-sync", "password": "pw-sync"},
+                }
+
+        monkeypatch.setattr(httpx, "get", lambda *_a, **_kw: _Resp())
+        refresher = build_sync_openbao_db_refresher(cfg, _TokenBao(), "scheduler-role")  # type: ignore[arg-type]
+
+        async def _inside_loop() -> DbLease:
+            provider = DynamicDbCredentialProvider.from_config(
+                cfg,
+                refresh_fn=refresher,
+                connect_fn=lambda **_kw: "ok",
+            )
+            assert provider.connect() == "ok"
+            lease = provider.current_lease()
+            assert lease is not None
+            return lease
+
+        lease = asyncio.run(_inside_loop())
+        assert lease.username == "v-sync"
+
     def test_dbos_config_sets_run_migrations_false_and_engine(self) -> None:
         cfg = load_config(profile="test")
         provider = DynamicDbCredentialProvider.from_config(
@@ -174,12 +310,12 @@ class TestAgentSchedulerApp:
             refresh_fn=lambda: _lease("v-1", "pw-1"),
         )
         try:
-            app = create_app(
+            app = _skeleton_app(
                 cfg=cfg,
-                openbao_client=_FakeOpenBao(healthy=True),  # type: ignore[arg-type]
-                credential_provider=provider,
+                openbao_client=_FakeOpenBao(healthy=True),
+                provider=provider,
                 engine=dummy_engine,
-                dbos_factory=_factory,
+                factory=_factory,
             )
             with TestClient(app) as client:
                 resp = client.get("/health")
@@ -207,16 +343,123 @@ class TestAgentSchedulerApp:
             refresh_fn=lambda: _lease("v-1", "pw-1"),
         )
         try:
-            app = create_app(
+            app = _skeleton_app(
                 cfg=cfg,
-                openbao_client=_FakeOpenBao(healthy=False),  # type: ignore[arg-type]
-                credential_provider=provider,
+                openbao_client=_FakeOpenBao(healthy=False),
+                provider=provider,
                 engine=dummy_engine,
-                dbos_factory=_FakeDbosRuntime,
+                factory=_FakeDbosRuntime,
             )
             with TestClient(app) as client:
                 resp = client.get("/health")
                 assert resp.status_code == 503
                 assert resp.json()["status"] == "unhealthy"
+        finally:
+            dummy_engine.dispose()
+
+    def test_startup_fails_fast_when_required_collaborators_missing(self) -> None:
+        cfg = load_config(profile="test")
+        dummy_engine = sa.create_engine("sqlite:///:memory:")
+        provider = DynamicDbCredentialProvider.from_config(
+            cfg,
+            refresh_fn=lambda: _lease("v-1", "pw-1"),
+        )
+        try:
+            app = create_app(
+                cfg=cfg,
+                openbao_client=_FakeOpenBao(healthy=True),  # type: ignore[arg-type]
+                credential_provider=provider,
+                engine=dummy_engine,
+                dbos_factory=_FakeDbosRuntime,
+            )
+            with pytest.raises(RuntimeError, match="missing required collaborators"):
+                with TestClient(app):
+                    pass
+        finally:
+            dummy_engine.dispose()
+
+    def test_run_now_with_default_run_launcher_does_not_500(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from src.agent_scheduler import workflow as wf_mod
+
+        started: list[str] = []
+
+        async def _fake_start(
+            *,
+            run_id: str,
+            schedule: ScheduleRecord,
+            grant: GrantRecord,
+            trigger_type: RunTriggerType,
+            slot: datetime | None,
+            late: bool,
+            coalesced: int,
+        ) -> None:
+            del schedule, grant, trigger_type, slot, late, coalesced
+            started.append(run_id)
+
+        monkeypatch.setattr(wf_mod.DbosRunLauncher, "__call__", lambda _self, **kw: _fake_start(**kw))
+        cfg = load_config(profile="test")
+        now = datetime.now(UTC)
+        grant_repo = InMemoryGrantRepository()
+        sched_repo = InMemoryScheduleRunRepository(grant_repo=grant_repo)
+        grant = asyncio.run(
+            grant_repo.create_grant(
+                GrantRecord(
+                    grant_id="gr-default-1",
+                    owner_sub="agent-1",
+                    action="triage_new_open_tickets",
+                    scopes=("tickets:read_all", "tickets:triage"),
+                    offline_sid="sid-1",
+                    refresh_token_ciphertext="enc:rt",
+                    status=GrantStatus.ACTIVE,
+                    created_at=now,
+                    expires_at=now + timedelta(seconds=300),
+                )
+            )
+        )
+        principal = VerifiedPrincipal(
+            sub="agent-1",
+            azp="web-app",
+            aud=["agent-scheduler-api"],
+            sid="sess-1",
+            email="agent-1@support.local",
+            email_verified=True,
+            roles=frozenset({"support_agent"}),
+            scopes=frozenset({"openid", "grants:manage"}),
+            effective_permissions=frozenset({"grants:manage"}),
+            exp=int((now + timedelta(minutes=10)).timestamp()),
+        )
+        dummy_engine = sa.create_engine("sqlite:///:memory:")
+        provider = DynamicDbCredentialProvider.from_config(
+            cfg,
+            refresh_fn=lambda: _lease("v-1", "pw-1"),
+        )
+        try:
+            # run_launcher intentionally omitted -> defaults to real DbosRunLauncher
+            app = _skeleton_app(
+                cfg=cfg,
+                openbao_client=_FakeOpenBao(healthy=True),
+                provider=provider,
+                engine=dummy_engine,
+                factory=_FakeDbosRuntime,
+                grant_repo=grant_repo,
+                sched_repo=sched_repo,
+                auth_adapter=_FakeAuthAdapter(principal),
+            )
+            with TestClient(app) as client:
+                s_resp = client.post(
+                    "/api/v1/schedules",
+                    headers={"Authorization": "Bearer fake"},
+                    json={"grant_id": grant.grant_id, "interval_seconds": 60},
+                )
+                assert s_resp.status_code == 201
+                sid = s_resp.json()["schedule_id"]
+                r_resp = client.post(
+                    f"/api/v1/schedules/{sid}/run-now",
+                    headers={"Authorization": "Bearer fake"},
+                )
+                assert r_resp.status_code == 201
+                assert started == [r_resp.json()["run_id"]]
         finally:
             dummy_engine.dispose()

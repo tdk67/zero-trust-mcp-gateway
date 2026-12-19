@@ -15,7 +15,13 @@ from src.agent_scheduler.schedule_repository import (
     ScheduleStatus,
 )
 from src.shared.config import AppConfig
-from src.shared.errors import BadRequestError, ConflictError, ForbiddenError, NotFoundError
+from src.shared.errors import (
+    BadRequestError,
+    ConflictError,
+    DependencyUnavailable,
+    ForbiddenError,
+    NotFoundError,
+)
 from src.shared.ports import ClockPort
 from src.shared.schemas import VerifiedPrincipal
 
@@ -48,26 +54,26 @@ class ScheduleService:
             return bounds.default
         return max(bounds.min, min(bounds.max, requested))
 
-    def _require_grant_access(
+    async def _require_grant_access(
         self, grant_id: str, principal: VerifiedPrincipal
     ) -> GrantRecord:
-        grant = self._grant_repo.get_by_id(grant_id)
+        grant = await self._grant_repo.get_by_id(grant_id)
         if grant is None:
             raise NotFoundError(f"Grant {grant_id!r} not found")
         if not _is_admin(principal) and grant.owner_sub != principal.sub:
             raise ForbiddenError("Only the grant owner or an admin may access this grant")
         return grant
 
-    def _require_schedule_access(
+    async def _require_schedule_access(
         self, schedule_id: str, principal: VerifiedPrincipal
     ) -> tuple[ScheduleRecord, GrantRecord]:
-        schedule = self._repo.get_schedule(schedule_id)
+        schedule = await self._repo.get_schedule(schedule_id)
         if schedule is None:
             raise NotFoundError(f"Schedule {schedule_id!r} not found")
-        grant = self._require_grant_access(schedule.grant_id, principal)
+        grant = await self._require_grant_access(schedule.grant_id, principal)
         return schedule, grant
 
-    def create_schedule(
+    async def create_schedule(
         self,
         *,
         principal: VerifiedPrincipal,
@@ -76,7 +82,7 @@ class ScheduleService:
         approval_window_seconds: int | None = None,
     ) -> ScheduleRecord:
         """Create a recurring ACTIVE schedule attached to an ACTIVE grant owned by principal."""
-        grant = self._grant_repo.get_by_id(grant_id)
+        grant = await self._grant_repo.get_by_id(grant_id)
         if grant is None:
             raise NotFoundError(f"Grant {grant_id!r} not found")
         if grant.owner_sub != principal.sub:
@@ -105,22 +111,22 @@ class ScheduleService:
             status=ScheduleStatus.ACTIVE,
             consecutive_failures=0,
         )
-        return self._repo.create_schedule(record)
+        return await self._repo.create_schedule(record)
 
-    def pause_schedule(
+    async def pause_schedule(
         self, *, principal: VerifiedPrincipal, schedule_id: str
     ) -> ScheduleRecord:
-        schedule, _ = self._require_schedule_access(schedule_id, principal)
+        schedule, _ = await self._require_schedule_access(schedule_id, principal)
         if schedule.status == ScheduleStatus.ENDED:
             raise ConflictError("Cannot pause an ENDED schedule")
         if schedule.status == ScheduleStatus.PAUSED:
             return schedule
-        return self._repo.update_schedule(schedule_id, status=ScheduleStatus.PAUSED)
+        return await self._repo.update_schedule(schedule_id, status=ScheduleStatus.PAUSED)
 
-    def resume_schedule(
+    async def resume_schedule(
         self, *, principal: VerifiedPrincipal, schedule_id: str
     ) -> ScheduleRecord:
-        schedule, grant = self._require_schedule_access(schedule_id, principal)
+        schedule, grant = await self._require_schedule_access(schedule_id, principal)
         if schedule.status == ScheduleStatus.ENDED:
             raise ConflictError("Cannot resume an ENDED schedule")
         now = self._clock.now()
@@ -130,30 +136,30 @@ class ScheduleService:
             )
         if schedule.status == ScheduleStatus.ACTIVE:
             return schedule
-        return self._repo.update_schedule(
+        return await self._repo.update_schedule(
             schedule_id,
             status=ScheduleStatus.ACTIVE,
             consecutive_failures=0,
             next_due_at=max(schedule.next_due_at, now),
         )
 
-    def end_schedule(
+    async def end_schedule(
         self, *, principal: VerifiedPrincipal, schedule_id: str
     ) -> ScheduleRecord:
-        schedule, _ = self._require_schedule_access(schedule_id, principal)
+        schedule, _ = await self._require_schedule_access(schedule_id, principal)
         if schedule.status == ScheduleStatus.ENDED:
             return schedule
-        return self._repo.update_schedule(
+        return await self._repo.update_schedule(
             schedule_id,
             status=ScheduleStatus.ENDED,
             pending_late=False,
         )
 
-    def run_now(
+    async def run_now(
         self, *, principal: VerifiedPrincipal, schedule_id: str
     ) -> RunRecord:
         """Trigger an immediate non-overlapping manual run for a schedule."""
-        schedule, grant = self._require_schedule_access(schedule_id, principal)
+        schedule, grant = await self._require_schedule_access(schedule_id, principal)
         if schedule.status == ScheduleStatus.ENDED:
             raise ConflictError("Cannot run an ENDED schedule")
         now = self._clock.now()
@@ -167,7 +173,11 @@ class ScheduleService:
                 details={"active_run_id": schedule.active_run_id},
             )
         if self._run_launcher is None:
-            raise RuntimeError("Run launcher is not configured for agent-scheduler")
+            raise DependencyUnavailable(
+                "Run launcher is not configured for agent-scheduler",
+                code="SCHEDULER_MISCONFIGURED",
+                public_message="Scheduler execution engine is not configured.",
+            )
 
         run_id = f"{schedule_id}:manual:{uuid.uuid4().hex[:12]}"
         run_record = RunRecord(
@@ -183,12 +193,12 @@ class ScheduleService:
             finished_at=None,
             report=None,
         )
-        created = self._repo.create_run(run_record)
-        updated_schedule = self._repo.update_schedule(
+        created = await self._repo.create_run(run_record)
+        updated_schedule = await self._repo.update_schedule(
             schedule.schedule_id,
             active_run_id=run_id,
         )
-        self._run_launcher(
+        await self._run_launcher(
             run_id=run_id,
             schedule=updated_schedule,
             grant=grant,
@@ -199,22 +209,22 @@ class ScheduleService:
         )
         return created
 
-    def list_schedules(
+    async def list_schedules(
         self,
         *,
         principal: VerifiedPrincipal,
         grant_id: str | None = None,
     ) -> list[ScheduleRecord]:
         owner_filter = None if _is_admin(principal) else principal.sub
-        return self._repo.list_schedules(grant_id=grant_id, owner_sub=owner_filter)
+        return await self._repo.list_schedules(grant_id=grant_id, owner_sub=owner_filter)
 
-    def get_schedule(
+    async def get_schedule(
         self, *, principal: VerifiedPrincipal, schedule_id: str
     ) -> ScheduleRecord:
-        schedule, _ = self._require_schedule_access(schedule_id, principal)
+        schedule, _ = await self._require_schedule_access(schedule_id, principal)
         return schedule
 
-    def list_runs(
+    async def list_runs(
         self,
         *,
         principal: VerifiedPrincipal,
@@ -222,15 +232,21 @@ class ScheduleService:
         grant_id: str | None = None,
     ) -> list[RunRecord]:
         owner_filter = None if _is_admin(principal) else principal.sub
-        return self._repo.list_runs(
+        return await self._repo.list_runs(
             owner_sub=owner_filter,
             schedule_id=schedule_id,
             grant_id=grant_id,
         )
 
-    def get_run(self, *, principal: VerifiedPrincipal, run_id: str) -> RunRecord:
-        run = self._repo.get_run(run_id)
+    async def get_run(self, *, principal: VerifiedPrincipal, run_id: str) -> RunRecord:
+        run = await self._repo.get_run(run_id)
         if run is None:
             raise NotFoundError(f"Run {run_id!r} not found")
-        self._require_grant_access(run.grant_id, principal)
+        await self._require_grant_access(run.grant_id, principal)
         return run
+
+    async def verify_schedule_belongs_to_grant(
+        self, *, schedule_id: str, grant_id: str
+    ) -> bool:
+        schedule = await self._repo.get_schedule(schedule_id)
+        return schedule is not None and schedule.grant_id == grant_id

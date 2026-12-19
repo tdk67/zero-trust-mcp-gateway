@@ -151,6 +151,11 @@ class CustomerTicketRecord(_StrictDTO):
     created_at: AwareDatetime
 
 
+class IdempotencyStatus(StrEnum):
+    IN_PROGRESS = "IN_PROGRESS"
+    COMPLETED = "COMPLETED"
+
+
 class IdempotencyRecord(_StrictDTO):
     """Stored response record for HTTP Idempotency-Key replay and conflict detection."""
 
@@ -158,7 +163,8 @@ class IdempotencyRecord(_StrictDTO):
     principal_sub: str = Field(min_length=1)
     azp: str = Field(min_length=1)
     request_sha256: str = Field(min_length=64, max_length=64)
-    status_code: int = Field(ge=100, le=599)
+    status: IdempotencyStatus = IdempotencyStatus.COMPLETED
+    status_code: int | None = Field(default=None, ge=100, le=599)
     response_body: dict[str, Any] | None = None
     created_at: AwareDatetime
 

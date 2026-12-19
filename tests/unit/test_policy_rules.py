@@ -54,6 +54,7 @@ def _build_gateway_harness() -> tuple[Any, _UpstreamWithRealSchemas, _InMemoryAu
     audit = _InMemoryAudit()
     app = create_app(
         rate_limiter=UnlimitedRateLimiter(),
+        unattended_rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_FakeIdp(tokens),
@@ -274,6 +275,7 @@ def test_policy_registry_response_rules_and_rate_limit_decision() -> None:
     assert issubclass(RateLimitExceededError, Exception)
     app = create_app(
         rate_limiter=UnlimitedRateLimiter(),
+        unattended_rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_FakeIdp({"alice": _principal("customer", {"tickets:read_own"}, exp_ts)}),

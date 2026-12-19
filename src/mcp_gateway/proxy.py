@@ -172,7 +172,7 @@ class McpGatewayProxy:
                 subject_token=subject_token,
                 audience=target_aud,
                 scope=full_scope,
-                requested_token_type=RequestedTokenType.REFRESH_TOKEN,
+                requested_token_type=RequestedTokenType.ACCESS_TOKEN,
             ),
         )
         return exchanged.access_token

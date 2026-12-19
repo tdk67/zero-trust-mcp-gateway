@@ -45,6 +45,14 @@ class OfflineOidcClientPort(Protocol):
 
     async def refresh_offline_token(self, refresh_token: str) -> TokenExchangeResult: ...
 
+    async def exchange_token_for_audience(
+        self,
+        subject_token: str,
+        *,
+        audience: str,
+        scopes: tuple[str, ...],
+    ) -> TokenExchangeResult: ...
+
     async def revoke_token(self, token: str) -> None: ...
 
 
@@ -234,6 +242,52 @@ class KeycloakOfflineOidcClient:
             raise IdpUnavailable(
                 f"Offline token refresh returned unexpected HTTP {status}",
                 log_context={"status_code": status},
+            )
+        return self._parse_token_response(body)
+
+    async def exchange_token_for_audience(
+        self,
+        subject_token: str,
+        *,
+        audience: str,
+        scopes: tuple[str, ...],
+    ) -> TokenExchangeResult:
+        """Plain RFC 8693 Hop 1 token exchange narrowing aud to a single downstream target."""
+        secret = await self._resolve_secret()
+        scope_parts = [f"aud-{audience}", *(s for s in scopes if s and not s.startswith("aud-"))]
+        status, body = await self._post_form(
+            self._token_endpoint,
+            {
+                "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+                "client_id": self._client_id,
+                "client_secret": secret,
+                "subject_token": subject_token,
+                "subject_token_type": "urn:ietf:params:oauth:token-type:access_token",
+                "audience": audience,
+                "scope": " ".join(scope_parts),
+            },
+        )
+        if status >= 500:
+            raise IdpUnavailable(
+                f"Token exchange returned HTTP {status}",
+                log_context={"status_code": status, "audience": audience},
+            )
+        err_code = str(body.get("error", "")) if isinstance(body, dict) else ""
+        if status in (400, 401) or err_code in {"invalid_grant", "not_allowed"}:
+            if err_code in {"invalid_client", "unauthorized_client"}:
+                self._cached_secret = None
+                raise IdpUnavailable(
+                    f"OIDC client auth failed during token exchange ({err_code})",
+                    log_context={"status_code": status, "error": err_code},
+                )
+            raise GrantRefreshFailedError(
+                f"Token exchange rejected ({err_code or status})",
+                details={"error": err_code or f"http_{status}", "audience": audience},
+            )
+        if status != 200:
+            raise IdpUnavailable(
+                f"Token exchange returned unexpected HTTP {status}",
+                log_context={"status_code": status, "audience": audience},
             )
         return self._parse_token_response(body)
 

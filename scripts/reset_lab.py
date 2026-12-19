@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -60,7 +61,10 @@ def reset_lab_via_api(
     started = time.monotonic()
     resp = httpx.post(
         f"{base}/api/v1/admin/reset",
-        headers={"Authorization": f"Bearer {tok}"},
+        headers={
+            "Authorization": f"Bearer {tok}",
+            "Idempotency-Key": f"reset-{uuid.uuid4().hex}",
+        },
         timeout=float(cfg.timeouts.http_seconds),
     )
     elapsed = time.monotonic() - started

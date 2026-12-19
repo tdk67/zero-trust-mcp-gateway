@@ -27,7 +27,10 @@ def test_at_1_1_manual_manager_delete_succeeds_and_resets(
 ) -> None:
     """AT-1.1: Support Manager manual UI/BFF session deletes T-005 (204)."""
     bob = bff_login("bob", None)
-    del_r = bob.delete(f"{bff_base_url}/api/tickets/T-005")
+    del_r = bob.delete(
+        f"{bff_base_url}/api/tickets/T-005",
+        headers={"Idempotency-Key": "at1-delete-t005"},
+    )
     assert del_r.status_code == 204
     assert bob.get(f"{bff_base_url}/api/tickets/T-005").status_code == 404
     reset_lab()

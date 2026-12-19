@@ -14,7 +14,7 @@ import os
 
 import pytest
 
-from src.agent_scheduler.adapters import DECISION_API_KEY_ENV, JevDecisionAdapter
+from src.agent_scheduler.adapters import JevDecisionAdapter
 from src.agent_scheduler.decision_helpers import compute_triage_auto_score
 from src.shared.config import load_config
 
@@ -22,10 +22,10 @@ pytestmark = pytest.mark.live_decision
 
 
 def test_live_decision_provider_returns_valid_triage_probabilities() -> None:
-    if not os.environ.get(DECISION_API_KEY_ENV, "").strip():
-        pytest.skip(f"{DECISION_API_KEY_ENV} is not set")
-
     cfg = load_config()
+    key_env = cfg.decision.api_key_env
+    if not os.environ.get(key_env, "").strip():
+        pytest.skip(f"{key_env} is not set")
     questions = [
         q.model_dump() for q in cfg.decision.questions["triage_new_open_tickets"]
     ]

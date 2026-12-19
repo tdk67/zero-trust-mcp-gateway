@@ -93,8 +93,9 @@ async def execute_claimed_hitl_call(
         token_g = await exchange_hop2()
         token_g_summary = extract_token_summary(token_g)
         call_kwargs: dict[str, Any] = {"hitl_assertion": jws}
-        if meta is not None:
-            call_kwargs["meta"] = meta
+        effective_meta = dict(meta) if meta is not None else {}
+        effective_meta.setdefault("idempotency_key", f"hitl:{claimed.approval_id}")
+        call_kwargs["meta"] = effective_meta
         raw_result = await upstream.call_tool(
             target_server,
             bare_tool,

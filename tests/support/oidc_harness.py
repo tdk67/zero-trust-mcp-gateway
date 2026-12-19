@@ -507,3 +507,117 @@ class KeycloakAdminClient:
         if ids:
             del_r = httpx.request("DELETE", f"{mailpit}/messages", json={"IDs": ids}, timeout=http_to)
             del_r.raise_for_status()
+
+
+def complete_mailpit_self_registration(
+    cfg: HarnessSettings | AppConfig | dict[str, Any],
+    *,
+    email: str,
+    password: str,
+    first_name: str = "Self",
+    last_name: str = "Registered",
+) -> None:
+    """Register via Keycloak UI, verify email through Mailpit, and handle KC 26.7+ UPDATE_PASSWORD."""
+    from bs4 import BeautifulSoup
+
+    settings = _to_settings(cfg)
+    base = settings.keycloak_front_url.rstrip("/")
+    mailpit = settings.mailpit_api_url.rstrip("/")
+
+    with httpx.Client(timeout=settings.http_seconds, follow_redirects=False) as client:
+        auth_r, jar, _, _ = start_authorize(client, settings, scope="openid aud-web-app")
+        soup = BeautifulSoup(auth_r.text, "html.parser")
+        reg_link = soup.find("a", href=lambda h: h and "registration" in h)
+        assert reg_link is not None
+        reg_url = reg_link["href"]
+        if reg_url.startswith("/"):
+            reg_url = base + reg_url
+
+        reg_page = client.get(reg_url, headers=cookie_header(jar))
+        merge_kc_cookies(jar, reg_page)
+        reg_form = BeautifulSoup(reg_page.text, "html.parser").find("form", id="kc-register-form")
+        assert reg_form is not None
+
+        form_data: dict[str, str] = {
+            "firstName": first_name,
+            "lastName": last_name,
+            "email": email,
+            "username": email,
+        }
+        # Older Keycloak flows include password inputs on the registration form;
+        # Keycloak 26.7.5 defaults to email-first registration + UPDATE_PASSWORD after verification.
+        input_names = {i.get("name") for i in reg_form.find_all("input")}
+        if "password" in input_names:
+            form_data["password"] = password
+        if "password-confirm" in input_names:
+            form_data["password-confirm"] = password
+
+        submit_r = client.post(
+            reg_form["action"],
+            headers=cookie_header(jar),
+            data=form_data,
+        )
+        merge_kc_cookies(jar, submit_r)
+        assert submit_r.status_code in (200, 302)
+        if submit_r.status_code == 302:
+            req_act = client.get(submit_r.headers["location"], headers=cookie_header(jar))
+            merge_kc_cookies(jar, req_act)
+            assert req_act.status_code == 200
+
+        # Pre-verification login must be blocked
+        pre_verify_resp, _, _ = headless_pkce_attempt_login(settings, email, password)
+        assert "code=" not in pre_verify_resp.headers.get("location", "")
+
+        verify_link = None
+        for _ in range(settings.mailpit_poll_attempts):
+            msgs = httpx.get(
+                f"{mailpit}/messages", timeout=settings.mailpit_http_seconds
+            ).json().get("messages", [])
+            for m in msgs:
+                if any(email in (t.get("Address") or "") for t in m.get("To", [])):
+                    detail = httpx.get(
+                        f"{mailpit}/message/{m['ID']}",
+                        timeout=settings.mailpit_http_seconds,
+                    ).json()
+                    html_or_text = detail.get("HTML") or detail.get("Text") or ""
+                    a = BeautifulSoup(html_or_text, "html.parser").find(
+                        "a", href=lambda h: h and "action-token" in h
+                    )
+                    if a:
+                        verify_link = a["href"]
+                        break
+            if verify_link:
+                break
+            time.sleep(settings.mailpit_poll_interval_seconds)
+        assert verify_link is not None
+
+        vr = client.get(verify_link, headers=cookie_header(jar), follow_redirects=False)
+        merge_kc_cookies(jar, vr)
+        if vr.status_code in (302, 303) and vr.headers.get("location", "").startswith(base):
+            vr = client.get(
+                vr.headers["location"], headers=cookie_header(jar), follow_redirects=False
+            )
+            merge_kc_cookies(jar, vr)
+        assert vr.status_code in (200, 302, 303)
+
+        # Keycloak 26.7.5 redirects to UPDATE_PASSWORD required action after email verification.
+        if vr.status_code == 200:
+            pw_form = BeautifulSoup(vr.text, "html.parser").find(
+                "form", id="kc-passwd-update-form"
+            )
+            if pw_form is not None:
+                pw_action = pw_form["action"]
+                if pw_action.startswith("/"):
+                    pw_action = base + pw_action
+                pw_r = client.post(
+                    pw_action,
+                    headers=cookie_header(jar),
+                    data={
+                        "password-new": password,
+                        "password-confirm": password,
+                    },
+                )
+                merge_kc_cookies(jar, pw_r)
+                assert pw_r.status_code in (200, 302, 303), (
+                    f"UPDATE_PASSWORD failed: {pw_r.status_code} {pw_r.text[:300]}"
+                )

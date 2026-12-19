@@ -42,7 +42,10 @@ from src.mcp_gateway.rules.privilege_ceiling import (
 from src.mcp_gateway.rules.response_scan import ResponseScanRule
 from src.mcp_gateway.rules.schema_validation import SchemaValidationRule
 from src.mcp_gateway.rules.tool_pin import ToolPinRule
-from src.mcp_gateway.rules.unattended_ceiling import UnattendedCeilingRule
+from src.mcp_gateway.rules.unattended_ceiling import (
+    HttpUnattendedActionResolver,
+    UnattendedCeilingRule,
+)
 from src.shared.audit_client import (
     AsyncpgAuditPool,
     AuditClient,
@@ -70,6 +73,7 @@ from src.shared.ports import (
     SystemClock,
     TokenIntrospectionPort,
     ToolPinRepositoryPort,
+    UnattendedActionResolverPort,
 )
 from src.shared.schemas import ToolDescriptor, VerifiedPrincipal
 from src.shared.service_runtime import (
@@ -117,6 +121,7 @@ class _RuntimeState:
         secrets: SecretsPort | None,
         tool_pin_repo: ToolPinRepositoryPort | None,
         introspector: TokenIntrospectionPort | None,
+        action_resolver: UnattendedActionResolverPort | None,
     ) -> None:
         self.cfg = cfg
         self.clock = clock
@@ -131,6 +136,7 @@ class _RuntimeState:
         self.secrets = secrets
         self.tool_pin_repo = tool_pin_repo
         self.introspector = introspector
+        self.action_resolver = action_resolver
         self.openbao_client: OpenBaoClient | None = None
         self.telemetry_service: TelemetryService | None = None
         self.gateway_pool: HotSwappableAsyncpgPool | None = None
@@ -159,6 +165,7 @@ def create_app(
     rate_limiter: RateLimiterPort | None = None,
     unattended_rate_limiter: RateLimiterPort | None = None,
     introspector: TokenIntrospectionPort | None = None,
+    action_resolver: UnattendedActionResolverPort | None = None,
 ) -> FastAPI:
     """Create the mcp-gateway FastAPI + low-level MCP Streamable HTTP app."""
     resolved_cfg = cfg if cfg is not None else load_config()
@@ -178,6 +185,7 @@ def create_app(
         secrets=secrets,
         tool_pin_repo=tool_pin_repo,
         introspector=introspector,
+        action_resolver=action_resolver,
     )
 
     async def _on_list_tools(
@@ -238,6 +246,7 @@ def create_app(
         owns_upstream = state.upstream is None
         owns_audit = state.audit is None
         owns_introspector = state.introspector is None
+        owns_action_resolver = state.action_resolver is None
         if owns_idp or owns_audit:
             bao = await startup_openbao_from_config(resolved_cfg, resolved_clock)
             state.openbao_client = bao
@@ -346,7 +355,11 @@ def create_app(
                     time_window_seconds=rate_cfg.time_window_seconds,
                 )
             u_limiter = unattended_rate_limiter
-            if u_limiter is None and state.gateway_pool is not None:
+            if u_limiter is None:
+                if state.gateway_pool is None:
+                    raise RuntimeError(
+                        "unattended_rate_limiter must be configured when gateway_pool is not initialized"
+                    )
                 u_rate_cfg = resolved_cfg.mcp_rate_limit_unattended
                 u_limiter = RateLimiter(
                     pool=state.gateway_pool,
@@ -354,6 +367,8 @@ def create_app(
                     count=u_rate_cfg.requests_per_window,
                     time_window_seconds=u_rate_cfg.window_seconds,
                 )
+            if state.action_resolver is None:
+                state.action_resolver = HttpUnattendedActionResolver.from_config(resolved_cfg)
             state.policy = PolicyRegistry(
                 request_rules=[
                     JwtAuthRule(
@@ -365,6 +380,7 @@ def create_app(
                     UnattendedCeilingRule(
                         cfg=resolved_cfg,
                         introspector=state.introspector,
+                        action_resolver=state.action_resolver,
                     ),
                     RateLimitRule(
                         limiter=limiter,
@@ -444,6 +460,12 @@ def create_app(
                     and hasattr(state.introspector, "aclose")
                 ):
                     await state.introspector.aclose()
+                if (
+                    owns_action_resolver
+                    and state.action_resolver is not None
+                    and hasattr(state.action_resolver, "aclose")
+                ):
+                    await state.action_resolver.aclose()
                 if state.gateway_pool is not None:
                     await state.gateway_pool.close()
                 if state.audit_writer_pool is not None:

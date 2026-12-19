@@ -11,10 +11,11 @@ from fastapi.testclient import TestClient
 from src.shared.config import load_config
 from src.shared.errors import UnprocessableEntityError
 from src.shared.schemas import AuditDecision
+from src.tickets_api.idempotency import execute_idempotent_request
 from src.tickets_api.repository import PostgresTicketRepository
 from src.tickets_api.seed import build_seed_tickets
 from tests.support.clocks import FrozenClock
-from tests.unit.test_tickets_service import _make_ticket_harness
+from tests.unit._tickets_fixtures import _InMemoryTicketRepo, _make_ticket_harness
 
 
 def test_seed_charge_amount_cents_matches_design_contract() -> None:
@@ -303,3 +304,141 @@ def test_customer_projection_omits_internal_note_and_draft_reply() -> None:
         for t in cust_mine.json()["tickets"]:
             assert "internal_note" not in t
             assert "draft_reply" not in t
+
+
+def test_atomic_idempotency_concurrency_failure_release_and_prune() -> None:
+    from src.shared.errors import ConflictError
+    from src.shared.schemas import VerifiedPrincipal
+
+    cfg = load_config(profile="test")
+    clock = FrozenClock(datetime(2026, 12, 12, 12, 0, 0, tzinfo=UTC))
+    repo = _InMemoryTicketRepo(cfg, clock)
+    principal = VerifiedPrincipal(
+        sub="alice-sub",
+        azp="web-app",
+        aud=["tickets-api"],
+        email="alice@support.local",
+        email_verified=True,
+        roles=frozenset({"customer"}),
+        scopes=frozenset({"tickets:create"}),
+        effective_permissions=frozenset({"tickets:create"}),
+        exp=int((clock.now() + timedelta(minutes=5)).timestamp()),
+    )
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    executions = 0
+
+    async def _slow_action() -> tuple[int, dict[str, object]]:
+        nonlocal executions
+        executions += 1
+        entered.set()
+        await release.wait()
+        return 201, {"ok": True}
+
+    async def _race() -> tuple[tuple[int, dict[str, object] | None], str]:
+        task1 = asyncio.create_task(
+            execute_idempotent_request(
+                repo=repo,
+                clock=clock,
+                retention_seconds=cfg.idempotency.retention_seconds,
+                principal=principal,
+                idempotency_key="race-key-1",
+                method="POST",
+                path="/api/v1/tickets",
+                payload={"subject": "Race", "body": "Body"},
+                action=_slow_action,
+            )
+        )
+        await entered.wait()
+        second_err = ""
+        try:
+            await execute_idempotent_request(
+                repo=repo,
+                clock=clock,
+                retention_seconds=cfg.idempotency.retention_seconds,
+                principal=principal,
+                idempotency_key="race-key-1",
+                method="POST",
+                path="/api/v1/tickets",
+                payload={"subject": "Race", "body": "Body"},
+                action=_slow_action,
+            )
+        except ConflictError as exc:
+            second_err = exc.code
+        release.set()
+        res1 = await task1
+        return res1, second_err
+
+    res1, second_err = asyncio.run(_race())
+    assert executions == 1
+    assert res1 == (201, {"ok": True})
+    assert second_err == "IDEMPOTENCY_IN_PROGRESS"
+
+    # Failed action releases IN_PROGRESS reservation so a subsequent retry succeeds.
+    async def _fail_once() -> tuple[int, dict[str, object]]:
+        raise RuntimeError("transient db error")
+
+    async def _succeed() -> tuple[int, dict[str, object]]:
+        return 201, {"retried": True}
+
+    with pytest.raises(RuntimeError, match="transient"):
+        asyncio.run(
+            execute_idempotent_request(
+                repo=repo,
+                clock=clock,
+                retention_seconds=cfg.idempotency.retention_seconds,
+                principal=principal,
+                idempotency_key="fail-key-1",
+                method="POST",
+                path="/api/v1/tickets",
+                payload={"subject": "Retry", "body": "Body"},
+                action=_fail_once,
+            )
+        )
+    retry_res = asyncio.run(
+        execute_idempotent_request(
+            repo=repo,
+            clock=clock,
+            retention_seconds=cfg.idempotency.retention_seconds,
+            principal=principal,
+            idempotency_key="fail-key-1",
+            method="POST",
+            path="/api/v1/tickets",
+            payload={"subject": "Retry", "body": "Body"},
+            action=_succeed,
+        )
+    )
+    assert retry_res == (201, {"retried": True})
+
+    # Prune deletes only expired records.
+    clock.advance(timedelta(seconds=cfg.idempotency.retention_seconds + 1).total_seconds())
+    asyncio.run(
+        execute_idempotent_request(
+            repo=repo,
+            clock=clock,
+            retention_seconds=cfg.idempotency.retention_seconds,
+            principal=principal,
+            idempotency_key="fresh-key-1",
+            method="POST",
+            path="/api/v1/tickets",
+            payload={"subject": "Fresh", "body": "Body"},
+            action=_succeed,
+        )
+    )
+    pruned = asyncio.run(
+        repo.prune_expired_idempotency_keys(
+            now=clock.now(),
+            retention_seconds=cfg.idempotency.retention_seconds,
+        )
+    )
+    assert pruned == 2
+    assert list(repo._idempotency.keys()) == [("fresh-key-1", "alice-sub", "web-app")]
+
+
+def test_postgres_idempotency_uses_do_nothing_not_do_update() -> None:
+    from pathlib import Path
+
+    repo_src = Path("src/tickets_api/repository.py").read_text(encoding="utf-8")
+    assert "ON CONFLICT (key, principal_sub, azp) DO NOTHING" in repo_src
+    assert "DO UPDATE" not in repo_src

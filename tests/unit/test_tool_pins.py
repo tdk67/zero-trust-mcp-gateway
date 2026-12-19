@@ -209,6 +209,7 @@ def test_prm_metadata_and_namespacing_collision_prevention() -> None:
 
     app = create_app(
         rate_limiter=UnlimitedRateLimiter(),
+        unattended_rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_FakeIdp({"alice": _alice_principal(exp_ts)}),
@@ -290,6 +291,7 @@ def test_full_descriptor_rug_pull_non_dos_quarantine_unpinned_and_reset() -> Non
 
     app = create_app(
         rate_limiter=UnlimitedRateLimiter(),
+        unattended_rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_FakeIdp({"alice": _alice_principal(exp_ts)}),
@@ -464,6 +466,7 @@ def test_duplicate_descriptors_cold_cache_order_and_fail_closed_audit() -> None:
 
     app = create_app(
         rate_limiter=UnlimitedRateLimiter(),
+        unattended_rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg_live,
         clock=clock,
         idp=_FakeIdp({"alice": _alice_principal(exp_ts), "bob": _bob_principal(exp_ts)}),

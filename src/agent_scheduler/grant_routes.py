@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Request, status
+from fastapi import APIRouter, Query, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.agent_scheduler.grant_service import GrantService
+from src.agent_scheduler.schedule_service import ScheduleService
 from src.shared.config import AppConfig
-from src.shared.errors import ForbiddenError
+from src.shared.errors import ForbiddenError, NotFoundError
 from src.shared.jwt_auth import JwtAuthAdapter
 from src.shared.schemas import VerifiedPrincipal
 from src.shared.service_runtime import extract_bearer_token
@@ -89,7 +90,7 @@ def build_grant_router(
     @router.get("")
     async def list_grants(request: Request) -> JSONResponse:
         principal = await _require_principal(request)
-        grants = _service().list_grants(principal.sub)
+        grants = await _service().list_grants(principal.sub)
         return JSONResponse(
             status_code=200,
             content=[g.to_public_dict() for g in grants],
@@ -98,7 +99,7 @@ def build_grant_router(
     @router.get("/{grant_id}")
     async def get_grant(grant_id: str, request: Request) -> JSONResponse:
         principal = await _require_principal(request)
-        grant = _service().get_grant(
+        grant = await _service().get_grant(
             grant_id,
             actor_sub=principal.sub,
             is_admin=_is_admin(principal),
@@ -114,5 +115,40 @@ def build_grant_router(
             is_admin=_is_admin(principal),
         )
         return JSONResponse(status_code=200, content=grant.to_public_dict())
+
+    return router
+
+
+def build_internal_router(
+    *,
+    get_grant_service: Any,
+    get_schedule_service: Any,
+) -> APIRouter:
+    """Internal service-network router for mcp-gateway per-action grant resolution."""
+    router = APIRouter(prefix="/internal/v1/grants", tags=["internal"])
+
+    @router.get("/{grant_id}/action")
+    async def resolve_grant_action(
+        grant_id: str,
+        offline_sid: str = Query(min_length=1),
+        schedule_id: str | None = Query(default=None),
+    ) -> JSONResponse:
+        grant_svc: GrantService = get_grant_service()
+        grant = await grant_svc.resolve_active_grant_action(
+            grant_id=grant_id,
+            offline_sid=offline_sid,
+        )
+        if schedule_id is not None:
+            sched_svc: ScheduleService = get_schedule_service()
+            ok = await sched_svc.verify_schedule_belongs_to_grant(
+                schedule_id=schedule_id,
+                grant_id=grant.grant_id,
+            )
+            if not ok:
+                raise NotFoundError("Schedule not found for grant")
+        return JSONResponse(
+            status_code=200,
+            content={"grant_id": grant.grant_id, "action": grant.action},
+        )
 
     return router

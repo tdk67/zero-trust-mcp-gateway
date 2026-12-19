@@ -12,6 +12,33 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, create_model, model_validator
 
+from src.shared.config_scheduler import (
+    MAX_TICKET_JSON_BYTES,
+    DecisionConfig,
+    DecisionQuestionConfig,
+    DecisionTemplateConfig,
+    IdempotencyConfig,
+    RefundsConfig,
+    SchedulerActionConfig,
+    SchedulerConfig,
+    UnattendedRateLimitConfig,
+    UnattendedWindowSecondsConfig,
+    validate_milestone_d_invariants,
+)
+
+__all__ = [
+    "MAX_TICKET_JSON_BYTES",
+    "DecisionConfig",
+    "DecisionQuestionConfig",
+    "DecisionTemplateConfig",
+    "IdempotencyConfig",
+    "RefundsConfig",
+    "SchedulerActionConfig",
+    "SchedulerConfig",
+    "UnattendedRateLimitConfig",
+    "UnattendedWindowSecondsConfig",
+]
+
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 DEFAULT_CONFIG_PATH = ROOT_DIR / "config.json"
 
@@ -203,24 +230,6 @@ class TicketsConfig(_StrictModel):
     default_page_size: int = Field(ge=1, le=1000)
 
 
-class IdempotencyConfig(_StrictModel):
-    retention_seconds: int = Field(ge=60, le=2_592_000)
-
-
-class UnattendedWindowSecondsConfig(_StrictModel):
-    min: int = Field(ge=1)
-    default: int = Field(ge=1)
-    max: int = Field(ge=1)
-
-    @model_validator(mode="after")
-    def _validate_bounds(self) -> UnattendedWindowSecondsConfig:
-        if not (self.min <= self.default <= self.max):
-            raise ValueError(
-                "hitl.unattended_window_seconds invariant violated: min <= default <= max"
-            )
-        return self
-
-
 class HitlConfig(_StrictModel):
     assertion_issuer: NonEmptyStr
     approval_ttl_seconds: int = Field(ge=1, le=300)
@@ -235,10 +244,6 @@ class HitlConfig(_StrictModel):
     max_refund_amount_cents: int = Field(ge=1)
 
 
-class RefundsConfig(_StrictModel):
-    unattended_cap_cents: int = Field(ge=1)
-
-
 class RateLimitBucketConfig(_StrictModel):
     count: int = Field(ge=1)
     time_window_seconds: int = Field(ge=1)
@@ -251,49 +256,6 @@ class ApisixRateLimitConfig(RateLimitBucketConfig):
 class RateLimitsConfig(_StrictModel):
     mcp_gateway: RateLimitBucketConfig
     apisix: ApisixRateLimitConfig
-
-
-class UnattendedRateLimitConfig(_StrictModel):
-    requests_per_window: int = Field(ge=1)
-    window_seconds: int = Field(ge=1)
-
-
-class SchedulerActionConfig(_StrictModel):
-    required_role: NonEmptyStr
-    scopes: list[NonEmptyStr] = Field(min_length=1)
-    tool_allowlist: list[NonEmptyStr] = Field(min_length=1)
-
-
-class SchedulerConfig(_StrictModel):
-    min_interval_seconds: int = Field(ge=1)
-    max_grant_lifetime_seconds: int = Field(ge=1, le=604800)
-    dispatcher_poll_seconds: int = Field(ge=1)
-    approval_poll_seconds: int = Field(ge=1)
-    max_tickets_per_run: int = Field(ge=1, le=500)
-    max_tool_calls_per_run: int = Field(ge=1, le=2000)
-    failure_pause_threshold: int = Field(ge=1, le=100)
-    actions: dict[NonEmptyStr, SchedulerActionConfig] = Field(min_length=1)
-
-
-class DecisionQuestionConfig(_StrictModel):
-    id: NonEmptyStr
-    type: Literal["choice", "binary"]
-    prompt: NonEmptyStr
-    options: list[NonEmptyStr] = Field(min_length=2)
-
-
-class DecisionTemplateConfig(_StrictModel):
-    internal_note: NonEmptyStr
-    draft_reply: NonEmptyStr
-
-
-class DecisionConfig(_StrictModel):
-    provider_model: NonEmptyStr
-    endpoint: NonEmptyStr
-    auto_threshold: float = Field(ge=0.0, le=1.0)
-    questions: dict[NonEmptyStr, list[DecisionQuestionConfig]] = Field(min_length=1)
-    amount_regex: NonEmptyStr
-    templates: dict[NonEmptyStr, DecisionTemplateConfig] = Field(min_length=1)
 
 
 class SessionConfig(_StrictModel):
@@ -544,10 +506,6 @@ class AppConfig(_StrictModel):
 
         if self.tickets.default_page_size > self.tickets.max_page_size:
             raise ValueError("tickets.default_page_size must be <= tickets.max_page_size")
-        if self.idempotency.retention_seconds < self.hitl.approval_ttl_seconds:
-            raise ValueError(
-                "idempotency.retention_seconds must be >= hitl.approval_ttl_seconds"
-            )
         unknown_see_all = set(self.mcp_gateway.telemetry_see_all_roles) - set(self.oidc.roles)
         if unknown_see_all:
             raise ValueError(
@@ -566,10 +524,6 @@ class AppConfig(_StrictModel):
         if self.hitl.assertion_issuer not in valid_clients:
             raise ValueError(
                 f"hitl.assertion_issuer={self.hitl.assertion_issuer!r} is not declared in oidc.clients"
-            )
-        if self.refunds.unattended_cap_cents > self.hitl.max_refund_amount_cents:
-            raise ValueError(
-                "refunds.unattended_cap_cents must be <= hitl.max_refund_amount_cents"
             )
         if not (
             self.openbao.db_pool_min_size
@@ -754,69 +708,7 @@ class AppConfig(_StrictModel):
                 f"{cids.ai_agent} must never hold privileged scopes: {sorted(forbidden_agent)}"
             )
 
-        forbidden_scheduler = client_all_scopes[cids.agent_scheduler] & {
-            "tickets:create",
-            "tickets:refund",
-            "tickets:delete",
-            self.hitl.decide_scope,
-            "grants:manage",
-        }
-        if forbidden_scheduler:
-            raise ValueError(
-                f"{cids.agent_scheduler} must never hold forbidden scopes: {sorted(forbidden_scheduler)}"
-            )
-
-        if self.scheduler.max_grant_lifetime_seconds > self.oidc.offline_session_max_lifespan_seconds:
-            raise ValueError(
-                "scheduler.max_grant_lifetime_seconds must be <= "
-                "oidc.offline_session_max_lifespan_seconds"
-            )
-
-        forbidden_unattended_tools = {"create_ticket", "delete_ticket"}
-        for action_name, action_cfg in self.scheduler.actions.items():
-            if action_cfg.required_role not in set(self.oidc.roles):
-                raise ValueError(
-                    f"scheduler.actions[{action_name!r}].required_role={action_cfg.required_role!r} "
-                    f"is not a non-lab role"
-                )
-            if action_cfg.required_role == "customer":
-                raise ValueError(
-                    f"scheduler.actions[{action_name!r}].required_role must not be 'customer'"
-                )
-            unknown_action_scopes = set(action_cfg.scopes) - valid_scopes
-            if unknown_action_scopes:
-                raise ValueError(
-                    f"scheduler.actions[{action_name!r}] references unknown scopes: "
-                    f"{sorted(unknown_action_scopes)}"
-                )
-            ungranted_scopes = set(action_cfg.scopes) - client_all_scopes[cids.agent_scheduler]
-            if ungranted_scopes:
-                raise ValueError(
-                    f"scheduler.actions[{action_name!r}] scopes not permitted for "
-                    f"{cids.agent_scheduler}: {sorted(ungranted_scopes)}"
-                )
-            bad_tools = {t.rsplit(".", 1)[-1] for t in action_cfg.tool_allowlist} & forbidden_unattended_tools
-            if bad_tools:
-                raise ValueError(
-                    f"scheduler.actions[{action_name!r}].tool_allowlist must not include "
-                    f"forbidden unattended tools: {sorted(bad_tools)}"
-                )
-
-        try:
-            re.compile(self.decision.amount_regex)
-        except re.error as exc:
-            raise ValueError(f"decision.amount_regex invalid regex: {exc}") from exc
-
-        triage_questions = self.decision.questions.get("triage_new_open_tickets")
-        if triage_questions:
-            by_id = {q.id: q for q in triage_questions}
-            cat_q = by_id.get("category")
-            if cat_q is not None:
-                missing_templates = set(cat_q.options) - set(self.decision.templates.keys())
-                if missing_templates:
-                    raise ValueError(
-                        f"decision.templates missing entries for categories: {sorted(missing_templates)}"
-                    )
+        validate_milestone_d_invariants(self, valid_scopes, client_all_scopes)
 
         delete_holders = {
             cid for cid, scs in client_all_scopes.items() if "tickets:delete" in scs

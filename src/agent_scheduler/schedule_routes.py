@@ -61,7 +61,7 @@ def build_schedule_router(
         body: CreateScheduleRequest, request: Request
     ) -> JSONResponse:
         principal = await require_principal(request)
-        schedule = _service().create_schedule(
+        schedule = await _service().create_schedule(
             principal=principal,
             grant_id=body.grant_id,
             interval_seconds=body.interval_seconds,
@@ -75,7 +75,7 @@ def build_schedule_router(
         grant_id: str | None = Query(default=None),
     ) -> JSONResponse:
         principal = await require_principal(request)
-        schedules = _service().list_schedules(principal=principal, grant_id=grant_id)
+        schedules = await _service().list_schedules(principal=principal, grant_id=grant_id)
         return JSONResponse(
             status_code=200,
             content=[s.to_public_dict() for s in schedules],
@@ -84,7 +84,7 @@ def build_schedule_router(
     @router.get("/{schedule_id}")
     async def get_schedule(schedule_id: str, request: Request) -> JSONResponse:
         principal = await require_principal(request)
-        schedule = _service().get_schedule(
+        schedule = await _service().get_schedule(
             principal=principal,
             schedule_id=schedule_id,
         )
@@ -93,7 +93,7 @@ def build_schedule_router(
     @router.post("/{schedule_id}/pause")
     async def pause_schedule(schedule_id: str, request: Request) -> JSONResponse:
         principal = await require_principal(request)
-        schedule = _service().pause_schedule(
+        schedule = await _service().pause_schedule(
             principal=principal,
             schedule_id=schedule_id,
         )
@@ -102,7 +102,7 @@ def build_schedule_router(
     @router.post("/{schedule_id}/resume")
     async def resume_schedule(schedule_id: str, request: Request) -> JSONResponse:
         principal = await require_principal(request)
-        schedule = _service().resume_schedule(
+        schedule = await _service().resume_schedule(
             principal=principal,
             schedule_id=schedule_id,
         )
@@ -111,7 +111,7 @@ def build_schedule_router(
     @router.post("/{schedule_id}/end")
     async def end_schedule(schedule_id: str, request: Request) -> JSONResponse:
         principal = await require_principal(request)
-        schedule = _service().end_schedule(
+        schedule = await _service().end_schedule(
             principal=principal,
             schedule_id=schedule_id,
         )
@@ -120,7 +120,7 @@ def build_schedule_router(
     @router.post("/{schedule_id}/run-now", status_code=status.HTTP_201_CREATED)
     async def run_now(schedule_id: str, request: Request) -> JSONResponse:
         principal = await require_principal(request)
-        run = _service().run_now(
+        run = await _service().run_now(
             principal=principal,
             schedule_id=schedule_id,
         )
@@ -149,7 +149,7 @@ def build_run_router(
         grant_id: str | None = Query(default=None),
     ) -> JSONResponse:
         principal = await require_principal(request)
-        runs = _service().list_runs(
+        runs = await _service().list_runs(
             principal=principal,
             schedule_id=schedule_id,
             grant_id=grant_id,
@@ -162,7 +162,7 @@ def build_run_router(
     @router.get("/{run_id}")
     async def get_run(run_id: str, request: Request) -> JSONResponse:
         principal = await require_principal(request)
-        run = _service().get_run(principal=principal, run_id=run_id)
+        run = await _service().get_run(principal=principal, run_id=run_id)
         return JSONResponse(status_code=200, content=run.to_public_dict())
 
     return router

@@ -47,6 +47,7 @@ from src.tickets_api.main import create_app as create_api_app
 from src.tickets_api.repository import PostgresTicketRepository
 from src.tickets_api.seed import build_seed_tickets
 from tests.support.clocks import FrozenClock
+from tests.unit._tickets_fixtures import InMemoryIdempotencyMixin
 
 
 class _FakeIdp:
@@ -139,13 +140,15 @@ class _InMemoryAudit:
         return 2
 
 
-class _InMemoryTicketRepo:
+class _InMemoryTicketRepo(InMemoryIdempotencyMixin):
     def __init__(self, cfg: Any) -> None:
         self.tickets: dict[str, TicketRecord] = {
             t.ticket_id: t for t in build_seed_tickets(cfg)
         }
         self.consumed_jtis: set[str] = set()
         self.idempotency: dict[tuple[str, str, str], IdempotencyRecord] = {}
+        self._idempotency = self.idempotency
+        self._idempotency_lock = None
 
     async def list_by_owner(
         self, owner_sub: str, *, limit: int | None = None, offset: int = 0
@@ -198,25 +201,6 @@ class _InMemoryTicketRepo:
         )
         self.tickets[ticket_id] = upd
         return upd
-
-    async def get_idempotency_record(
-        self,
-        *,
-        key: str,
-        principal_sub: str,
-        azp: str,
-        now: datetime,
-        retention_seconds: int,
-    ) -> IdempotencyRecord | None:
-        rec = self.idempotency.get((key, principal_sub, azp))
-        if rec is None:
-            return None
-        if rec.created_at < now - timedelta(seconds=retention_seconds):
-            return None
-        return rec
-
-    async def store_idempotency_record(self, record: IdempotencyRecord) -> None:
-        self.idempotency[(record.key, record.principal_sub, record.azp)] = record
 
     async def refund_with_assertion(
         self, ticket_id: str, amount_cents: int, refunded_by_sub: str, now: datetime, consumed_jti: str

@@ -442,7 +442,10 @@ def test_at_4_5_human_approval_executes_once_and_rejects_forged_or_replayed_jws(
 
     r_no_jws = httpx.post(
         f"{apisix_base_url}/api/v1/tickets/T-001/refund",
-        headers={"Authorization": f"Bearer {tok_b_refund}"},
+        headers={
+            "Authorization": f"Bearer {tok_b_refund}",
+            "Idempotency-Key": f"at45-no-jws-{uuid.uuid4().hex}",
+        },
         json={"amount_cents": 2500, "reason": "Direct bypass"},
         timeout=float(app_cfg.timeouts.http_seconds),
     )
@@ -473,6 +476,7 @@ def test_at_4_5_human_approval_executes_once_and_rejects_forged_or_replayed_jws(
         headers={
             "Authorization": f"Bearer {tok_b_refund}",
             "X-HITL-Assertion": forged_jws,
+            "Idempotency-Key": f"at45-forged-{uuid.uuid4().hex}",
         },
         json={"amount_cents": 2500, "reason": "Forged JWS bypass"},
         timeout=float(app_cfg.timeouts.http_seconds),

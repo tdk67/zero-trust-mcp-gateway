@@ -1,17 +1,17 @@
-"""Grant persistence layer (`scheduler.grants`) with in-memory and Postgres adapters."""
+"""Async grant persistence layer (`scheduler.grants`) with in-memory and asyncpg adapters."""
 
 from __future__ import annotations
 
-import threading
-from collections.abc import Sequence
+import asyncio
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
 
-import sqlalchemy as sa
-from sqlalchemy.dialects import postgresql
+import asyncpg
 
+from src.shared.db_pool import HotSwappableAsyncpgPool
 from src.shared.errors import ConflictError, NotFoundError
 
 
@@ -61,17 +61,17 @@ class GrantRecord:
 
 @runtime_checkable
 class GrantRepository(Protocol):
-    """Repository boundary for `scheduler.grants`."""
+    """Async repository boundary for `scheduler.grants`."""
 
-    def create_grant(self, record: GrantRecord) -> GrantRecord: ...
+    async def create_grant(self, record: GrantRecord) -> GrantRecord: ...
 
-    def get_by_id(self, grant_id: str) -> GrantRecord | None: ...
+    async def get_by_id(self, grant_id: str) -> GrantRecord | None: ...
 
-    def get_by_consent_state(self, consent_state: str) -> GrantRecord | None: ...
+    async def get_by_consent_state(self, consent_state: str) -> GrantRecord | None: ...
 
-    def list_for_owner(self, owner_sub: str) -> list[GrantRecord]: ...
+    async def list_for_owner(self, owner_sub: str) -> list[GrantRecord]: ...
 
-    def activate_grant(
+    async def activate_grant(
         self,
         grant_id: str,
         *,
@@ -80,36 +80,30 @@ class GrantRepository(Protocol):
         scopes: Sequence[str],
     ) -> GrantRecord: ...
 
-    def update_refresh_token(
+    async def update_refresh_token(
         self, grant_id: str, refresh_token_ciphertext: str
     ) -> GrantRecord: ...
 
-    def revoke_grant(
+    async def revoke_grant(
         self, grant_id: str, *, revoked_at: datetime, revoked_by_sub: str
     ) -> GrantRecord: ...
 
-    def mark_expired(self, grant_id: str) -> GrantRecord: ...
+    async def mark_expired(self, grant_id: str) -> GrantRecord: ...
 
-    def mark_invalidated(self, grant_id: str) -> GrantRecord: ...
+    async def mark_invalidated(self, grant_id: str) -> GrantRecord: ...
 
 
 class InMemoryGrantRepository:
-    """Thread-safe in-memory GrantRepository enforcing uniqueness and state transitions."""
+    """Async-safe in-memory GrantRepository enforcing uniqueness and state transitions."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock: asyncio.Lock | None = None
         self._grants: dict[str, GrantRecord] = {}
 
-    def create_grant(self, record: GrantRecord) -> GrantRecord:
-        if record.expires_at <= record.created_at:
-            raise ValueError("expires_at must be strictly after created_at")
-        with self._lock:
-            if record.grant_id in self._grants:
-                raise ConflictError(f"Grant {record.grant_id!r} already exists")
-            if record.status == GrantStatus.ACTIVE:
-                self._ensure_no_other_active(record.owner_sub, record.action, record.grant_id)
-            self._grants[record.grant_id] = record
-            return record
+    def _get_lock(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
 
     def _ensure_no_other_active(
         self, owner_sub: str, action: str, exclude_grant_id: str
@@ -126,26 +120,37 @@ class InMemoryGrantRepository:
                     details={"owner_sub": owner_sub, "action": action},
                 )
 
-    def get_by_id(self, grant_id: str) -> GrantRecord | None:
-        with self._lock:
+    async def create_grant(self, record: GrantRecord) -> GrantRecord:
+        if record.expires_at <= record.created_at:
+            raise ValueError("expires_at must be strictly after created_at")
+        async with self._get_lock():
+            if record.grant_id in self._grants:
+                raise ConflictError(f"Grant {record.grant_id!r} already exists")
+            if record.status == GrantStatus.ACTIVE:
+                self._ensure_no_other_active(record.owner_sub, record.action, record.grant_id)
+            self._grants[record.grant_id] = record
+            return record
+
+    async def get_by_id(self, grant_id: str) -> GrantRecord | None:
+        async with self._get_lock():
             return self._grants.get(grant_id)
 
-    def get_by_consent_state(self, consent_state: str) -> GrantRecord | None:
-        with self._lock:
+    async def get_by_consent_state(self, consent_state: str) -> GrantRecord | None:
+        async with self._get_lock():
             for record in self._grants.values():
                 if record.consent_state == consent_state:
                     return record
             return None
 
-    def list_for_owner(self, owner_sub: str) -> list[GrantRecord]:
-        with self._lock:
+    async def list_for_owner(self, owner_sub: str) -> list[GrantRecord]:
+        async with self._get_lock():
             return sorted(
                 (r for r in self._grants.values() if r.owner_sub == owner_sub),
                 key=lambda r: r.created_at,
                 reverse=True,
             )
 
-    def activate_grant(
+    async def activate_grant(
         self,
         grant_id: str,
         *,
@@ -153,7 +158,7 @@ class InMemoryGrantRepository:
         refresh_token_ciphertext: str,
         scopes: Sequence[str],
     ) -> GrantRecord:
-        with self._lock:
+        async with self._get_lock():
             existing = self._grants.get(grant_id)
             if existing is None:
                 raise NotFoundError(f"Grant {grant_id!r} not found")
@@ -174,10 +179,10 @@ class InMemoryGrantRepository:
             self._grants[grant_id] = updated
             return updated
 
-    def update_refresh_token(
+    async def update_refresh_token(
         self, grant_id: str, refresh_token_ciphertext: str
     ) -> GrantRecord:
-        with self._lock:
+        async with self._get_lock():
             existing = self._grants.get(grant_id)
             if existing is None:
                 raise NotFoundError(f"Grant {grant_id!r} not found")
@@ -185,10 +190,10 @@ class InMemoryGrantRepository:
             self._grants[grant_id] = updated
             return updated
 
-    def revoke_grant(
+    async def revoke_grant(
         self, grant_id: str, *, revoked_at: datetime, revoked_by_sub: str
     ) -> GrantRecord:
-        with self._lock:
+        async with self._get_lock():
             existing = self._grants.get(grant_id)
             if existing is None:
                 raise NotFoundError(f"Grant {grant_id!r} not found")
@@ -205,8 +210,8 @@ class InMemoryGrantRepository:
             self._grants[grant_id] = updated
             return updated
 
-    def mark_expired(self, grant_id: str) -> GrantRecord:
-        with self._lock:
+    async def mark_expired(self, grant_id: str) -> GrantRecord:
+        async with self._get_lock():
             existing = self._grants.get(grant_id)
             if existing is None:
                 raise NotFoundError(f"Grant {grant_id!r} not found")
@@ -219,8 +224,8 @@ class InMemoryGrantRepository:
             self._grants[grant_id] = updated
             return updated
 
-    def mark_invalidated(self, grant_id: str) -> GrantRecord:
-        with self._lock:
+    async def mark_invalidated(self, grant_id: str) -> GrantRecord:
+        async with self._get_lock():
             existing = self._grants.get(grant_id)
             if existing is None:
                 raise NotFoundError(f"Grant {grant_id!r} not found")
@@ -234,36 +239,22 @@ class InMemoryGrantRepository:
             return updated
 
 
-_METADATA = sa.MetaData(schema="scheduler")
-
-_GRANTS_TABLE = sa.Table(
-    "grants",
-    _METADATA,
-    sa.Column("grant_id", sa.Text(), primary_key=True),
-    sa.Column("owner_sub", sa.Text(), nullable=False),
-    sa.Column("action", sa.Text(), nullable=False),
-    sa.Column("scopes", postgresql.ARRAY(sa.Text()), nullable=False),
-    sa.Column("offline_sid", sa.Text(), nullable=True),
-    sa.Column("refresh_token_ciphertext", sa.Text(), nullable=True),
-    sa.Column("status", sa.Text(), nullable=False),
-    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
-    sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
-    sa.Column("revoked_at", sa.DateTime(timezone=True), nullable=True),
-    sa.Column("revoked_by_sub", sa.Text(), nullable=True),
-    sa.Column("consent_state", sa.Text(), nullable=True),
-    sa.Column("pkce_verifier_ciphertext", sa.Text(), nullable=True),
+_GRANT_COLUMNS = (
+    "grant_id, owner_sub, action, scopes, offline_sid, refresh_token_ciphertext, "
+    "status, created_at, expires_at, revoked_at, revoked_by_sub, consent_state, "
+    "pkce_verifier_ciphertext"
 )
 
 
-def _row_to_grant(row: sa.RowMapping) -> GrantRecord:
+def _row_to_grant(row: Mapping[str, Any]) -> GrantRecord:
     return GrantRecord(
-        grant_id=row["grant_id"],
-        owner_sub=row["owner_sub"],
-        action=row["action"],
+        grant_id=str(row["grant_id"]),
+        owner_sub=str(row["owner_sub"]),
+        action=str(row["action"]),
         scopes=tuple(row["scopes"] or ()),
         offline_sid=row["offline_sid"],
         refresh_token_ciphertext=row["refresh_token_ciphertext"],
-        status=GrantStatus(row["status"]),
+        status=GrantStatus(str(row["status"])),
         created_at=row["created_at"],
         expires_at=row["expires_at"],
         revoked_at=row["revoked_at"],
@@ -274,61 +265,64 @@ def _row_to_grant(row: sa.RowMapping) -> GrantRecord:
 
 
 class PostgresGrantRepository:
-    """SQLAlchemy Core GrantRepository backed by `scheduler.grants`."""
+    """Async asyncpg GrantRepository backed by `scheduler.grants`."""
 
-    def __init__(self, engine: sa.Engine) -> None:
-        self._engine = engine
+    def __init__(self, pool: HotSwappableAsyncpgPool) -> None:
+        self._pool = pool
 
-    def create_grant(self, record: GrantRecord) -> GrantRecord:
-        stmt = (
-            sa.insert(_GRANTS_TABLE)
-            .values(
-                grant_id=record.grant_id,
-                owner_sub=record.owner_sub,
-                action=record.action,
-                scopes=list(record.scopes),
-                offline_sid=record.offline_sid,
-                refresh_token_ciphertext=record.refresh_token_ciphertext,
-                status=record.status.value,
-                created_at=record.created_at,
-                expires_at=record.expires_at,
-                revoked_at=record.revoked_at,
-                revoked_by_sub=record.revoked_by_sub,
-                consent_state=record.consent_state,
-                pkce_verifier_ciphertext=record.pkce_verifier_ciphertext,
-            )
-            .returning(*_GRANTS_TABLE.c)
-        )
+    async def create_grant(self, record: GrantRecord) -> GrantRecord:
         try:
-            with self._engine.begin() as conn:
-                row = conn.execute(stmt).mappings().one()
-        except sa.exc.IntegrityError as exc:
+            row = await self._pool.fetchrow(
+                "INSERT INTO scheduler.grants ("
+                f"{_GRANT_COLUMNS}"
+                ") VALUES ($1, $2, $3, $4::text[], $5, $6, $7, $8, $9, $10, $11, $12, $13) "
+                f"RETURNING {_GRANT_COLUMNS}",
+                record.grant_id,
+                record.owner_sub,
+                record.action,
+                list(record.scopes),
+                record.offline_sid,
+                record.refresh_token_ciphertext,
+                record.status.value,
+                record.created_at,
+                record.expires_at,
+                record.revoked_at,
+                record.revoked_by_sub,
+                record.consent_state,
+                record.pkce_verifier_ciphertext,
+            )
+        except (asyncpg.UniqueViolationError, asyncpg.CheckViolationError) as exc:
             raise ConflictError("Grant violates uniqueness or integrity constraint") from exc
+        if row is None:
+            raise RuntimeError("INSERT INTO scheduler.grants returned no row")
         return _row_to_grant(row)
 
-    def get_by_id(self, grant_id: str) -> GrantRecord | None:
-        stmt = sa.select(_GRANTS_TABLE).where(_GRANTS_TABLE.c.grant_id == grant_id)
-        with self._engine.connect() as conn:
-            row = conn.execute(stmt).mappings().one_or_none()
-        return _row_to_grant(row) if row is not None else None
-
-    def get_by_consent_state(self, consent_state: str) -> GrantRecord | None:
-        stmt = sa.select(_GRANTS_TABLE).where(_GRANTS_TABLE.c.consent_state == consent_state)
-        with self._engine.connect() as conn:
-            row = conn.execute(stmt).mappings().one_or_none()
-        return _row_to_grant(row) if row is not None else None
-
-    def list_for_owner(self, owner_sub: str) -> list[GrantRecord]:
-        stmt = (
-            sa.select(_GRANTS_TABLE)
-            .where(_GRANTS_TABLE.c.owner_sub == owner_sub)
-            .order_by(_GRANTS_TABLE.c.created_at.desc())
+    async def get_by_id(self, grant_id: str) -> GrantRecord | None:
+        row = await self._pool.fetchrow(
+            f"SELECT {_GRANT_COLUMNS} FROM scheduler.grants WHERE grant_id = $1",
+            grant_id,
+            idempotent=True,
         )
-        with self._engine.connect() as conn:
-            rows = conn.execute(stmt).mappings().all()
+        return _row_to_grant(row) if row is not None else None
+
+    async def get_by_consent_state(self, consent_state: str) -> GrantRecord | None:
+        row = await self._pool.fetchrow(
+            f"SELECT {_GRANT_COLUMNS} FROM scheduler.grants WHERE consent_state = $1",
+            consent_state,
+            idempotent=True,
+        )
+        return _row_to_grant(row) if row is not None else None
+
+    async def list_for_owner(self, owner_sub: str) -> list[GrantRecord]:
+        rows = await self._pool.fetch(
+            f"SELECT {_GRANT_COLUMNS} FROM scheduler.grants "
+            "WHERE owner_sub = $1 ORDER BY created_at DESC",
+            owner_sub,
+            idempotent=True,
+        )
         return [_row_to_grant(r) for r in rows]
 
-    def activate_grant(
+    async def activate_grant(
         self,
         grant_id: str,
         *,
@@ -336,103 +330,91 @@ class PostgresGrantRepository:
         refresh_token_ciphertext: str,
         scopes: Sequence[str],
     ) -> GrantRecord:
-        stmt = (
-            sa.update(_GRANTS_TABLE)
-            .where(
-                _GRANTS_TABLE.c.grant_id == grant_id,
-                _GRANTS_TABLE.c.status == GrantStatus.PENDING_CONSENT.value,
+        async def _tx(conn: asyncpg.Connection) -> GrantRecord:
+            row = await conn.fetchrow(
+                "UPDATE scheduler.grants "
+                "SET offline_sid = $2, refresh_token_ciphertext = $3, scopes = $4::text[], "
+                "status = $5, consent_state = NULL, pkce_verifier_ciphertext = NULL "
+                "WHERE grant_id = $1 AND status = $6 "
+                f"RETURNING {_GRANT_COLUMNS}",
+                grant_id,
+                offline_sid,
+                refresh_token_ciphertext,
+                list(scopes),
+                GrantStatus.ACTIVE.value,
+                GrantStatus.PENDING_CONSENT.value,
             )
-            .values(
-                offline_sid=offline_sid,
-                refresh_token_ciphertext=refresh_token_ciphertext,
-                scopes=list(scopes),
-                status=GrantStatus.ACTIVE.value,
-                consent_state=None,
-                pkce_verifier_ciphertext=None,
-            )
-            .returning(*_GRANTS_TABLE.c)
-        )
+            if row is None:
+                exists = await conn.fetchval(
+                    "SELECT status FROM scheduler.grants WHERE grant_id = $1",
+                    grant_id,
+                )
+                if exists is None:
+                    raise NotFoundError(f"Grant {grant_id!r} not found")
+                raise ConflictError(f"Grant cannot be activated from status {exists}")
+            return _row_to_grant(row)
+
         try:
-            with self._engine.begin() as conn:
-                row = conn.execute(stmt).mappings().one_or_none()
-                if row is None:
-                    exists = conn.execute(
-                        sa.select(_GRANTS_TABLE.c.status).where(
-                            _GRANTS_TABLE.c.grant_id == grant_id
-                        )
-                    ).scalar_one_or_none()
-                    if exists is None:
-                        raise NotFoundError(f"Grant {grant_id!r} not found")
-                    raise ConflictError(f"Grant cannot be activated from status {exists}")
-        except sa.exc.IntegrityError as exc:
+            return await self._pool.run_in_transaction(_tx)
+        except asyncpg.UniqueViolationError as exc:
             raise ConflictError(
                 "An active grant already exists for this owner and action"
             ) from exc
-        return _row_to_grant(row)
 
-    def update_refresh_token(
+    async def update_refresh_token(
         self, grant_id: str, refresh_token_ciphertext: str
     ) -> GrantRecord:
-        stmt = (
-            sa.update(_GRANTS_TABLE)
-            .where(_GRANTS_TABLE.c.grant_id == grant_id)
-            .values(refresh_token_ciphertext=refresh_token_ciphertext)
-            .returning(*_GRANTS_TABLE.c)
+        row = await self._pool.fetchrow(
+            "UPDATE scheduler.grants SET refresh_token_ciphertext = $2 "
+            f"WHERE grant_id = $1 RETURNING {_GRANT_COLUMNS}",
+            grant_id,
+            refresh_token_ciphertext,
         )
-        with self._engine.begin() as conn:
-            row = conn.execute(stmt).mappings().one_or_none()
         if row is None:
             raise NotFoundError(f"Grant {grant_id!r} not found")
         return _row_to_grant(row)
 
-    def revoke_grant(
+    async def revoke_grant(
         self, grant_id: str, *, revoked_at: datetime, revoked_by_sub: str
     ) -> GrantRecord:
-        stmt = (
-            sa.update(_GRANTS_TABLE)
-            .where(
-                _GRANTS_TABLE.c.grant_id == grant_id,
-                _GRANTS_TABLE.c.status != GrantStatus.REVOKED.value,
+        async def _tx(conn: asyncpg.Connection) -> GrantRecord:
+            row = await conn.fetchrow(
+                "UPDATE scheduler.grants "
+                "SET status = $2, revoked_at = $3, revoked_by_sub = $4, "
+                "consent_state = NULL, pkce_verifier_ciphertext = NULL "
+                "WHERE grant_id = $1 AND status != $2 "
+                f"RETURNING {_GRANT_COLUMNS}",
+                grant_id,
+                GrantStatus.REVOKED.value,
+                revoked_at,
+                revoked_by_sub,
             )
-            .values(
-                status=GrantStatus.REVOKED.value,
-                revoked_at=revoked_at,
-                revoked_by_sub=revoked_by_sub,
-                consent_state=None,
-                pkce_verifier_ciphertext=None,
-            )
-            .returning(*_GRANTS_TABLE.c)
-        )
-        with self._engine.begin() as conn:
-            row = conn.execute(stmt).mappings().one_or_none()
             if row is not None:
                 return _row_to_grant(row)
-            existing = conn.execute(
-                sa.select(_GRANTS_TABLE).where(_GRANTS_TABLE.c.grant_id == grant_id)
-            ).mappings().one_or_none()
-        if existing is None:
-            raise NotFoundError(f"Grant {grant_id!r} not found")
-        return _row_to_grant(existing)
-
-    def _set_terminal_status(self, grant_id: str, status: GrantStatus) -> GrantRecord:
-        stmt = (
-            sa.update(_GRANTS_TABLE)
-            .where(_GRANTS_TABLE.c.grant_id == grant_id)
-            .values(
-                status=status.value,
-                consent_state=None,
-                pkce_verifier_ciphertext=None,
+            existing = await conn.fetchrow(
+                f"SELECT {_GRANT_COLUMNS} FROM scheduler.grants WHERE grant_id = $1",
+                grant_id,
             )
-            .returning(*_GRANTS_TABLE.c)
+            if existing is None:
+                raise NotFoundError(f"Grant {grant_id!r} not found")
+            return _row_to_grant(existing)
+
+        return await self._pool.run_in_transaction(_tx)
+
+    async def _set_terminal_status(self, grant_id: str, status: GrantStatus) -> GrantRecord:
+        row = await self._pool.fetchrow(
+            "UPDATE scheduler.grants "
+            "SET status = $2, consent_state = NULL, pkce_verifier_ciphertext = NULL "
+            f"WHERE grant_id = $1 RETURNING {_GRANT_COLUMNS}",
+            grant_id,
+            status.value,
         )
-        with self._engine.begin() as conn:
-            row = conn.execute(stmt).mappings().one_or_none()
         if row is None:
             raise NotFoundError(f"Grant {grant_id!r} not found")
         return _row_to_grant(row)
 
-    def mark_expired(self, grant_id: str) -> GrantRecord:
-        return self._set_terminal_status(grant_id, GrantStatus.EXPIRED)
+    async def mark_expired(self, grant_id: str) -> GrantRecord:
+        return await self._set_terminal_status(grant_id, GrantStatus.EXPIRED)
 
-    def mark_invalidated(self, grant_id: str) -> GrantRecord:
-        return self._set_terminal_status(grant_id, GrantStatus.INVALIDATED)
+    async def mark_invalidated(self, grant_id: str) -> GrantRecord:
+        return await self._set_terminal_status(grant_id, GrantStatus.INVALIDATED)

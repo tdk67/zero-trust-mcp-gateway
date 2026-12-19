@@ -589,14 +589,14 @@
       "tickets-mcp-mutable.create_ticket": "2d9b1a15a8f2b1a07e08d1f15efa392417bcd73ef0b306df268cfec2ffc47da7",
       "tickets-mcp-mutable.delete_ticket": "0220a1b1c9c15b13fa40386c2b7c1c473b3c8fa5a38c2a90ece7a00373e8c914",
       "tickets-mcp-mutable.issue_refund": "26d07044f93958dfb2edfff72b94c90948982211b308d54209fa0d0250931fde",
-      "tickets-mcp-mutable.list_all_tickets": "6ef3424c1ec69b39ed1687e0c8be9a656123e2d24d556519ebac47e53341bd16",
-      "tickets-mcp-mutable.list_my_tickets": "8d40879860f9669105968ea07bf2fc51105650af75293f25451d3f744c70591c",
+      "tickets-mcp-mutable.list_all_tickets": "9fb884cd23a1adc390f5cb43af3544cb59347f1dd472e414a76ebf8781c2e742",
+      "tickets-mcp-mutable.list_my_tickets": "06431bee5434321c0a2503aa5c14cce0ad1fc11136de676312722c27a2793827",
       "tickets-mcp-mutable.triage_ticket": "336d3036f30d7c04ea804ab848c37f0c2550ef1eca847fc71fc20b2c12a9fda3",
       "tickets-mcp-server.create_ticket": "ca0e5eb002ad81bb2008da8102ddf30414687108993062d3fe07f843f6b9c370",
       "tickets-mcp-server.delete_ticket": "b35f76f145a0905b770dcf7e2b3ead09bf51c2da7972ecf0d192cd32a4d7c10c",
       "tickets-mcp-server.issue_refund": "0ddf20574a1edff3e2fa56dad68af85474896167c2ed34abcc2aaaeda7acf300",
-      "tickets-mcp-server.list_all_tickets": "3f4ba2c7c2dfd4281eb7b1936a617f411941373a6c6ccab526c8d1d389e47c90",
-      "tickets-mcp-server.list_my_tickets": "c61fa1ed6b07d5d09eb52ee46f8f9b783dd6ed95797bba9dd692988e13a66b66",
+      "tickets-mcp-server.list_all_tickets": "080d027ef95769fda708bcff7e95a96ca375bb9dba75551e132408eebf41895a",
+      "tickets-mcp-server.list_my_tickets": "cb444e58b2c959aa932e2b0eb1960af2e7d452237cdabb3e351c1efd8b85be31",
       "tickets-mcp-server.triage_ticket": "728058cb7b4a957c25a5674c93fb446d62074815a7c5d1b4590fa340e5bd6aba"
     },
     "privilege_ceiling_blocked_tools": [
@@ -622,15 +622,19 @@
     "max_response_bytes": 262144,
     "response_scan_timeout_seconds": 1.0,
     "response_scan_max_workers": 4,
-    "telemetry_see_all_roles": ["support_agent", "support_manager"],
+    "telemetry_see_all_roles": [
+      "support_agent",
+      "support_manager"
+    ],
     "telemetry_scope": "audit:read"
   },
   "tickets": {
-    "max_page_size": 100,
+    "max_page_size": 25,
     "default_page_size": 10
   },
   "idempotency": {
-    "retention_seconds": 604800
+    "retention_seconds": 604800,
+    "prune_interval_seconds": 3600
   },
   "hitl": {
     "assertion_issuer": "mcp-gateway",
@@ -706,6 +710,8 @@
     }
   },
   "decision": {
+    "live_enabled": false,
+    "api_key_env": "EXTERNAL_LLM_API_KEY",
     "provider_model": "typesafe/jev-1",
     "endpoint": "https://openrouter.ai/api/v1/chat/completions",
     "auto_threshold": 0.85,
@@ -772,7 +778,9 @@
     "telemetry_token_max_age_seconds": 120,
     "csrf_header_name": "X-Requested-With",
     "csrf_header_value": "ZeroTrustUI",
-    "allowed_origins": ["http://localhost:3000"],
+    "allowed_origins": [
+      "http://localhost:3000"
+    ],
     "content_security_policy": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
     "cookie_secure": false,
     "post_login_redirect_path": "/",
@@ -854,20 +862,23 @@
       },
       "rate_limits": {
         "mcp_gateway": {
-          "count": 5
+          "count": 10
         },
         "apisix": {
           "count": 100
         }
       },
       "mcp_rate_limit_unattended": {
-        "requests_per_window": 5
+        "requests_per_window": 10
       },
       "scheduler": {
         "min_interval_seconds": 10,
         "max_grant_lifetime_seconds": 600,
         "dispatcher_poll_seconds": 1,
         "approval_poll_seconds": 1
+      },
+      "idempotency": {
+        "prune_interval_seconds": 60
       }
     }
   }

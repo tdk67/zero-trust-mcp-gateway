@@ -1,7 +1,8 @@
-"""Unit tests for T-18e: agent-scheduler dispatcher, schedules API, run-now, and failure pause."""
+"""Unit tests for T-18e: async agent-scheduler dispatcher, schedules API, run-now, and failure pause."""
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -46,7 +47,7 @@ class _RecordingLauncher:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
 
-    def __call__(
+    async def __call__(
         self,
         *,
         run_id: str,
@@ -91,7 +92,7 @@ def _principal(
     )
 
 
-def _make_active_grant(
+async def _make_active_grant(
     grant_repo: InMemoryGrantRepository,
     clock: _FakeClock,
     *,
@@ -101,7 +102,7 @@ def _make_active_grant(
     lifetime_seconds: int = 86400,
 ) -> GrantRecord:
     now = clock.now()
-    return grant_repo.create_grant(
+    return await grant_repo.create_grant(
         GrantRecord(
             grant_id=grant_id,
             owner_sub=owner_sub,
@@ -151,402 +152,420 @@ class _FakeOidcClient:
     async def refresh_offline_token(self, refresh_token: str) -> TokenExchangeResult:
         raise NotImplementedError
 
+    async def exchange_token_for_audience(
+        self,
+        subject_token: str,
+        *,
+        audience: str,
+        scopes: tuple[str, ...],
+    ) -> TokenExchangeResult:
+        raise NotImplementedError
+
     async def revoke_token(self, token: str) -> None:
         self.revoked.append(token)
 
 
 class TestDispatcherSemantics:
     def test_on_time_tick_launches_single_run_and_is_idempotent(self) -> None:
-        cfg = load_config(profile="test")
-        t0 = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
-        clock = _FakeClock(t0)
-        grant_repo = InMemoryGrantRepository()
-        repo = InMemoryScheduleRunRepository(grant_repo=grant_repo)
-        launcher = _RecordingLauncher()
+        async def _run() -> None:
+            cfg = load_config(profile="test")
+            t0 = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
+            clock = _FakeClock(t0)
+            grant_repo = InMemoryGrantRepository()
+            repo = InMemoryScheduleRunRepository(grant_repo=grant_repo)
+            launcher = _RecordingLauncher()
 
-        grant = _make_active_grant(grant_repo, clock)
-        schedule = repo.create_schedule(
-            ScheduleRecord(
-                schedule_id="sch-1",
-                grant_id=grant.grant_id,
-                interval_seconds=60,
-                approval_window_seconds=5,
-                next_due_at=t0 + timedelta(seconds=60),
+            grant = await _make_active_grant(grant_repo, clock)
+            schedule = await repo.create_schedule(
+                ScheduleRecord(
+                    schedule_id="sch-1",
+                    grant_id=grant.grant_id,
+                    interval_seconds=60,
+                    approval_window_seconds=5,
+                    next_due_at=t0 + timedelta(seconds=60),
+                )
             )
-        )
-        dispatcher = Dispatcher(
-            cfg=cfg,
-            repo=repo,
-            grant_repo=grant_repo,
-            clock=clock,
-            run_launcher=launcher,
-            started_at=t0,
-        )
+            dispatcher = Dispatcher(
+                cfg=cfg,
+                repo=repo,
+                grant_repo=grant_repo,
+                clock=clock,
+                run_launcher=launcher,
+                started_at=t0,
+            )
 
-        # Not due yet
-        assert dispatcher.tick() == []
-        assert launcher.calls == []
+            assert await dispatcher.tick() == []
+            assert launcher.calls == []
 
-        # Advance to first slot
-        clock.advance(60)
-        launched = dispatcher.tick()
-        expected_slot = t0 + timedelta(seconds=60)
-        expected_run_id = f"{schedule.schedule_id}:{expected_slot.isoformat()}"
-        assert launched == [expected_run_id]
-        assert len(launcher.calls) == 1
-        assert launcher.calls[0]["late"] is False
-        assert launcher.calls[0]["coalesced"] == 1
-        assert launcher.calls[0]["trigger_type"] == RunTriggerType.SCHEDULED
+            clock.advance(60)
+            launched = await dispatcher.tick()
+            expected_slot = t0 + timedelta(seconds=60)
+            expected_run_id = f"{schedule.schedule_id}:{expected_slot.isoformat()}"
+            assert launched == [expected_run_id]
+            assert len(launcher.calls) == 1
+            assert launcher.calls[0]["late"] is False
+            assert launcher.calls[0]["coalesced"] == 1
+            assert launcher.calls[0]["trigger_type"] == RunTriggerType.SCHEDULED
 
-        updated = repo.get_schedule("sch-1")
-        assert updated is not None
-        assert updated.active_run_id == expected_run_id
-        assert updated.next_due_at == t0 + timedelta(seconds=120)
+            updated = await repo.get_schedule("sch-1")
+            assert updated is not None
+            assert updated.active_run_id == expected_run_id
+            assert updated.next_due_at == t0 + timedelta(seconds=120)
 
-        # Calling tick again before next slot does not relaunch
-        assert dispatcher.tick() == []
-        assert len(launcher.calls) == 1
+            assert await dispatcher.tick() == []
+            assert len(launcher.calls) == 1
+
+        asyncio.run(_run())
 
     def test_overlap_records_skipped_overlap_and_advances_slot(self) -> None:
-        cfg = load_config(profile="test")
-        t0 = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
-        clock = _FakeClock(t0)
-        grant_repo = InMemoryGrantRepository()
-        repo = InMemoryScheduleRunRepository(grant_repo=grant_repo)
-        launcher = _RecordingLauncher()
+        async def _run() -> None:
+            cfg = load_config(profile="test")
+            t0 = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
+            clock = _FakeClock(t0)
+            grant_repo = InMemoryGrantRepository()
+            repo = InMemoryScheduleRunRepository(grant_repo=grant_repo)
+            launcher = _RecordingLauncher()
 
-        grant = _make_active_grant(grant_repo, clock)
-        repo.create_schedule(
-            ScheduleRecord(
-                schedule_id="sch-ov",
-                grant_id=grant.grant_id,
-                interval_seconds=60,
-                approval_window_seconds=5,
-                next_due_at=t0 + timedelta(seconds=60),
+            grant = await _make_active_grant(grant_repo, clock)
+            await repo.create_schedule(
+                ScheduleRecord(
+                    schedule_id="sch-ov",
+                    grant_id=grant.grant_id,
+                    interval_seconds=60,
+                    approval_window_seconds=5,
+                    next_due_at=t0 + timedelta(seconds=60),
+                )
             )
-        )
-        dispatcher = Dispatcher(
-            cfg=cfg,
-            repo=repo,
-            grant_repo=grant_repo,
-            clock=clock,
-            run_launcher=launcher,
-            started_at=t0,
-        )
+            dispatcher = Dispatcher(
+                cfg=cfg,
+                repo=repo,
+                grant_repo=grant_repo,
+                clock=clock,
+                run_launcher=launcher,
+                started_at=t0,
+            )
 
-        # First slot starts
-        clock.advance(60)
-        [first_run_id] = dispatcher.tick()
+            clock.advance(60)
+            [first_run_id] = await dispatcher.tick()
 
-        # Second slot falls due while first run is still active
-        clock.advance(60)
-        assert dispatcher.tick() == []
-        assert len(launcher.calls) == 1
+            clock.advance(60)
+            assert await dispatcher.tick() == []
+            assert len(launcher.calls) == 1
 
-        skip_slot = t0 + timedelta(seconds=120)
-        skip_run = repo.get_run(f"sch-ov:{skip_slot.isoformat()}")
-        assert skip_run is not None
-        assert skip_run.outcome == RunOutcome.SKIPPED_OVERLAP
-        assert skip_run.finished_at is not None
+            skip_slot = t0 + timedelta(seconds=120)
+            skip_run = await repo.get_run(f"sch-ov:{skip_slot.isoformat()}")
+            assert skip_run is not None
+            assert skip_run.outcome == RunOutcome.SKIPPED_OVERLAP
+            assert skip_run.finished_at is not None
 
-        # First run finishes -> clears active_run_id; next slot runs normally
-        dispatcher.record_run_finished(first_run_id, RunOutcome.EXECUTED, {"triaged": 2})
-        sched = repo.get_schedule("sch-ov")
-        assert sched is not None
-        assert sched.active_run_id is None
-        assert sched.next_due_at == t0 + timedelta(seconds=180)
+            await dispatcher.record_run_finished(first_run_id, RunOutcome.EXECUTED, {"triaged": 2})
+            sched = await repo.get_schedule("sch-ov")
+            assert sched is not None
+            assert sched.active_run_id is None
+            assert sched.next_due_at == t0 + timedelta(seconds=180)
 
-        clock.advance(60)
-        launched = dispatcher.tick()
-        assert launched == [f"sch-ov:{(t0 + timedelta(seconds=180)).isoformat()}"]
+            clock.advance(60)
+            launched = await dispatcher.tick()
+            assert launched == [f"sch-ov:{(t0 + timedelta(seconds=180)).isoformat()}"]
+
+        asyncio.run(_run())
 
     def test_downtime_misfires_coalesce_into_one_late_run(self) -> None:
-        cfg = load_config(profile="test")
-        t0 = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
-        # Dispatcher starts 3 minutes + 5 seconds after next_due_at (misses 3 slots)
-        started_at = t0 + timedelta(seconds=185)
-        clock = _FakeClock(started_at)
-        grant_repo = InMemoryGrantRepository()
-        repo = InMemoryScheduleRunRepository(grant_repo=grant_repo)
-        launcher = _RecordingLauncher()
+        async def _run() -> None:
+            cfg = load_config(profile="test")
+            t0 = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
+            started_at = t0 + timedelta(seconds=185)
+            clock = _FakeClock(started_at)
+            grant_repo = InMemoryGrantRepository()
+            repo = InMemoryScheduleRunRepository(grant_repo=grant_repo)
+            launcher = _RecordingLauncher()
 
-        grant = _make_active_grant(grant_repo, clock, lifetime_seconds=3600)
-        repo.create_schedule(
-            ScheduleRecord(
-                schedule_id="sch-late",
-                grant_id=grant.grant_id,
-                interval_seconds=60,
-                approval_window_seconds=5,
-                next_due_at=t0 + timedelta(seconds=60),
+            grant = await _make_active_grant(grant_repo, clock, lifetime_seconds=3600)
+            await repo.create_schedule(
+                ScheduleRecord(
+                    schedule_id="sch-late",
+                    grant_id=grant.grant_id,
+                    interval_seconds=60,
+                    approval_window_seconds=5,
+                    next_due_at=t0 + timedelta(seconds=60),
+                )
             )
-        )
-        dispatcher = Dispatcher(
-            cfg=cfg,
-            repo=repo,
-            grant_repo=grant_repo,
-            clock=clock,
-            run_launcher=launcher,
-            started_at=started_at,
-        )
+            dispatcher = Dispatcher(
+                cfg=cfg,
+                repo=repo,
+                grant_repo=grant_repo,
+                clock=clock,
+                run_launcher=launcher,
+                started_at=started_at,
+            )
 
-        launched = dispatcher.tick()
-        assert len(launched) == 1
-        assert len(launcher.calls) == 1
-        assert launcher.calls[0]["late"] is True
-        assert launcher.calls[0]["coalesced"] == 3
-        assert launcher.calls[0]["slot"] == t0 + timedelta(seconds=180)
+            launched = await dispatcher.tick()
+            assert len(launched) == 1
+            assert len(launcher.calls) == 1
+            assert launcher.calls[0]["late"] is True
+            assert launcher.calls[0]["coalesced"] == 3
+            assert launcher.calls[0]["slot"] == t0 + timedelta(seconds=180)
 
-        sched = repo.get_schedule("sch-late")
-        assert sched is not None
-        assert sched.pending_late is False
-        assert sched.next_due_at == t0 + timedelta(seconds=240)
+            sched = await repo.get_schedule("sch-late")
+            assert sched is not None
+            assert sched.pending_late is False
+            assert sched.next_due_at == t0 + timedelta(seconds=240)
+
+        asyncio.run(_run())
 
     def test_downtime_with_active_run_sets_pending_late_then_runs_after_finish(self) -> None:
-        cfg = load_config(profile="test")
-        t0 = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
-        started_at = t0 + timedelta(seconds=185)
-        clock = _FakeClock(started_at)
-        grant_repo = InMemoryGrantRepository()
-        repo = InMemoryScheduleRunRepository(grant_repo=grant_repo)
-        launcher = _RecordingLauncher()
+        async def _run() -> None:
+            cfg = load_config(profile="test")
+            t0 = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
+            started_at = t0 + timedelta(seconds=185)
+            clock = _FakeClock(started_at)
+            grant_repo = InMemoryGrantRepository()
+            repo = InMemoryScheduleRunRepository(grant_repo=grant_repo)
+            launcher = _RecordingLauncher()
 
-        grant = _make_active_grant(grant_repo, clock, lifetime_seconds=3600)
-        repo.create_schedule(
-            ScheduleRecord(
-                schedule_id="sch-defer",
-                grant_id=grant.grant_id,
-                interval_seconds=60,
-                approval_window_seconds=5,
-                next_due_at=t0 + timedelta(seconds=60),
-                active_run_id="existing-active-run",
+            grant = await _make_active_grant(grant_repo, clock, lifetime_seconds=3600)
+            await repo.create_schedule(
+                ScheduleRecord(
+                    schedule_id="sch-defer",
+                    grant_id=grant.grant_id,
+                    interval_seconds=60,
+                    approval_window_seconds=5,
+                    next_due_at=t0 + timedelta(seconds=60),
+                    active_run_id="existing-active-run",
+                )
             )
-        )
-        dispatcher = Dispatcher(
-            cfg=cfg,
-            repo=repo,
-            grant_repo=grant_repo,
-            clock=clock,
-            run_launcher=launcher,
-            started_at=started_at,
-        )
+            dispatcher = Dispatcher(
+                cfg=cfg,
+                repo=repo,
+                grant_repo=grant_repo,
+                clock=clock,
+                run_launcher=launcher,
+                started_at=started_at,
+            )
 
-        assert dispatcher.tick() == []
-        sched = repo.get_schedule("sch-defer")
-        assert sched is not None
-        assert sched.pending_late is True
-        assert sched.active_run_id == "existing-active-run"
+            assert await dispatcher.tick() == []
+            sched = await repo.get_schedule("sch-defer")
+            assert sched is not None
+            assert sched.pending_late is True
+            assert sched.active_run_id == "existing-active-run"
 
-        # Simulate active run completing
-        repo.update_schedule("sch-defer", active_run_id=None)
-        launched = dispatcher.tick()
-        assert len(launched) == 1
-        assert launcher.calls[0]["late"] is True
-        sched_after = repo.get_schedule("sch-defer")
-        assert sched_after is not None
-        assert sched_after.pending_late is False
+            await repo.update_schedule("sch-defer", active_run_id=None)
+            launched = await dispatcher.tick()
+            assert len(launched) == 1
+            assert launcher.calls[0]["late"] is True
+            sched_after = await repo.get_schedule("sch-defer")
+            assert sched_after is not None
+            assert sched_after.pending_late is False
+
+        asyncio.run(_run())
 
     def test_ends_schedule_when_grant_inactive_or_expired(self) -> None:
-        cfg = load_config(profile="test")
-        t0 = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
-        clock = _FakeClock(t0)
-        grant_repo = InMemoryGrantRepository()
-        repo = InMemoryScheduleRunRepository(grant_repo=grant_repo)
-        launcher = _RecordingLauncher()
+        async def _run() -> None:
+            cfg = load_config(profile="test")
+            t0 = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
+            clock = _FakeClock(t0)
+            grant_repo = InMemoryGrantRepository()
+            repo = InMemoryScheduleRunRepository(grant_repo=grant_repo)
+            launcher = _RecordingLauncher()
 
-        grant = _make_active_grant(grant_repo, clock, lifetime_seconds=30)
-        repo.create_schedule(
-            ScheduleRecord(
-                schedule_id="sch-exp",
-                grant_id=grant.grant_id,
-                interval_seconds=60,
-                approval_window_seconds=5,
-                next_due_at=t0 + timedelta(seconds=60),
+            grant = await _make_active_grant(grant_repo, clock, lifetime_seconds=30)
+            await repo.create_schedule(
+                ScheduleRecord(
+                    schedule_id="sch-exp",
+                    grant_id=grant.grant_id,
+                    interval_seconds=60,
+                    approval_window_seconds=5,
+                    next_due_at=t0 + timedelta(seconds=60),
+                )
             )
-        )
-        dispatcher = Dispatcher(
-            cfg=cfg,
-            repo=repo,
-            grant_repo=grant_repo,
-            clock=clock,
-            run_launcher=launcher,
-            started_at=t0,
-        )
+            dispatcher = Dispatcher(
+                cfg=cfg,
+                repo=repo,
+                grant_repo=grant_repo,
+                clock=clock,
+                run_launcher=launcher,
+                started_at=t0,
+            )
 
-        clock.advance(60)  # past both grant expiry and next_due_at
-        assert dispatcher.tick() == []
-        assert launcher.calls == []
-        sched = repo.get_schedule("sch-exp")
-        assert sched is not None
-        assert sched.status == ScheduleStatus.ENDED
+            clock.advance(60)
+            assert await dispatcher.tick() == []
+            assert launcher.calls == []
+            sched = await repo.get_schedule("sch-exp")
+            assert sched is not None
+            assert sched.status == ScheduleStatus.ENDED
+
+        asyncio.run(_run())
 
     def test_failure_pause_threshold_and_success_reset_and_report_hygiene(self) -> None:
-        cfg = load_config(profile="test")
-        threshold = cfg.scheduler.failure_pause_threshold
-        assert threshold == 3
-        t0 = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
-        clock = _FakeClock(t0)
-        grant_repo = InMemoryGrantRepository()
-        repo = InMemoryScheduleRunRepository(grant_repo=grant_repo)
-        launcher = _RecordingLauncher()
+        async def _run() -> None:
+            cfg = load_config(profile="test")
+            threshold = cfg.scheduler.failure_pause_threshold
+            assert threshold == 3
+            t0 = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
+            clock = _FakeClock(t0)
+            grant_repo = InMemoryGrantRepository()
+            repo = InMemoryScheduleRunRepository(grant_repo=grant_repo)
+            launcher = _RecordingLauncher()
 
-        grant = _make_active_grant(grant_repo, clock)
-        repo.create_schedule(
-            ScheduleRecord(
-                schedule_id="sch-fail",
-                grant_id=grant.grant_id,
-                interval_seconds=60,
-                approval_window_seconds=5,
-                next_due_at=t0 + timedelta(seconds=60),
+            grant = await _make_active_grant(grant_repo, clock)
+            await repo.create_schedule(
+                ScheduleRecord(
+                    schedule_id="sch-fail",
+                    grant_id=grant.grant_id,
+                    interval_seconds=60,
+                    approval_window_seconds=5,
+                    next_due_at=t0 + timedelta(seconds=60),
+                )
             )
-        )
-        dispatcher = Dispatcher(
-            cfg=cfg,
-            repo=repo,
-            grant_repo=grant_repo,
-            clock=clock,
-            run_launcher=launcher,
-            started_at=t0,
-        )
-
-        # Fail twice, succeed once -> resets counter
-        for outcome in (RunOutcome.FAILED, RunOutcome.FAILED, RunOutcome.EXECUTED):
-            clock.advance(60)
-            [run_id] = dispatcher.tick()
-            dispatcher.record_run_finished(run_id, outcome, {"status": outcome.value})
-
-        sched = repo.get_schedule("sch-fail")
-        assert sched is not None
-        assert sched.status == ScheduleStatus.ACTIVE
-        assert sched.consecutive_failures == 0
-
-        # Reject token material in report
-        clock.advance(60)
-        [bad_report_run_id] = dispatcher.tick()
-        with pytest.raises(ValueError, match="token material"):
-            dispatcher.record_run_finished(
-                bad_report_run_id,
-                RunOutcome.EXECUTED,
-                {"nested": {"access_token": "secret-jwt"}},
+            dispatcher = Dispatcher(
+                cfg=cfg,
+                repo=repo,
+                grant_repo=grant_repo,
+                clock=clock,
+                run_launcher=launcher,
+                started_at=t0,
             )
-        dispatcher.record_run_finished(bad_report_run_id, RunOutcome.FAILED, {"error": "boom"})
 
-        # Remaining failures hit threshold -> PAUSED_ERRORS
-        for _ in range(threshold - 1):
+            for outcome in (RunOutcome.FAILED, RunOutcome.FAILED, RunOutcome.EXECUTED):
+                clock.advance(60)
+                [run_id] = await dispatcher.tick()
+                await dispatcher.record_run_finished(run_id, outcome, {"status": outcome.value})
+
+            sched = await repo.get_schedule("sch-fail")
+            assert sched is not None
+            assert sched.status == ScheduleStatus.ACTIVE
+            assert sched.consecutive_failures == 0
+
             clock.advance(60)
-            [run_id] = dispatcher.tick()
-            dispatcher.record_run_finished(run_id, RunOutcome.FAILED, {"error": "boom"})
+            [bad_report_run_id] = await dispatcher.tick()
+            with pytest.raises(ValueError, match="token material"):
+                await dispatcher.record_run_finished(
+                    bad_report_run_id,
+                    RunOutcome.EXECUTED,
+                    {"nested": {"access_token": "secret-jwt"}},
+                )
+            await dispatcher.record_run_finished(
+                bad_report_run_id, RunOutcome.FAILED, {"error": "boom"}
+            )
 
-        sched_paused = repo.get_schedule("sch-fail")
-        assert sched_paused is not None
-        assert sched_paused.status == ScheduleStatus.PAUSED_ERRORS
-        assert sched_paused.consecutive_failures == threshold
+            for _ in range(threshold - 1):
+                clock.advance(60)
+                [run_id] = await dispatcher.tick()
+                await dispatcher.record_run_finished(run_id, RunOutcome.FAILED, {"error": "boom"})
 
-        # No further ticks launch runs while PAUSED_ERRORS
-        clock.advance(60)
-        assert dispatcher.tick() == []
+            sched_paused = await repo.get_schedule("sch-fail")
+            assert sched_paused is not None
+            assert sched_paused.status == ScheduleStatus.PAUSED_ERRORS
+            assert sched_paused.consecutive_failures == threshold
+
+            clock.advance(60)
+            assert await dispatcher.tick() == []
+
+        asyncio.run(_run())
 
 
 class TestScheduleService:
     def test_create_clamps_window_and_enforces_min_interval_and_owner(self) -> None:
-        cfg = load_config(profile="test")
-        t0 = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
-        clock = _FakeClock(t0)
-        grant_repo = InMemoryGrantRepository()
-        repo = InMemoryScheduleRunRepository(grant_repo=grant_repo)
-        launcher = _RecordingLauncher()
-        service = ScheduleService(
-            cfg=cfg,
-            repository=repo,
-            grant_repository=grant_repo,
-            clock=clock,
-            run_launcher=launcher,
-        )
+        async def _run() -> None:
+            cfg = load_config(profile="test")
+            t0 = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
+            clock = _FakeClock(t0)
+            grant_repo = InMemoryGrantRepository()
+            repo = InMemoryScheduleRunRepository(grant_repo=grant_repo)
+            launcher = _RecordingLauncher()
+            service = ScheduleService(
+                cfg=cfg,
+                repository=repo,
+                grant_repository=grant_repo,
+                clock=clock,
+                run_launcher=launcher,
+            )
 
-        grant = _make_active_grant(grant_repo, clock, owner_sub="agent-1")
-        other = _principal(sub="agent-2")
-        owner = _principal(sub="agent-1")
+            grant = await _make_active_grant(grant_repo, clock, owner_sub="agent-1")
+            other = _principal(sub="agent-2")
+            owner = _principal(sub="agent-1")
 
-        with pytest.raises(ForbiddenError):
-            service.create_schedule(
-                principal=other,
+            with pytest.raises(ForbiddenError):
+                await service.create_schedule(
+                    principal=other,
+                    grant_id=grant.grant_id,
+                    interval_seconds=cfg.scheduler.min_interval_seconds,
+                )
+
+            with pytest.raises(BadRequestError):
+                await service.create_schedule(
+                    principal=owner,
+                    grant_id=grant.grant_id,
+                    interval_seconds=cfg.scheduler.min_interval_seconds - 1,
+                )
+
+            s_max = await service.create_schedule(
+                principal=owner,
+                grant_id=grant.grant_id,
+                interval_seconds=cfg.scheduler.min_interval_seconds,
+                approval_window_seconds=999999,
+            )
+            assert s_max.approval_window_seconds == cfg.hitl.unattended_window_seconds.max
+            assert s_max.next_due_at == t0 + timedelta(seconds=cfg.scheduler.min_interval_seconds)
+
+            s_min = await service.create_schedule(
+                principal=owner,
+                grant_id=grant.grant_id,
+                interval_seconds=cfg.scheduler.min_interval_seconds,
+                approval_window_seconds=1,
+            )
+            assert s_min.approval_window_seconds == cfg.hitl.unattended_window_seconds.min
+
+            s_def = await service.create_schedule(
+                principal=owner,
+                grant_id=grant.grant_id,
+                interval_seconds=cfg.scheduler.min_interval_seconds,
+                approval_window_seconds=None,
+            )
+            assert s_def.approval_window_seconds == cfg.hitl.unattended_window_seconds.default
+
+        asyncio.run(_run())
+
+    def test_run_now_prevents_overlap_and_sets_manual_metadata(self) -> None:
+        async def _run() -> None:
+            cfg = load_config(profile="test")
+            t0 = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
+            clock = _FakeClock(t0)
+            grant_repo = InMemoryGrantRepository()
+            repo = InMemoryScheduleRunRepository(grant_repo=grant_repo)
+            launcher = _RecordingLauncher()
+            service = ScheduleService(
+                cfg=cfg,
+                repository=repo,
+                grant_repository=grant_repo,
+                clock=clock,
+                run_launcher=launcher,
+            )
+
+            grant = await _make_active_grant(grant_repo, clock, owner_sub="agent-1")
+            owner = _principal(sub="agent-1")
+            schedule = await service.create_schedule(
+                principal=owner,
                 grant_id=grant.grant_id,
                 interval_seconds=cfg.scheduler.min_interval_seconds,
             )
 
-        with pytest.raises(BadRequestError):
-            service.create_schedule(
-                principal=owner,
-                grant_id=grant.grant_id,
-                interval_seconds=cfg.scheduler.min_interval_seconds - 1,
-            )
+            run = await service.run_now(principal=owner, schedule_id=schedule.schedule_id)
+            assert run.run_id.startswith(f"{schedule.schedule_id}:manual:")
+            assert len(run.run_id.split(":")[-1]) == 12
+            assert run.trigger_type == RunTriggerType.RUN_NOW
+            assert run.late is False
+            assert run.coalesced == 0
+            assert launcher.calls[0]["trigger_type"] == RunTriggerType.RUN_NOW
+            assert launcher.calls[0]["late"] is False
+            assert launcher.calls[0]["coalesced"] == 0
 
-        # Clamped to max
-        s_max = service.create_schedule(
-            principal=owner,
-            grant_id=grant.grant_id,
-            interval_seconds=cfg.scheduler.min_interval_seconds,
-            approval_window_seconds=999999,
-        )
-        assert s_max.approval_window_seconds == cfg.hitl.unattended_window_seconds.max
-        assert s_max.next_due_at == t0 + timedelta(seconds=cfg.scheduler.min_interval_seconds)
+            with pytest.raises(ConflictError):
+                await service.run_now(principal=owner, schedule_id=schedule.schedule_id)
 
-        # Clamped to min
-        s_min = service.create_schedule(
-            principal=owner,
-            grant_id=grant.grant_id,
-            interval_seconds=cfg.scheduler.min_interval_seconds,
-            approval_window_seconds=1,
-        )
-        assert s_min.approval_window_seconds == cfg.hitl.unattended_window_seconds.min
+            assert await repo.find_active_runs_for_grant(grant.grant_id) == [run.run_id]
 
-        # Default when omitted
-        s_def = service.create_schedule(
-            principal=owner,
-            grant_id=grant.grant_id,
-            interval_seconds=cfg.scheduler.min_interval_seconds,
-            approval_window_seconds=None,
-        )
-        assert s_def.approval_window_seconds == cfg.hitl.unattended_window_seconds.default
-
-    def test_run_now_prevents_overlap_and_sets_manual_metadata(self) -> None:
-        cfg = load_config(profile="test")
-        t0 = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
-        clock = _FakeClock(t0)
-        grant_repo = InMemoryGrantRepository()
-        repo = InMemoryScheduleRunRepository(grant_repo=grant_repo)
-        launcher = _RecordingLauncher()
-        service = ScheduleService(
-            cfg=cfg,
-            repository=repo,
-            grant_repository=grant_repo,
-            clock=clock,
-            run_launcher=launcher,
-        )
-
-        grant = _make_active_grant(grant_repo, clock, owner_sub="agent-1")
-        owner = _principal(sub="agent-1")
-        schedule = service.create_schedule(
-            principal=owner,
-            grant_id=grant.grant_id,
-            interval_seconds=cfg.scheduler.min_interval_seconds,
-        )
-
-        run = service.run_now(principal=owner, schedule_id=schedule.schedule_id)
-        assert run.run_id.startswith(f"{schedule.schedule_id}:manual:")
-        assert len(run.run_id.split(":")[-1]) == 12
-        assert run.trigger_type == RunTriggerType.RUN_NOW
-        assert run.late is False
-        assert run.coalesced == 0
-        assert launcher.calls[0]["trigger_type"] == RunTriggerType.RUN_NOW
-        assert launcher.calls[0]["late"] is False
-        assert launcher.calls[0]["coalesced"] == 0
-
-        # Active run blocks concurrent run-now
-        with pytest.raises(ConflictError):
-            service.run_now(principal=owner, schedule_id=schedule.schedule_id)
-
-        # Grant active run finder reports the manual run
-        assert repo.find_active_runs_for_grant(grant.grant_id) == [run.run_id]
+        asyncio.run(_run())
 
 
 class TestScheduleRoutesAndWiring:
@@ -570,6 +589,11 @@ class TestScheduleRoutesAndWiring:
         provider.update_lease(
             DbLease(lease_id="l-1", username="u", password="p", ttl_seconds=180)
         )
+
+        async def _cancel(rid: str) -> None:
+            if cancelled is not None:
+                cancelled.append(rid)
+
         app = create_app(
             cfg=cfg,
             clock=clock,
@@ -578,10 +602,10 @@ class TestScheduleRoutesAndWiring:
             grant_repository=grant_repo,
             grant_cipher=InMemoryGrantCipher(),
             oidc_client=_FakeOidcClient(),
-            auth_adapter=_FakeAuthAdapter(principal),
+            auth_adapter=_FakeAuthAdapter(principal),  # type: ignore[arg-type]
             schedule_repository=sched_repo,
             run_launcher=launcher,
-            workflow_canceller=(lambda rid: cancelled.append(rid)) if cancelled is not None else None,
+            workflow_canceller=_cancel if cancelled is not None else None,
         )
         return TestClient(app)
 
@@ -593,7 +617,7 @@ class TestScheduleRoutesAndWiring:
         launcher = _RecordingLauncher()
         cancelled: list[str] = []
 
-        grant = _make_active_grant(grant_repo, clock, owner_sub="agent-1")
+        grant = asyncio.run(_make_active_grant(grant_repo, clock, owner_sub="agent-1"))
         owner = _principal(sub="agent-1")
         headers = {"Authorization": "Bearer fake-token"}
 
@@ -612,6 +636,14 @@ class TestScheduleRoutesAndWiring:
             )
             assert resp.status_code == 201
             sched_id = resp.json()["schedule_id"]
+
+            # Internal action resolver endpoint returns grant action without secrets.
+            act = client.get(
+                f"/internal/v1/grants/{grant.grant_id}/action",
+                params={"offline_sid": grant.offline_sid, "schedule_id": sched_id},
+            )
+            assert act.status_code == 200
+            assert act.json() == {"grant_id": grant.grant_id, "action": "triage_new_open_tickets"}
 
             listed = client.get("/api/v1/schedules", headers=headers)
             assert listed.status_code == 200
@@ -635,7 +667,6 @@ class TestScheduleRoutesAndWiring:
             assert run_resp.json()["trigger_type"] == "run_now"
             assert run_resp.json()["coalesced"] == 0
 
-            # Overlap -> 409
             overlap_resp = client.post(f"/api/v1/schedules/{sched_id}/run-now", headers=headers)
             assert overlap_resp.status_code == 409
 
@@ -647,14 +678,25 @@ class TestScheduleRoutesAndWiring:
             assert run_get.status_code == 200
             assert run_get.json()["run_id"] == run_id
 
-            # Grant revoke automatically discovers active run via schedule_repository
             revoke_resp = client.post(f"/api/v1/grants/{grant.grant_id}/revoke", headers=headers)
             assert revoke_resp.status_code == 200
             assert cancelled == [run_id]
 
-            ended = client.post(f"/api/v1/schedules/{sched_id}/end", headers=headers)
-            assert ended.status_code == 200
-            assert ended.json()["status"] == "ENDED"
+            # Active run is immediately marked CANCELLED and schedule ENDED.
+            run_after = client.get(f"/api/v1/runs/{run_id}", headers=headers)
+            assert run_after.status_code == 200
+            assert run_after.json()["outcome"] == "CANCELLED"
+
+            sched_after = client.get(f"/api/v1/schedules/{sched_id}", headers=headers)
+            assert sched_after.status_code == 200
+            assert sched_after.json()["status"] == "ENDED"
+
+            # Revoked grant no longer resolves via internal action endpoint.
+            act_after = client.get(
+                f"/internal/v1/grants/{grant.grant_id}/action",
+                params={"offline_sid": grant.offline_sid},
+            )
+            assert act_after.status_code == 404
 
     def test_routes_reject_wrong_azp_or_missing_permission(self) -> None:
         t0 = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)

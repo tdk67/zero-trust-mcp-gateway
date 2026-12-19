@@ -185,6 +185,7 @@ def test_mcp_gateway_skeleton_prm_auth_and_hop2_exchange() -> None:
 
     app = create_gateway_app(
         rate_limiter=UnlimitedRateLimiter(),
+        unattended_rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=idp,
@@ -222,7 +223,7 @@ def test_mcp_gateway_skeleton_prm_auth_and_hop2_exchange() -> None:
         assert called.json()["result"]["structuredContent"] == {"tickets": [{"ticket_id": "T-001"}]}
         assert any(
             c["audience"] == "tickets-mcp-server"
-            and c["requested_token_type"] == RequestedTokenType.REFRESH_TOKEN
+            and c["requested_token_type"] == RequestedTokenType.ACCESS_TOKEN
             for c in idp.exchange_calls
         )
         assert len(audit.events) == 1
@@ -361,6 +362,7 @@ def test_gateway_per_server_audience_descriptor_cache_pull_reset_and_upstream_au
 
     app = create_gateway_app(
         rate_limiter=UnlimitedRateLimiter(),
+        unattended_rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=idp,

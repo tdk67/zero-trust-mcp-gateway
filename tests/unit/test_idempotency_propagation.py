@@ -211,10 +211,19 @@ def test_gateway_forwards_meta_and_records_trigger_attribution() -> None:
         async def introspect_token(self, _token: str) -> dict[str, Any]:
             return {"active": True}
 
+    class _TriageActionResolver:
+        async def resolve_action(
+            self, *, grant_id: str, schedule_id: str | None, offline_sid: str
+        ) -> str | None:
+            del grant_id, schedule_id, offline_sid
+            return "triage_new_open_tickets"
+
     audit = _MemoryAudit()
     app = create_gateway_app(
         rate_limiter=UnlimitedRateLimiter(),
+        unattended_rate_limiter=UnlimitedRateLimiter(),
         introspector=_ActiveIntrospector(),
+        action_resolver=_TriageActionResolver(),
         cfg=cfg,
         clock=clock,
         idp=idp,

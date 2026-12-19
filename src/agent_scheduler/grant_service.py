@@ -7,7 +7,7 @@ import json
 import logging
 import secrets
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -96,8 +96,9 @@ class GrantService:
         cipher: GrantCipherPort,
         oidc_client: OfflineOidcClientPort,
         clock: ClockPort,
-        active_run_finder: Callable[[str], Sequence[str]] | None = None,
-        workflow_canceller: Callable[[str], None] | None = None,
+        active_run_finder: Callable[[str], Awaitable[Sequence[str]]] | None = None,
+        workflow_canceller: Callable[[str], Awaitable[None]] | None = None,
+        on_grant_revoked: Callable[[str, Sequence[str]], Awaitable[None]] | None = None,
     ) -> None:
         self._cfg = cfg
         self._repo = repository
@@ -106,6 +107,7 @@ class GrantService:
         self._clock = clock
         self._active_run_finder = active_run_finder
         self._workflow_canceller = workflow_canceller
+        self._on_grant_revoked = on_grant_revoked
 
     def _requested_scopes_for_action(self, action_scopes: Sequence[str]) -> tuple[str, ...]:
         ordered = [
@@ -207,7 +209,7 @@ class GrantService:
             consent_state=consent_state,
             pkce_verifier_ciphertext=pkce_ciphertext,
         )
-        self._repo.create_grant(record)
+        await self._repo.create_grant(record)
 
         authorize_url = self._build_authorize_url(
             redirect_uri=redirect_uri,
@@ -234,13 +236,13 @@ class GrantService:
         if not code.strip() or not state.strip() or not redirect_uri.strip():
             raise BadRequestError("code, state, and redirect_uri are required")
 
-        grant = self._repo.get_by_consent_state(state)
+        grant = await self._repo.get_by_consent_state(state)
         if grant is None:
             raise NotFoundError("No pending grant found for consent state")
         if grant.status != GrantStatus.PENDING_CONSENT:
             raise ConflictError(f"Grant is not pending consent (status={grant.status.value})")
         if grant.expires_at <= self._clock.now():
-            self._repo.mark_expired(grant.grant_id)
+            await self._repo.mark_expired(grant.grant_id)
             raise BadRequestError("Grant expired before consent was completed")
         if not grant.pkce_verifier_ciphertext:
             raise ConflictError("Pending grant is missing PKCE verifier ciphertext")
@@ -285,7 +287,7 @@ class GrantService:
             raise TokenInvalid("Offline grant tokens are missing 'sid' claim")
 
         refresh_ciphertext = await self._cipher.encrypt(token_result.refresh_token)
-        return self._repo.activate_grant(
+        return await self._repo.activate_grant(
             grant.grant_id,
             offline_sid=offline_sid,
             refresh_token_ciphertext=refresh_ciphertext,
@@ -294,7 +296,7 @@ class GrantService:
 
     async def refresh_grant_token(self, grant_id: str) -> RefreshedGrantToken:
         """Refresh an ACTIVE grant's offline token, handling expiry, rotation, and invalidation."""
-        grant = self._repo.get_by_id(grant_id)
+        grant = await self._repo.get_by_id(grant_id)
         if grant is None:
             raise NotFoundError(f"Grant {grant_id!r} not found")
         if grant.status != GrantStatus.ACTIVE:
@@ -303,27 +305,37 @@ class GrantService:
             )
         now = self._clock.now()
         if grant.expires_at <= now:
-            self._repo.mark_expired(grant_id)
+            await self._repo.mark_expired(grant_id)
             raise GrantRefreshFailedError("Delegation grant has expired")
         if not grant.refresh_token_ciphertext or not grant.offline_sid:
-            self._repo.mark_invalidated(grant_id)
+            await self._repo.mark_invalidated(grant_id)
             raise GrantRefreshFailedError("Delegation grant is missing stored credentials")
 
         refresh_token = await self._cipher.decrypt(grant.refresh_token_ciphertext)
         try:
             refreshed = await self._oidc.refresh_offline_token(refresh_token)
         except GrantRefreshFailedError:
-            self._repo.mark_invalidated(grant_id)
+            await self._repo.mark_invalidated(grant_id)
             raise
 
         if refreshed.refresh_token and refreshed.refresh_token != refresh_token:
             new_ciphertext = await self._cipher.encrypt(refreshed.refresh_token)
-            self._repo.update_refresh_token(grant_id, new_ciphertext)
+            await self._repo.update_refresh_token(grant_id, new_ciphertext)
 
-        token_expires_at = self._clock.now() + timedelta(seconds=refreshed.expires_in)
+        try:
+            exchanged = await self._oidc.exchange_token_for_audience(
+                refreshed.access_token,
+                audience=self._cfg.oidc.client_ids.mcp_gateway,
+                scopes=grant.scopes,
+            )
+        except GrantRefreshFailedError:
+            await self._repo.mark_invalidated(grant_id)
+            raise
+
+        token_expires_at = self._clock.now() + timedelta(seconds=exchanged.expires_in)
         return RefreshedGrantToken(
             grant_id=grant.grant_id,
-            access_token=refreshed.access_token,
+            access_token=exchanged.access_token,
             offline_sid=grant.offline_sid,
             expires_at=token_expires_at,
             scopes=grant.scopes,
@@ -337,7 +349,7 @@ class GrantService:
         is_admin: bool = False,
     ) -> GrantRecord:
         """Revoke a grant idempotently, cancel active runs, and best-effort revoke at Keycloak."""
-        grant = self._repo.get_by_id(grant_id)
+        grant = await self._repo.get_by_id(grant_id)
         if grant is None:
             raise NotFoundError(f"Grant {grant_id!r} not found")
         if not is_admin and grant.owner_sub != actor_sub:
@@ -346,22 +358,33 @@ class GrantService:
             return grant
 
         ciphertext = grant.refresh_token_ciphertext
-        revoked = self._repo.revoke_grant(
+        revoked = await self._repo.revoke_grant(
             grant_id,
             revoked_at=self._clock.now(),
             revoked_by_sub=actor_sub,
         )
 
-        if self._active_run_finder is not None and self._workflow_canceller is not None:
-            for run_id in self._active_run_finder(grant_id):
-                try:
-                    self._workflow_canceller(run_id)
-                except Exception:
-                    log.exception(
-                        "Failed cancelling active workflow run %s for revoked grant %s",
-                        run_id,
-                        grant_id,
-                    )
+        active_run_ids: list[str] = []
+        if self._active_run_finder is not None:
+            active_run_ids = list(await self._active_run_finder(grant_id))
+            if self._workflow_canceller is not None:
+                for run_id in active_run_ids:
+                    try:
+                        await self._workflow_canceller(run_id)
+                    except Exception:
+                        log.exception(
+                            "Failed cancelling active workflow run %s for revoked grant %s",
+                            run_id,
+                            grant_id,
+                        )
+        if self._on_grant_revoked is not None:
+            try:
+                await self._on_grant_revoked(grant_id, active_run_ids)
+            except Exception:
+                log.exception(
+                    "Failed post-revoke schedule/run cleanup for revoked grant %s",
+                    grant_id,
+                )
 
         if ciphertext:
             try:
@@ -376,13 +399,31 @@ class GrantService:
 
         return revoked
 
-    def list_grants(self, owner_sub: str) -> list[GrantRecord]:
-        return self._repo.list_for_owner(owner_sub)
+    async def resolve_active_grant_action(
+        self,
+        *,
+        grant_id: str,
+        offline_sid: str,
+    ) -> GrantRecord:
+        """Resolve an active, unexpired grant bound to offline_sid (no secrets exposed)."""
+        grant = await self._repo.get_by_id(grant_id)
+        if grant is None:
+            raise NotFoundError(f"Grant {grant_id!r} not found")
+        if (
+            grant.status != GrantStatus.ACTIVE
+            or grant.offline_sid != offline_sid
+            or grant.expires_at <= self._clock.now()
+        ):
+            raise NotFoundError(f"Active grant {grant_id!r} not found for session")
+        return grant
 
-    def get_grant(
+    async def list_grants(self, owner_sub: str) -> list[GrantRecord]:
+        return await self._repo.list_for_owner(owner_sub)
+
+    async def get_grant(
         self, grant_id: str, *, actor_sub: str, is_admin: bool = False
     ) -> GrantRecord:
-        grant = self._repo.get_by_id(grant_id)
+        grant = await self._repo.get_by_id(grant_id)
         if grant is None:
             raise NotFoundError(f"Grant {grant_id!r} not found")
         if not is_admin and grant.owner_sub != actor_sub:

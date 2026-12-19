@@ -58,6 +58,7 @@ def test_nfr3_steady_state_gateway_tool_call_p95() -> None:
         hitl_repo=InMemoryHitlRepository(clock=clock),
         tool_pin_repo=InMemoryToolPinRepository(initial_pins=build_authoritative_tool_pins(CFG)),
         rate_limiter=UnlimitedRateLimiter(),
+        unattended_rate_limiter=UnlimitedRateLimiter(),
     )
     call = {"name": "tickets-mcp-server.list_my_tickets", "arguments": {}}
     samples: list[float] = []

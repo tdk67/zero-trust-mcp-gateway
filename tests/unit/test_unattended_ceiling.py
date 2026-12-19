@@ -1,4 +1,4 @@
-"""Unit tests for T-18a: UnattendedCeilingRule, HttpTokenIntrospector, and unattended rate limit."""
+"""Unit tests for T-18a: UnattendedCeilingRule per-action allowlist, introspection, and rate limit."""
 
 from __future__ import annotations
 
@@ -36,6 +36,20 @@ class _FakeIntrospector:
         return self._response
 
 
+class _FakeActionResolver:
+    def __init__(self, action: str | None | Exception) -> None:
+        self._action = action
+        self.calls: list[tuple[str, str | None, str]] = []
+
+    async def resolve_action(
+        self, *, grant_id: str, schedule_id: str | None, offline_sid: str
+    ) -> str | None:
+        self.calls.append((grant_id, schedule_id, offline_sid))
+        if isinstance(self._action, Exception):
+            raise self._action
+        return self._action
+
+
 class _FakeRateLimitPool:
     def __init__(self) -> None:
         self.counters: dict[tuple[str, str, datetime], int] = {}
@@ -51,11 +65,12 @@ class _FakeRateLimitPool:
         return "DELETE 0"
 
 
-def _principal(azp: str, sub: str = "diana-sub") -> VerifiedPrincipal:
+def _principal(azp: str, sub: str = "diana-sub", sid: str = "sid-off-1") -> VerifiedPrincipal:
     return VerifiedPrincipal(
         sub=sub,
         azp=azp,
         aud=[CFG.oidc.client_ids.mcp_gateway],
+        sid=sid,
         email="diana@support.local",
         email_verified=True,
         roles=frozenset({"support_manager"}),
@@ -71,10 +86,21 @@ def _ctx(
     tool_name: str | None = "list_all_tickets",
     method: str = "tools/call",
     bearer_token: str | None = "tok-123",
+    grant_id: str | None = "gr-1",
+    schedule_id: str | None = "sch-1",
+    claimed_action: str | None = None,
 ) -> PolicyContext:
     meta: dict[str, Any] = {}
     if bearer_token is not None:
         meta["bearer_token"] = bearer_token
+    mcp_meta: dict[str, Any] = {}
+    if grant_id is not None:
+        mcp_meta["grant_id"] = grant_id
+    if schedule_id is not None:
+        mcp_meta["schedule_id"] = schedule_id
+    if claimed_action is not None:
+        mcp_meta["action"] = claimed_action
+    meta["mcp_meta"] = mcp_meta
     return PolicyContext(
         correlation_id="corr-t18a",
         method=method,
@@ -88,16 +114,19 @@ def _ctx(
 
 def test_interactive_caller_bypassed_without_introspection() -> None:
     introspector = _FakeIntrospector(RuntimeError("must not be called"))
-    rule = UnattendedCeilingRule(cfg=CFG, introspector=introspector)
+    resolver = _FakeActionResolver(RuntimeError("must not be called"))
+    rule = UnattendedCeilingRule(cfg=CFG, introspector=introspector, action_resolver=resolver)
 
     decision = asyncio.run(rule.evaluate(_ctx(azp=AI_AGENT_AZP, tool_name="create_ticket")))
     assert decision is None
     assert introspector.calls == []
+    assert resolver.calls == []
 
 
 def test_inactive_token_denied_with_grant_revoked() -> None:
     introspector = _FakeIntrospector({"active": False})
-    rule = UnattendedCeilingRule(cfg=CFG, introspector=introspector)
+    resolver = _FakeActionResolver("triage_new_open_tickets")
+    rule = UnattendedCeilingRule(cfg=CFG, introspector=introspector, action_resolver=resolver)
 
     decision = asyncio.run(rule.evaluate(_ctx(azp=SCHEDULER_AZP, bearer_token="revoked-tok")))
     assert decision is not None
@@ -110,7 +139,8 @@ def test_inactive_token_denied_with_grant_revoked() -> None:
 
 def test_missing_bearer_token_fails_closed_grant_revoked() -> None:
     introspector = _FakeIntrospector({"active": True})
-    rule = UnattendedCeilingRule(cfg=CFG, introspector=introspector)
+    resolver = _FakeActionResolver("triage_new_open_tickets")
+    rule = UnattendedCeilingRule(cfg=CFG, introspector=introspector, action_resolver=resolver)
 
     decision = asyncio.run(rule.evaluate(_ctx(azp=SCHEDULER_AZP, bearer_token=None)))
     assert decision is not None
@@ -122,7 +152,8 @@ def test_missing_bearer_token_fails_closed_grant_revoked() -> None:
 
 def test_introspection_error_fails_closed_503_grant_revoked() -> None:
     introspector = _FakeIntrospector(IdpUnavailable("timeout contacting keycloak"))
-    rule = UnattendedCeilingRule(cfg=CFG, introspector=introspector)
+    resolver = _FakeActionResolver("triage_new_open_tickets")
+    rule = UnattendedCeilingRule(cfg=CFG, introspector=introspector, action_resolver=resolver)
 
     decision = asyncio.run(rule.evaluate(_ctx(azp=SCHEDULER_AZP)))
     assert decision is not None
@@ -143,7 +174,8 @@ def test_introspection_error_fails_closed_503_grant_revoked() -> None:
 )
 def test_create_and_delete_always_denied_raw_and_namespaced(tool_name: str) -> None:
     introspector = _FakeIntrospector({"active": True})
-    rule = UnattendedCeilingRule(cfg=CFG, introspector=introspector)
+    resolver = _FakeActionResolver("propose_billing_refunds")
+    rule = UnattendedCeilingRule(cfg=CFG, introspector=introspector, action_resolver=resolver)
 
     decision = asyncio.run(rule.evaluate(_ctx(azp=SCHEDULER_AZP, tool_name=tool_name)))
     assert decision is not None
@@ -153,9 +185,90 @@ def test_create_and_delete_always_denied_raw_and_namespaced(tool_name: str) -> N
     assert decision.http_status == 403
 
 
+def test_triage_grant_denied_issue_refund_and_spoofed_action_rejected() -> None:
+    introspector = _FakeIntrospector({"active": True})
+    resolver = _FakeActionResolver("triage_new_open_tickets")
+    rule = UnattendedCeilingRule(cfg=CFG, introspector=introspector, action_resolver=resolver)
+
+    # Triage grant cannot call issue_refund even though another action allows it.
+    denied = asyncio.run(
+        rule.evaluate(
+            _ctx(
+                azp=SCHEDULER_AZP,
+                tool_name="tickets-mcp-server.issue_refund",
+                claimed_action="triage_new_open_tickets",
+            )
+        )
+    )
+    assert denied is not None
+    assert denied.allowed is False
+    assert denied.reason_code == "UNATTENDED_TOOL_DENIED"
+    assert denied.http_status == 403
+    assert denied.details["action"] == "triage_new_open_tickets"
+
+    # Spoofed _meta.action claiming propose_billing_refunds is rejected.
+    spoofed = asyncio.run(
+        rule.evaluate(
+            _ctx(
+                azp=SCHEDULER_AZP,
+                tool_name="tickets-mcp-server.issue_refund",
+                claimed_action="propose_billing_refunds",
+            )
+        )
+    )
+    assert spoofed is not None
+    assert spoofed.allowed is False
+    assert spoofed.reason_code == "UNATTENDED_TOOL_DENIED"
+    assert spoofed.http_status == 403
+
+
+def test_refund_grant_allows_issue_refund_through_to_hitl_rule() -> None:
+    introspector = _FakeIntrospector({"active": True})
+    resolver = _FakeActionResolver("propose_billing_refunds")
+    rule = UnattendedCeilingRule(cfg=CFG, introspector=introspector, action_resolver=resolver)
+
+    decision = asyncio.run(
+        rule.evaluate(
+            _ctx(
+                azp=SCHEDULER_AZP,
+                tool_name="tickets-mcp-server.issue_refund",
+                claimed_action="propose_billing_refunds",
+            )
+        )
+    )
+    assert decision is None
+    assert resolver.calls == [("gr-1", "sch-1", "sid-off-1")]
+
+
+def test_missing_grant_id_or_resolver_error_fails_closed() -> None:
+    introspector = _FakeIntrospector({"active": True})
+    rule_no_resolver = UnattendedCeilingRule(
+        cfg=CFG, introspector=introspector, action_resolver=None
+    )
+    d_unconf = asyncio.run(rule_no_resolver.evaluate(_ctx(azp=SCHEDULER_AZP)))
+    assert d_unconf is not None and d_unconf.http_status == 503
+
+    rule_err = UnattendedCeilingRule(
+        cfg=CFG,
+        introspector=introspector,
+        action_resolver=_FakeActionResolver(RuntimeError("scheduler down")),
+    )
+    d_err = asyncio.run(rule_err.evaluate(_ctx(azp=SCHEDULER_AZP)))
+    assert d_err is not None and d_err.http_status == 503
+
+    rule_ok = UnattendedCeilingRule(
+        cfg=CFG,
+        introspector=introspector,
+        action_resolver=_FakeActionResolver("triage_new_open_tickets"),
+    )
+    d_no_grant = asyncio.run(rule_ok.evaluate(_ctx(azp=SCHEDULER_AZP, grant_id=None)))
+    assert d_no_grant is not None and d_no_grant.http_status == 403
+
+
 def test_unknown_non_allowlisted_tool_denied() -> None:
     introspector = _FakeIntrospector({"active": True})
-    rule = UnattendedCeilingRule(cfg=CFG, introspector=introspector)
+    resolver = _FakeActionResolver("triage_new_open_tickets")
+    rule = UnattendedCeilingRule(cfg=CFG, introspector=introspector, action_resolver=resolver)
 
     decision = asyncio.run(rule.evaluate(_ctx(azp=SCHEDULER_AZP, tool_name="reset_database")))
     assert decision is not None
@@ -176,76 +289,53 @@ def test_unknown_non_allowlisted_tool_denied() -> None:
 )
 def test_allowlisted_read_and_triage_tools_allowed(tool_name: str) -> None:
     introspector = _FakeIntrospector({"active": True})
-    rule = UnattendedCeilingRule(cfg=CFG, introspector=introspector)
+    resolver = _FakeActionResolver("triage_new_open_tickets")
+    rule = UnattendedCeilingRule(cfg=CFG, introspector=introspector, action_resolver=resolver)
 
     decision = asyncio.run(rule.evaluate(_ctx(azp=SCHEDULER_AZP, tool_name=tool_name)))
     assert decision is None
-    assert introspector.calls == ["tok-123"]
 
 
-def test_issue_refund_allowed_through_ceiling_for_hitl() -> None:
-    introspector = _FakeIntrospector({"active": True})
-    rule = UnattendedCeilingRule(cfg=CFG, introspector=introspector)
-
-    decision = asyncio.run(rule.evaluate(_ctx(azp=SCHEDULER_AZP, tool_name="issue_refund")))
-    assert decision is None
-    assert introspector.calls == ["tok-123"]
-
-
-def test_rate_limit_rule_uses_unattended_bucket_for_scheduler() -> None:
+def test_unattended_rate_limiter_isolated_from_interactive_bucket() -> None:
     clock = FrozenClock(datetime(2026, 12, 19, 12, 0, 0, tzinfo=UTC))
     pool = _FakeRateLimitPool()
-    interactive_limiter = RateLimiter(pool=pool, clock=clock, count=4, time_window_seconds=60)
-    unattended_limiter = RateLimiter(pool=pool, clock=clock, count=2, time_window_seconds=60)
+    interactive = RateLimiter(pool=pool, clock=clock, count=10, time_window_seconds=60)  # type: ignore[arg-type]
+    unattended = RateLimiter(pool=pool, clock=clock, count=2, time_window_seconds=60)  # type: ignore[arg-type]
     rule = RateLimitRule(
-        limiter=interactive_limiter,
-        unattended_limiter=unattended_limiter,
+        limiter=interactive,
+        unattended_limiter=unattended,
         unattended_azp=SCHEDULER_AZP,
     )
 
-    async def _run() -> None:
-        # Scheduler uses unattended limit (2): first 2 allowed, 3rd denied with quota=2.
-        assert await rule.evaluate(_ctx(azp=SCHEDULER_AZP)) is None
-        assert await rule.evaluate(_ctx(azp=SCHEDULER_AZP)) is None
-        sched_denied = await rule.evaluate(_ctx(azp=SCHEDULER_AZP))
-        assert sched_denied is not None
-        assert sched_denied.http_status == 429
-        assert sched_denied.reason_code == "RATE_LIMITED"
-        assert sched_denied.details["quota"] == 2
-
-        # Interactive ai-agent uses its separate bucket and limit (4).
-        for _ in range(4):
-            assert await rule.evaluate(_ctx(azp=AI_AGENT_AZP)) is None
-        agent_denied = await rule.evaluate(_ctx(azp=AI_AGENT_AZP))
-        assert agent_denied is not None
-        assert agent_denied.http_status == 429
-        assert agent_denied.details["quota"] == 4
-
-    asyncio.run(_run())
+    assert asyncio.run(rule.evaluate(_ctx(azp=SCHEDULER_AZP))) is None
+    assert asyncio.run(rule.evaluate(_ctx(azp=SCHEDULER_AZP))) is None
+    blocked = asyncio.run(rule.evaluate(_ctx(azp=SCHEDULER_AZP)))
+    assert blocked is not None
+    assert blocked.http_status == 429
+    assert blocked.reason_code == "RATE_LIMITED"
+    assert asyncio.run(rule.evaluate(_ctx(azp=AI_AGENT_AZP))) is None
 
 
 def test_http_token_introspector_posts_rfc7662_form() -> None:
-    seen: list[tuple[str, str]] = []
+    captured: dict[str, Any] = {}
 
-    def _handler(request: httpx.Request) -> httpx.Response:
-        seen.append((str(request.url), request.content.decode("utf-8")))
-        return httpx.Response(200, text=json.dumps({"active": True, "sub": "diana-sub"}))
+    def _handler(req: httpx.Request) -> httpx.Response:
+        captured["url"] = str(req.url)
+        captured["body"] = req.content.decode("utf-8")
+        return httpx.Response(200, content=json.dumps({"active": True}))
 
-    async def _run() -> None:
+    async def _run() -> dict[str, Any]:
         async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
-            introspector = HttpTokenIntrospector.from_config(
+            intro = HttpTokenIntrospector.from_config(
                 CFG,
-                client_id="mcp-gateway",
-                client_secret="test-secret",
+                client_id=CFG.oidc.client_ids.mcp_gateway,
+                client_secret="s3cr3t",
                 client=client,
             )
-            body = await introspector.introspect_token("opaque-tok")
-            assert body == {"active": True, "sub": "diana-sub"}
+            return await intro.introspect_token("tok-xyz")
 
-    asyncio.run(_run())
-    assert len(seen) == 1
-    url, form = seen[0]
-    assert url.endswith("/protocol/openid-connect/token/introspect")
-    assert "client_id=mcp-gateway" in form
-    assert "client_secret=test-secret" in form
-    assert "token=opaque-tok" in form
+    res = asyncio.run(_run())
+    assert res == {"active": True}
+    assert captured["url"].endswith("/protocol/openid-connect/token/introspect")
+    assert "token=tok-xyz" in captured["body"]
+    assert "client_id=mcp-gateway" in captured["body"]

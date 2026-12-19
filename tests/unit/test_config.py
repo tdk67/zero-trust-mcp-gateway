@@ -72,7 +72,7 @@ def test_test_profile_applies_deterministic_overrides() -> None:
     assert cfg.lab_mode is True
     assert cfg.oidc.jwt_leeway_seconds == 1
     assert cfg.hitl.approval_ttl_seconds == 3
-    assert cfg.rate_limits.mcp_gateway.count == 5
+    assert cfg.rate_limits.mcp_gateway.count == 10
     assert cfg.rate_limits.apisix.count == 100
     assert cfg.rate_limits.apisix.group == "tickets-api"
 
@@ -82,7 +82,7 @@ def test_test_profile_applies_deterministic_overrides() -> None:
     assert "lab_admin" in cfg.active_roles()
     assert "lab-admin" in cfg.active_seed_users()
     assert "tickets-mcp-mutable" in cfg.active_servers()
-    assert cfg.mcp_rate_limit_unattended.requests_per_window == 5
+    assert cfg.mcp_rate_limit_unattended.requests_per_window == 10
     assert cfg.mcp_rate_limit_unattended.window_seconds == 60
 
 

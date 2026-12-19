@@ -5,24 +5,20 @@ from __future__ import annotations
 import asyncio
 import secrets
 import socket
-import time
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlparse
 
 import asyncpg
 import httpx
 import pytest
-from bs4 import BeautifulSoup
 
 from src.shared.config import AppConfig
 from tests.support.oidc_harness import (
     KeycloakAdminClient,
-    cookie_header,
+    complete_mailpit_self_registration,
     decode_unverified,
-    headless_pkce_attempt_login,
     headless_pkce_login,
-    merge_kc_cookies,
-    start_authorize,
 )
 
 pytestmark = pytest.mark.integration
@@ -86,72 +82,15 @@ def test_pkce_login_and_mailpit_self_registration_smoke(
     assert "customer" in alice_claims["realm_access"]["roles"]
 
     new_email = f"smoke.{secrets.token_hex(4)}@support.local"
-    base = app_cfg.oidc.front_url.rstrip("/")
-    mailpit = app_cfg.testing.mailpit_front_url.rstrip("/")
 
     try:
-        with httpx.Client(timeout=float(app_cfg.timeouts.http_seconds), follow_redirects=False) as client:
-            auth_r, jar, _, _ = start_authorize(client, app_cfg, scope="openid aud-web-app")
-            soup = BeautifulSoup(auth_r.text, "html.parser")
-            reg_link = soup.find("a", href=lambda h: h and "registration" in h)
-            assert reg_link is not None
-            reg_url = reg_link["href"]
-            if reg_url.startswith("/"):
-                reg_url = base + reg_url
-
-            reg_page = client.get(reg_url, headers=cookie_header(jar))
-            merge_kc_cookies(jar, reg_page)
-            reg_form = BeautifulSoup(reg_page.text, "html.parser").find("form", id="kc-register-form")
-            assert reg_form is not None
-
-            submit_r = client.post(
-                reg_form["action"],
-                headers=cookie_header(jar),
-                data={
-                    "firstName": "Smoke",
-                    "lastName": "Tester",
-                    "email": new_email,
-                    "username": new_email,
-                    "password": pw,
-                    "password-confirm": pw,
-                },
-            )
-            merge_kc_cookies(jar, submit_r)
-            assert submit_r.status_code in (200, 302)
-            if submit_r.status_code == 302:
-                req_act = client.get(submit_r.headers["location"], headers=cookie_header(jar))
-                merge_kc_cookies(jar, req_act)
-                assert req_act.status_code == 200
-
-            pre_verify_resp, _, _ = headless_pkce_attempt_login(app_cfg, new_email, pw)
-            assert "code=" not in pre_verify_resp.headers.get("location", "")
-
-            verify_link = None
-            for _ in range(app_cfg.testing.mailpit_poll_attempts):
-                msgs = httpx.get(
-                    f"{mailpit}/messages", timeout=app_cfg.testing.mailpit_http_seconds
-                ).json().get("messages", [])
-                for m in msgs:
-                    if any(new_email in (t.get("Address") or "") for t in m.get("To", [])):
-                        detail = httpx.get(
-                            f"{mailpit}/message/{m['ID']}",
-                            timeout=app_cfg.testing.mailpit_http_seconds,
-                        ).json()
-                        html_or_text = detail.get("HTML") or detail.get("Text") or ""
-                        a = BeautifulSoup(html_or_text, "html.parser").find(
-                            "a", href=lambda h: h and "action-token" in h
-                        )
-                        if a:
-                            verify_link = a["href"]
-                            break
-                if verify_link:
-                    break
-                time.sleep(app_cfg.testing.mailpit_poll_interval_seconds)
-            assert verify_link is not None
-            vr = client.get(verify_link, headers=cookie_header(jar), follow_redirects=False)
-            if vr.status_code in (302, 303) and vr.headers.get("location", "").startswith(base):
-                vr = client.get(vr.headers["location"], headers=cookie_header(jar), follow_redirects=False)
-            assert vr.status_code in (200, 302, 303)
+        complete_mailpit_self_registration(
+            app_cfg,
+            email=new_email,
+            password=pw,
+            first_name="Smoke",
+            last_name="Tester",
+        )
 
         tok = headless_pkce_login(app_cfg, web_app_secret, new_email, pw)
         claims = decode_unverified(tok["access_token"])
@@ -169,9 +108,9 @@ def test_pkce_login_and_mailpit_self_registration_smoke(
 
 def test_postgres_database_isolation_and_dynamic_roles(
     app_cfg: AppConfig,
-    tester_openbao_auth: tuple[str, dict[str, Any]],
+    fresh_openbao_login: Callable[[], tuple[str, dict[str, Any]]],
 ) -> None:
-    bao_token, _ = tester_openbao_auth
+    bao_token, _ = fresh_openbao_login()
     db_mount = app_cfg.openbao.database_mount.strip("/")
     timeout = float(app_cfg.timeouts.http_seconds)
 

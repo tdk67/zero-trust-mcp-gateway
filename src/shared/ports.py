@@ -125,17 +125,52 @@ class TicketRepositoryPort(Protocol):
 
     async def delete_ticket(self, ticket_id: str) -> bool: ...
 
-    async def get_idempotency_record(
+    async def reserve_idempotency_key(
         self,
         *,
         key: str,
         principal_sub: str,
         azp: str,
+        request_sha256: str,
         now: datetime,
         retention_seconds: int,
-    ) -> IdempotencyRecord | None: ...
+    ) -> tuple[bool, IdempotencyRecord | None]: ...
 
-    async def store_idempotency_record(self, record: IdempotencyRecord) -> None: ...
+    async def complete_idempotency_key(
+        self,
+        *,
+        key: str,
+        principal_sub: str,
+        azp: str,
+        status_code: int,
+        response_body: dict[str, Any] | None,
+    ) -> None: ...
+
+    async def release_idempotency_key(
+        self,
+        *,
+        key: str,
+        principal_sub: str,
+        azp: str,
+    ) -> None: ...
+
+    async def run_in_idempotent_transaction(
+        self,
+        *,
+        key: str,
+        principal_sub: str,
+        azp: str,
+        request_sha256: str,
+        now: datetime,
+        action: Callable[[], Awaitable[tuple[int, dict[str, Any] | None]]],
+    ) -> tuple[int, dict[str, Any] | None]: ...
+
+    async def prune_expired_idempotency_keys(
+        self,
+        *,
+        now: datetime,
+        retention_seconds: int,
+    ) -> int: ...
 
     async def reset_fixtures(self) -> None: ...
 
@@ -288,3 +323,16 @@ class DecisionPort(Protocol):
         state: dict[str, Any],
         questions: list[dict[str, Any]],
     ) -> dict[str, dict[str, float]]: ...
+
+
+@runtime_checkable
+class UnattendedActionResolverPort(Protocol):
+    """Server-side resolver mapping an active delegation grant to its action name."""
+
+    async def resolve_action(
+        self,
+        *,
+        grant_id: str,
+        schedule_id: str | None,
+        offline_sid: str,
+    ) -> str | None: ...

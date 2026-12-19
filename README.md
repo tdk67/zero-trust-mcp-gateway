@@ -7,10 +7,10 @@ Enterprise AI agents connected via MCP inherit excessive human privileges, leak 
 ![Keycloak 26.7.5](https://img.shields.io/badge/Keycloak-26.7.5-4D4D4D)
 ![OpenBao 2.1.0](https://img.shields.io/badge/OpenBao-2.1.0-00A98F)
 ![Apache APISIX 3.11.0](https://img.shields.io/badge/Apache%20APISIX-3.11.0-E8433E)
-![Milestone B](https://img.shields.io/badge/Milestone%20B-Verified-16A34A)
+![Milestones A–D](https://img.shields.io/badge/Milestones%20A%E2%80%93D-Verified-16A34A)
 
 > [!TIP]
-> **Explore First:** Open the interactive 3D architecture & threat-flow visualizer at [`demo/index.html`](./demo/index.html) (`python -m http.server --directory demo 8088`) before booting the full container stack. Scenarios 1–8 cover the interactive v1 flows; scenarios 9–11 cover the **Milestone D** unattended delegation flows (`agent-scheduler`, consented offline grants, durable scheduled triage, async second-manager refund approval, and `AT-8` containment cases). **Milestones A & B** are verified on live Compose; **Milestone C** and **Milestone D** (`T-17a`–`T-19c`) are implemented and verified in unit / deterministic integration tests (full live Compose re-verification for C/D is pending — see Status below).
+> **Explore First:** Open the interactive 3D architecture & threat-flow visualizer at [`demo/index.html`](./demo/index.html) (`python -m http.server --directory demo 8088`) before booting the full container stack. Scenarios 1–8 cover the interactive v1 flows; scenarios 9–11 cover the **Milestone D** unattended delegation flows (`agent-scheduler`, consented offline grants, durable scheduled triage, async second-manager refund approval, and `AT-8` containment cases). See [`IMPLEMENTATION_PLAN.md`](./IMPLEMENTATION_PLAN.md) and [`tests/integration/RESULTS.md`](./tests/integration/RESULTS.md) for current verification status and exact run logs.
 
 ---
 
@@ -68,9 +68,9 @@ flowchart TD
 | **Shared Security Runtime** | Fail-fast `config.json` loader (`APP_PROFILE`), 10 hexagonal `Protocol` ports, `JwtAuthAdapter`, `OpenBaoClient`, `AuditClient`, `HotSwappableAsyncpgPool`, `TokenExchangeCache` | [`src/shared/`](./src/shared) |
 | **Database Migrations** | Async Alembic migrations (`SET ROLE <db>_owner`) and unified runner for isolated `tickets`, `gateway`, and `audit` DBs | [`migrations/`](./migrations) |
 | **Automation & Hygiene** | Single-source `generate_infra.py`, `pin_tools.py`, `openbao_init.py`, `reset_lab.py`, and `secret_scan.py` | [`scripts/`](./scripts) |
-| **Infrastructure & Topology** | 14-network Compose definition (`data-tickets`/`data-gateway` DB split), `init-dbs.sql`, generated Keycloak & APISIX configs | [`infra/`](./infra), [`docker-compose.yml`](./docker-compose.yml) |
+| **Infrastructure & Topology** | 16-network Compose definition (`data-tickets`/`data-gateway`/`data-scheduler` DB split + `idp-scheduler`), `init-dbs.sql`, generated Keycloak & APISIX configs | [`infra/`](./infra), [`docker-compose.yml`](./docker-compose.yml) |
 | **3D Architecture Demo** | Standalone interactive Three.js architecture & threat visualizer configured for Vercel static hosting | [`demo/`](./demo) |
-| **Verification Suite** | Container probe, loopback forwarder, unit tests (`159`), and live full-stack attack suite (`tests/integration/`) | [`tests/`](./tests) |
+| **Verification Suite** | Container probe, loopback forwarder, unit/contract tests (`tests/unit/`), and live full-stack attack suite (`tests/integration/`, incl. `AT-1`–`AT-8`) | [`tests/`](./tests) |
 
 ### Third-Party Components & Standards
 
@@ -175,7 +175,7 @@ Runs locally with zero containers:
 
 ```bash
 uv run pytest -v
-uv run pytest tests/integration/test_at8_unattended_delegation.py -v
+uv run pytest tests/unit/test_at8_unattended_contract.py -v
 uv run ruff check
 uv run python scripts/secret_scan.py
 uv run python scripts/generate_infra.py --check
@@ -197,7 +197,7 @@ docker compose config --quiet
 docker compose -f docker-compose.yml -f docker-compose.test.yml config --quiet
 ```
 
-Start the `test`-profile stack (includes `db-migrate`, `openbao-init`, `tickets-api`, `tickets-mcp-server`, `tickets-mcp-mutable`, `mcp-gateway`, `ai-agent`, and `web-bff`), run the 11-file integration suite inside `tester`, run a state reset (`NFR-6`), and tear down cleanly:
+Start the `test`-profile stack (includes `db-migrate`, `openbao-init`, `tickets-api`, `tickets-mcp-server`, `tickets-mcp-mutable`, `mcp-gateway`, `ai-agent`, `agent-scheduler`, and `web-bff`), run the full integration suite inside `tester` (including live `AT-8`), run a state reset (`NFR-6`), and tear down cleanly:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.test.yml build tester
@@ -286,11 +286,9 @@ start `docker compose --profile live-llm up -d`, then set `provider` `ollama`, `
 
 ## Status & Accepted Local-Lab Limitations
 
-- **Current verification (post-Milestone D `T-19d`):** `337` unit tests pass with `uv run pytest -q` in `48.72s`, and `9/9` deterministic `AT-8` integration tests pass with `uv run pytest tests/integration/test_at8_unattended_delegation.py -v` in `4.26s`. There are `0` static-hygiene findings (`ruff check .`, `secret_scan.py`, `generate_infra.py --check`, `docker compose config --quiet`).
-  - The full live Compose integration suite was run on Keycloak `26.7.5` in `T-17a` (`21 passed, 16 failed, 1 skipped` — 14 failures from a pre-existing Milestone C `303` vs `200` callback assertion mismatch in `conftest.py` / `test_walking_skeleton.py`, and 2 from the `26.7.5` Mailpit `UPDATE_PASSWORD` self-registration change; see [`LIMITATIONS.md`](./LIMITATIONS.md) and [`tests/integration/RESULTS.md`](./tests/integration/RESULTS.md)).
-  - Live full-stack Compose soak for `AT-8` (3 consecutive runs), `tests/live` (`live_llm`), and `tests/live/test_live_decision_provider.py` (`live_decision`) remain pending / opt-in.
+- **Current verification:** Live Compose verification results (cold boot, consecutive `NFR-2` full-suite runs, `NFR-6` reset timings, and unit/hygiene checks) are tracked in [`IMPLEMENTATION_PLAN.md`](./IMPLEMENTATION_PLAN.md) and [`tests/integration/RESULTS.md`](./tests/integration/RESULTS.md) as the single source of truth. Opt-in real-provider checks (`tests/live`, markers `live_llm` and `live_decision`) require `EXTERNAL_LLM_API_KEY` and remain manual.
 - **Localhost & Dev-Mode Ceilings:** Container traffic uses plaintext HTTP on `localhost` / internal Docker networks, OpenBao runs in dev mode (`bao server -dev`) with one-shot `openbao-init`, and `web-bff` keeps sessions in process memory.
-- **Synchronous + Scheduled Delegation Model:** Interactive sessions run via `ai-agent` (`:8004`); unattended delegated runs execute via `agent-scheduler` (`:8006`) using consented Keycloak `26.7.5` offline grants (`/staff-offline` group), durable DBOS workflows, and `AT-8.1`–`AT-8.9` containment checks (`tests/integration/test_at8_unattended_delegation.py`). See [`LIMITATIONS.md`](./LIMITATIONS.md) for the full ceiling list and deferred items.
+- **Synchronous + Scheduled Delegation Model:** Interactive sessions run via `ai-agent` (`:8004`); unattended delegated runs execute via `agent-scheduler` (`:8006`) using consented Keycloak `26.7.5` offline grants (`/staff-offline` group), Hop 1 token exchange to singleton `aud: ["mcp-gateway"]` `Token_A`, durable DBOS workflows, and `AT-8.1`–`AT-8.9` checks (`tests/unit/test_at8_unattended_contract.py` for deterministic contracts and `tests/integration/test_at8_live_unattended.py` for live Compose). See [`LIMITATIONS.md`](./LIMITATIONS.md) for the full ceiling list and deferred items.
 
 ---
 
@@ -298,8 +296,8 @@ start `docker compose --profile live-llm up -d`, then set `provider` `ollama`, `
 
 - [x] **Milestone A (`T-03a`–`T-08a`):** Shared JWT/OpenBao/Audit clients, Alembic migrations, `tickets-api`, `tickets-mcp-server`, `mcp-gateway`, `ai-agent`, `web-bff` walking skeleton, and `AT-1`–`AT-3` suite
 - [x] **Milestone B (`T-09a`–`T-11`):** Stored-parameter HITL state machine + Transit `ES256` assertions, full-descriptor tool pinning, field-aware dual-channel PII scanning, and `AT-4`–`AT-5` suite
-- [ ] **Milestone C (`T-12`–`T-15`):** ~~Telemetry API, fixed-window rate limits, `LiveLLMAdapter`~~ (**`T-12` components implemented and unit-tested** — telemetry route, fixed-window rate limiter and `LiveLLMAdapter`; the rate limiter and telemetry API are now wired into `mcp-gateway` (`main.py`): `RateLimitRule` after `JwtAuthRule`, `GET /api/v1/telemetry` mounted), full CSRF/XSS-hardened BFF + Live Security Inspector UI, `AT-6`–`AT-7`, and NFR benchmarks
-- [x] **Milestone D (`T-16a`–`T-19d`, implemented):** scheduled and "Run now" agent actions on behalf of absent staff users on Keycloak `26.7.5`. Covers consented offline grants (`/staff-offline` group), `agent-scheduler` (`:8006`), durable DBOS runs, `Idempotency-Key` replay protection, async second-manager refund approval, `$100` unattended cap, `JevDecisionAdapter` + `ScriptedDecisionAdapter`, BFF/UI schedule & approval views, and `AT-8.1`–`AT-8.9` (`tests/integration/test_at8_unattended_delegation.py`, deterministic suite passing). Live full-stack Compose soak for `AT-8` and opt-in `live_decision` run are pending.
+- [x] **Milestone C (`T-12`–`T-15`):** Telemetry API, fixed-window rate limits, `LiveLLMAdapter`, full CSRF/XSS-hardened BFF + Live Security Inspector UI, `AT-6`–`AT-7`, and NFR benchmarks (see [`tests/integration/RESULTS.md`](./tests/integration/RESULTS.md))
+- [x] **Milestone D (`T-16a`–`T-19d`):** Scheduled and "Run now" agent actions on behalf of absent staff users on Keycloak `26.7.5`: consented offline grants (`/staff-offline` group), `agent-scheduler` (`:8006`), Hop 1 token exchange + plain `ACCESS_TOKEN` Hop 2, durable DBOS workflows, atomic `Idempotency-Key` reservation/prune, async second-manager refund approval, `$100` unattended cap, `JevDecisionAdapter` + `ScriptedDecisionAdapter`, BFF/UI schedule & approval views, and `AT-8.1`–`AT-8.9` (contract + live Compose). Opt-in `live_decision` run requires `EXTERNAL_LLM_API_KEY`.
 - [ ] **Milestone E (planned):** persistence and restart safety (volumes, OpenBao storage/unseal, restart tests).
 - [ ] **Milestone F (planned):** decision quality (evaluation set, threshold tuning, shadow/auto modes, monitoring).
 
@@ -307,9 +305,9 @@ start `docker compose --profile live-llm up -d`, then set `provider` `ollama`, `
 
 ## Further Documentation
 
-- [PRD.md](./PRD.md) — Product requirements, personas, and acceptance criteria (`FR-1`–`FR-11`, `NFR-1`–`NFR-6`)
+- [PRD.md](./PRD.md) — Product requirements, personas, and acceptance criteria (`FR-1`–`FR-12`, `NFR-1`–`NFR-6`)
 - [DESIGN.md](./DESIGN.md) — Architecture decision log, trust boundaries, protocol contracts, and secret inventory
 - [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md) — Ordered task breakdown (`T-00a`–`T-19d` across Milestones A–D, plus planned E and F)
 - [LIMITATIONS.md](./LIMITATIONS.md) — Accepted local-lab trade-offs and deferred scope
 - [tests/spikes/RESULTS.md](./tests/spikes/RESULTS.md) — Phase 0 spike latency and conformance records
-- [tests/integration/RESULTS.md](./tests/integration/RESULTS.md) — Milestones A & B live integration verification records
+- [tests/integration/RESULTS.md](./tests/integration/RESULTS.md) — Milestones A–D live integration verification records

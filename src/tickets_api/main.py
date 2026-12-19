@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
 
@@ -29,6 +31,8 @@ from src.shared.service_runtime import (
 from src.tickets_api.repository import PostgresTicketRepository
 from src.tickets_api.routes import build_tickets_router
 from src.tickets_api.service import TicketService
+
+log = logging.getLogger(__name__)
 
 
 class _RuntimeState:
@@ -145,9 +149,35 @@ def create_app(
             clock=resolved_clock,
             hmac_key_provider=state.hmac_key_provider,
         )
+        prune_task: asyncio.Task[None] | None = None
+        if owns_runtime and state.repo is not None:
+            repo_ref = state.repo
+            prune_interval = float(resolved_cfg.idempotency.prune_interval_seconds)
+            retention = resolved_cfg.idempotency.retention_seconds
+
+            async def _prune_loop() -> None:
+                while True:
+                    await asyncio.sleep(prune_interval)
+                    try:
+                        deleted = await repo_ref.prune_expired_idempotency_keys(
+                            now=resolved_clock.now(),
+                            retention_seconds=retention,
+                        )
+                        if deleted > 0:
+                            log.info("Pruned %d expired idempotency key(s)", deleted)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        log.exception("Failed pruning expired idempotency keys")
+
+            prune_task = asyncio.create_task(_prune_loop(), name="idempotency-prune-loop")
         try:
             yield
         finally:
+            if prune_task is not None:
+                prune_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await prune_task
             if state.idp is not None and hasattr(state.idp, "aclose"):
                 await state.idp.aclose()
             if state.tickets_pool is not None:

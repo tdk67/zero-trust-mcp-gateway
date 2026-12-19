@@ -178,6 +178,12 @@ class OpenBaoClient:
             return self._last_token_error
         return next(iter(self._db_rotation_errors.values()), None)
 
+    def current_token_snapshot(self) -> str | None:
+        """Return the active OpenBao client token without awaiting the event loop."""
+        if self._revoked:
+            return None
+        return self._token
+
     @property
     def healthy(self) -> bool:
         """Readiness signal for service `/healthz`: authenticated, non-revoked, unexpired, DB rotation healthy."""

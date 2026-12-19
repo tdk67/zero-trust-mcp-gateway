@@ -20,7 +20,7 @@ from src.shared.errors import (
 from src.shared.mcp_session import StreamableHttpMcpClient
 from src.shared.schemas import TokenSummary, ToolDescriptor, TriggerType
 
-_SAFE_META_ID_KEYS = ("idempotency_key", "grant_id", "schedule_id", "run_id")
+_SAFE_META_ID_KEYS = ("idempotency_key", "grant_id", "schedule_id", "run_id", "action")
 _VALID_TRIGGER_TYPES = frozenset(t.value for t in TriggerType)
 
 

@@ -85,9 +85,11 @@ class _FakeOidcClient:
     def __init__(self) -> None:
         self.exchange_calls: list[tuple[str, str, str]] = []
         self.refresh_calls: list[str] = []
+        self.audience_exchange_calls: list[tuple[str, str, tuple[str, ...]]] = []
         self.revoked_tokens: list[str] = []
         self.next_exchange: TokenExchangeResult | Exception | None = None
         self.next_refresh: TokenExchangeResult | Exception | None = None
+        self.next_token_exchange: TokenExchangeResult | Exception | None = None
         self.revoke_error: Exception | None = None
 
     async def exchange_authorization_code(
@@ -105,6 +107,25 @@ class _FakeOidcClient:
             raise self.next_refresh
         assert self.next_refresh is not None
         return self.next_refresh
+
+    async def exchange_token_for_audience(
+        self,
+        subject_token: str,
+        *,
+        audience: str,
+        scopes: tuple[str, ...],
+    ) -> TokenExchangeResult:
+        self.audience_exchange_calls.append((subject_token, audience, scopes))
+        if isinstance(self.next_token_exchange, Exception):
+            raise self.next_token_exchange
+        if self.next_token_exchange is not None:
+            return self.next_token_exchange
+        return TokenExchangeResult(
+            access_token=subject_token,
+            refresh_token=None,
+            expires_in=300,
+            scope=" ".join(scopes),
+        )
 
     async def revoke_token(self, token: str) -> None:
         self.revoked_tokens.append(token)
@@ -189,14 +210,21 @@ def _build_service(
     cipher = InMemoryGrantCipher()
     oidc = _FakeOidcClient()
     clock = _FakeClock(datetime(2026, 12, 19, 12, 0, 0, tzinfo=UTC))
+    async def _find_active(gid: str) -> list[str]:
+        return list((active_runs or {}).get(gid, []))
+
+    async def _cancel(rid: str) -> None:
+        if cancelled_runs is not None:
+            cancelled_runs.append(rid)
+
     service = GrantService(
         cfg=cfg,
         repository=repo,
         cipher=cipher,
         oidc_client=oidc,
         clock=clock,
-        active_run_finder=(lambda gid: list((active_runs or {}).get(gid, []))),
-        workflow_canceller=(lambda rid: cancelled_runs.append(rid) if cancelled_runs is not None else None),
+        active_run_finder=_find_active,
+        workflow_canceller=_cancel,
     )
     return service, repo, cipher, oidc, clock
 
@@ -325,7 +353,7 @@ class TestGrantServiceLifecycle:
             requested_scopes = set(qs["scope"][0].split())
             assert {"openid", "offline_access", "aud-mcp-gateway", "tickets:triage"} <= requested_scopes
 
-            pending = repo.get_by_id(created.grant_id)
+            pending = await repo.get_by_id(created.grant_id)
             assert pending is not None
             assert pending.pkce_verifier_ciphertext is not None
             assert pending.pkce_verifier_ciphertext.startswith("vault:v1:")
@@ -450,7 +478,7 @@ class TestGrantServiceLifecycle:
             clock.advance(11)
             with pytest.raises(BadRequestError, match="expired"):
                 await service.complete_consent(code="c3", state=c3.state, redirect_uri="http://localhost:3000/cb")
-            g3 = repo.get_by_id(c3.grant_id)
+            g3 = await repo.get_by_id(c3.grant_id)
             assert g3 is not None and g3.status == GrantStatus.EXPIRED
 
         asyncio.run(_run())
@@ -478,7 +506,7 @@ class TestGrantServiceLifecycle:
             )
             tok = await service.refresh_grant_token(c.grant_id)
             assert tok.offline_sid == "sid-rot"
-            stored = repo.get_by_id(c.grant_id)
+            stored = await repo.get_by_id(c.grant_id)
             assert stored is not None and stored.refresh_token_ciphertext is not None
             assert await cipher.decrypt(stored.refresh_token_ciphertext) == rotated_rt
 
@@ -486,7 +514,7 @@ class TestGrantServiceLifecycle:
             oidc.next_refresh = GrantRefreshFailedError("invalid_grant")
             with pytest.raises(GrantRefreshFailedError):
                 await service.refresh_grant_token(c.grant_id)
-            invalidated = repo.get_by_id(c.grant_id)
+            invalidated = await repo.get_by_id(c.grant_id)
             assert invalidated is not None and invalidated.status == GrantStatus.INVALIDATED
 
             # Expiry check marks grant EXPIRED.
@@ -501,7 +529,7 @@ class TestGrantServiceLifecycle:
             clock.advance(31)
             with pytest.raises(GrantRefreshFailedError, match="expired"):
                 await service.refresh_grant_token(c_exp.grant_id)
-            expired = repo.get_by_id(c_exp.grant_id)
+            expired = await repo.get_by_id(c_exp.grant_id)
             assert expired is not None and expired.status == GrantStatus.EXPIRED
 
         asyncio.run(_run())
@@ -540,7 +568,7 @@ class TestGrantServiceLifecycle:
             assert len(oidc.revoked_tokens) == 1
 
             # Repository still holds REVOKED.
-            assert repo.get_by_id(c.grant_id) == replace(revoked)
+            assert await repo.get_by_id(c.grant_id) == replace(revoked)
 
         asyncio.run(_run())
 
@@ -568,6 +596,8 @@ class TestGrantRoutes:
                 lease_id="l1", username="u1", password="p1", ttl_seconds=180
             ),
         )
+        from src.agent_scheduler.schedule_repository import InMemoryScheduleRunRepository
+
         try:
             app = create_app(
                 cfg=cfg,
@@ -576,6 +606,7 @@ class TestGrantRoutes:
                 engine=dummy_engine,
                 dbos_factory=_FakeDbosRuntime,
                 grant_repository=repo,
+                schedule_repository=InMemoryScheduleRunRepository(grant_repo=repo),
                 grant_cipher=cipher,
                 oidc_client=oidc,
                 auth_adapter=_FakeAuthAdapter(principals),  # type: ignore[arg-type]

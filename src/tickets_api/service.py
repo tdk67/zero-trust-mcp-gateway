@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
@@ -29,7 +28,6 @@ from src.shared.ports import (
 from src.shared.schemas import (
     AuditDecision,
     CreateTicketRequest,
-    IdempotencyRecord,
     PersonaRole,
     RefundTicketRequest,
     TicketRecord,
@@ -38,6 +36,7 @@ from src.shared.schemas import (
     TriggerType,
     VerifiedPrincipal,
 )
+from src.tickets_api.idempotency import execute_idempotent_request
 
 
 class TicketService:
@@ -73,51 +72,18 @@ class TicketService:
         payload: Mapping[str, Any] | None,
         action: Callable[[], Awaitable[tuple[int, dict[str, Any] | None]]],
     ) -> tuple[int, dict[str, Any] | None]:
-        """Enforce required Idempotency-Key replay/reuse checks around mutating routes."""
-        key = (idempotency_key or "").strip()
-        if not key:
-            raise BadRequestError(
-                "Missing or blank Idempotency-Key header",
-                code="IDEMPOTENCY_KEY_REQUIRED",
-                public_message="Idempotency-Key header is required for mutating requests.",
-            )
-        canonical = json.dumps(
-            {"method": method.upper(), "path": path, "body": payload},
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        request_sha256 = hashlib.sha256(canonical).hexdigest()
-
-        now = self._clock.now()
-        existing = await self._repo.get_idempotency_record(
-            key=key,
-            principal_sub=principal.sub,
-            azp=principal.azp,
-            now=now,
+        """Enforce required Idempotency-Key atomic reservation/replay around mutating routes."""
+        return await execute_idempotent_request(
+            repo=self._repo,
+            clock=self._clock,
             retention_seconds=self._cfg.idempotency.retention_seconds,
+            principal=principal,
+            idempotency_key=idempotency_key,
+            method=method,
+            path=path,
+            payload=payload,
+            action=action,
         )
-        if existing is not None:
-            if existing.request_sha256 != request_sha256:
-                raise UnprocessableEntityError(
-                    "Idempotency-Key already used with a different request payload",
-                    code="IDEMPOTENCY_KEY_REUSED",
-                    public_message="Idempotency-Key was already used with a different request.",
-                )
-            return existing.status_code, existing.response_body
-
-        status_code, response_body = await action()
-        await self._repo.store_idempotency_record(
-            IdempotencyRecord(
-                key=key,
-                principal_sub=principal.sub,
-                azp=principal.azp,
-                request_sha256=request_sha256,
-                status_code=status_code,
-                response_body=response_body,
-                created_at=self._clock.now(),
-            )
-        )
-        return status_code, response_body
 
     async def _require_audit_ready(
         self, lab_run_id: int | None = None

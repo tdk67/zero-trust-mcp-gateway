@@ -1,6 +1,6 @@
 """Milestone D: charge_amount_cents column and idempotency_keys table.
 
-Revision ID: 0002_milestone_d_idempotency_and_charge
+Revision ID: 0002_idempotency_and_charge
 Revises: 0001_initial_tickets
 Create Date: 2026-12-18
 """
@@ -13,7 +13,7 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision: str = "0002_milestone_d_idempotency_and_charge"
+revision: str = "0002_idempotency_and_charge"
 down_revision: str | Sequence[str] | None = "0001_initial_tickets"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None

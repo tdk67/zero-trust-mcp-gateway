@@ -211,6 +211,7 @@ def test_hitl_routes_enforce_auth_pre_epoch_guard_audit_and_correlation_id() -> 
 
     app = create_app(
         rate_limiter=UnlimitedRateLimiter(),
+        unattended_rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_FakeIdp(tokens),
@@ -343,6 +344,7 @@ def test_pending_dedup_boundary_reject_and_lazy_expiry_via_clockport() -> None:
     bob_tok = _principal(sub="bob-sub", role="support_manager", exp_ts=exp_ts)
     app = create_app(
         rate_limiter=UnlimitedRateLimiter(),
+        unattended_rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_FakeIdp({"bob-hitl": bob_tok}),
@@ -426,6 +428,7 @@ def test_fail_closed_audit_and_dependency_unavailable_propagation() -> None:
     pending_no_audit = _create_pending(repo_no_audit, clock, sub="bob-sub", ttl_seconds=10)
     app_no_audit = create_app(
         rate_limiter=UnlimitedRateLimiter(),
+        unattended_rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_FakeIdp({"bob-hitl": bob_tok}),
@@ -461,6 +464,7 @@ def test_fail_closed_audit_and_dependency_unavailable_propagation() -> None:
     audit = _InMemoryAudit()
     app_fail_repo = create_app(
         rate_limiter=UnlimitedRateLimiter(),
+        unattended_rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_FakeIdp({"bob-hitl": bob_tok}),
@@ -494,6 +498,7 @@ def test_require_distinct_approver_and_execution_lifecycle_concurrency() -> None
     }
     app = create_app(
         rate_limiter=UnlimitedRateLimiter(),
+        unattended_rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=_FakeIdp(tokens),

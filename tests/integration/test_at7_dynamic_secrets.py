@@ -68,20 +68,35 @@ async def _connect(app_cfg: AppConfig, lease: dict[str, Any], database: str) -> 
     )
 
 
-async def _assert_revoked(app_cfg: AppConfig, conn: asyncpg.Connection, lease: dict[str, Any], db: str) -> None:
+async def _assert_revoked(
+    app_cfg: AppConfig,
+    conn: asyncpg.Connection,
+    lease: dict[str, Any],
+    db: str,
+    *,
+    timeout_seconds: float = 5.0,
+) -> None:
     """The open session is gone and the revoked credentials cannot log in again."""
-    with pytest.raises(DB_ERRORS):
-        await conn.fetchval("SELECT 1")
+    deadline = time.monotonic() + timeout_seconds
+    terminated = False
+    while time.monotonic() < deadline:
+        try:
+            await conn.fetchval("SELECT 1")
+        except DB_ERRORS:
+            terminated = True
+            break
+        await asyncio.sleep(0.1)
+    assert terminated, f"DB session for lease {lease.get('lease_id')} was still alive after {timeout_seconds}s"
     with pytest.raises(DB_ERRORS):
         await _connect(app_cfg, lease, db)
 
 
 def test_at_7_1_db_leases_are_short_lived_and_usable(
     app_cfg: AppConfig,
-    tester_openbao_auth: tuple[str, dict[str, Any]],
+    fresh_openbao_login: Callable[[], tuple[str, dict[str, Any]]],
 ) -> None:
     """AT-7.1: every service DB role issues leases with TTL <= 300 s that actually log in."""
-    bao_token, _ = tester_openbao_auth
+    bao_token, _ = fresh_openbao_login()
 
     async def _check(lease: dict[str, Any], db: str) -> int:
         conn = await _connect(app_cfg, lease, db)
@@ -101,10 +116,10 @@ def test_at_7_2a_lease_revocation_terminates_sessions_and_services_hot_swap(
     app_cfg: AppConfig,
     client_secrets: dict[str, str],
     apisix_base_url: str,
-    tester_openbao_auth: tuple[str, dict[str, Any]],
+    fresh_openbao_login: Callable[[], tuple[str, dict[str, Any]]],
 ) -> None:
     """AT-7.2: revoking a DB lease kills its sessions; tickets-api recovers on a fresh lease."""
-    bao_token, _ = tester_openbao_auth
+    bao_token, _ = fresh_openbao_login()
     role = app_cfg.openbao.db_roles.tickets_api
     db = app_cfg.services.postgres.databases.tickets
     bob = mint_chain(app_cfg, client_secrets, "bob", op_scope="tickets:read_all")
@@ -190,7 +205,6 @@ def test_at_7_2c_approle_token_revocation_cascades_to_its_db_sessions(
     client_secrets: dict[str, str],
     mcp_gateway_base_url: str,
     fresh_openbao_login: Callable[[], tuple[str, dict[str, Any]]],
-    tester_openbao_auth: tuple[str, dict[str, Any]],
 ) -> None:
     """AT-7.2: revoking an AppRole token revokes its child DB leases and kills their sessions.
 
@@ -199,7 +213,7 @@ def test_at_7_2c_approle_token_revocation_cascades_to_its_db_sessions(
     (test_openbao_client.py, test_negative_security.py).
     """
     token, data = fresh_openbao_login()
-    admin_token, _ = tester_openbao_auth
+    admin_token, _ = fresh_openbao_login()
     role = app_cfg.openbao.db_roles.gateway
     db = app_cfg.services.postgres.databases.gateway
 

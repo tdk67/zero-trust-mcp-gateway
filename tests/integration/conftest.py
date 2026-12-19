@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -139,7 +140,8 @@ def query_audit_events(
     columns = (
         "event_id, lab_run_id, correlation_id, timestamp_utc, human_sub, agent_client_id, "
         "source_layer, server_id, tool_or_route, args_hmac_sha256, token_summary, "
-        "decision, reason_code, injection_flags, pii_redacted_count, latency_ms"
+        "decision, reason_code, injection_flags, pii_redacted_count, latency_ms, "
+        "grant_id, schedule_id, run_id, trigger_type"
     )
 
     def _query(
@@ -270,7 +272,10 @@ def reset_lab(
         )["access_token"]
         r = httpx.post(
             f"{apisix_base_url}/api/v1/admin/reset",
-            headers={"Authorization": f"Bearer {tok}"},
+            headers={
+                "Authorization": f"Bearer {tok}",
+                "Idempotency-Key": f"reset-{uuid.uuid4().hex}",
+            },
             timeout=float(app_cfg.timeouts.http_seconds),
         )
         assert r.status_code == 200, f"Lab reset failed: {r.status_code} {r.text}"

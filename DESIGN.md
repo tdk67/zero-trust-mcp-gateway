@@ -1,8 +1,8 @@
 # System Design Document (DESIGN): ZeroTrustMCPGateway
 
 **Document Altitude:** System Architecture (`HOW` only). Requirements live in `PRD.md`; accepted local-lab trade-offs live in `LIMITATIONS.md`; ordered build tasks and Phase 0 verification spikes live in `IMPLEMENTATION_PLAN.md`.  
-**Source Requirements:** `PRD.md` (`FR-1`–`FR-12`, `NFR-1`–`NFR-6`; `FR-12` = Milestone D, designed in `§10`, not implemented)  
-**Pinned Infrastructure Versions:** `Keycloak 26.2.x`, `Apache APISIX 3.11.x`, `OpenBao 2.1.x`, `PostgreSQL 16.x`, `Mailpit 1.21.x`  
+**Source Requirements:** `PRD.md` (`FR-1`–`FR-12`, `NFR-1`–`NFR-6`; `FR-12` = Milestone D, detailed in `§10`)  
+**Pinned Infrastructure Versions:** `Keycloak 26.7.x`, `Apache APISIX 3.11.x`, `OpenBao 2.1.x`, `PostgreSQL 16.x`, `Mailpit 1.21.x`  
 **Runtime Target:** Local container stack (via WSL2 Docker / Docker Compose on Windows or native Docker on Linux/macOS) + Python 3.12+ (`uv`) services.
 
 ---
@@ -695,9 +695,9 @@ Accepted local-lab trade-offs are documented in `LIMITATIONS.md`.
 
 ---
 
-## 10. Milestone D — Scheduled / Unattended Delegated Agent Actions (Designed, Not Implemented)
+## 10. Milestone D — Scheduled / Unattended Delegated Agent Actions
 
-**Status:** Designed (`T-16a` spikes `0D`/`0E` verified in `tests/spikes/RESULTS.md`; `T-16b`/`T-16c` = this section). Implementation tasks `T-17a`–`T-19d` are in `IMPLEMENTATION_PLAN.md`. Requirements are `PRD.md` `FR-12`. Nothing in this section is implemented yet.
+**Status:** Implemented (`T-16a` spikes `0D`/`0E` verified in `tests/spikes/RESULTS.md`; `T-17a`–`T-19d` in `IMPLEMENTATION_PLAN.md`; live Compose results in `tests/integration/RESULTS.md`). Requirements are `PRD.md` `FR-12`.
 
 **Problem.** The v1 chain only works while the user is present: `web-bff` hands a `300s` `Agent_Handoff_Token` to `ai-agent`, and HITL approvals are bound to the browser `sid`. Milestone D lets a staff user authorize an agent, in advance, to run a defined action on their behalf while they are away. The authority stays narrow, time-bounded, revocable, auditable and enforced by the same layers as v1. Ticket triage and refunds are only the example domain; the decision logic stays deliberately thin.
 
@@ -761,10 +761,12 @@ Accepted local-lab trade-offs are documented in `LIMITATIONS.md`.
   - Run workflow ID = `schedule_id:slot`, so a dispatcher crash can never start the same slot twice.
 - **Idempotency (all state-changing transactions):**
   - Every mutating request to `tickets-api` (`POST /tickets`, `/triage`, `/refund`, `DELETE`, `/admin/reset`) carries an `Idempotency-Key` header (IETF `draft-ietf-httpapi-idempotency-key-header`).
-  - `tickets.idempotency_keys(key, principal_sub, azp, request_sha256, status_code, response_body, created_at)` stores the first response:
-    - same key + same request → the stored response is replayed;
+  - `tickets.idempotency_keys(key, principal_sub, azp, request_sha256, status, status_code, response_body, created_at)` uses atomic reservation (`INSERT ... status='IN_PROGRESS' ON CONFLICT (key, principal_sub, azp) DO NOTHING RETURNING`):
+    - concurrent duplicate while `IN_PROGRESS` → `409 IDEMPOTENCY_IN_PROGRESS`;
+    - same key + same request once `COMPLETED` → the stored response is replayed;
     - same key + different request → `422 IDEMPOTENCY_KEY_REUSED`;
-    - a missing key on a mutating route → `400 IDEMPOTENCY_KEY_REQUIRED`.
+    - a missing key on a mutating route → `400 IDEMPOTENCY_KEY_REQUIRED`;
+    - mutation and `UPDATE ... status='COMPLETED'` commit in a single PostgreSQL transaction; errors release the `IN_PROGRESS` reservation; a background task prunes expired rows every `idempotency.prune_interval_seconds`.
   - Retention is `idempotency.retention_seconds` (≥ the longest approval window).
   - Agents pass the key through MCP `params._meta.idempotency_key`; `tickets-mcp-server` copies it into the header.
   - The scheduler derives keys deterministically (`run_id:step:ticket_id`); the browser UI generates a UUID per user action.
@@ -845,15 +847,15 @@ Accepted local-lab trade-offs are documented in `LIMITATIONS.md`.
 
 **Scheduled run (user absent):**
 1. The dispatcher starts workflow `schedule_id:slot`.
-2. Step 1 decrypts and refreshes the offline token. A failure sets the grant to `INVALIDATED` and the run to `FAILED`.
-3. The workflow calls `mcp-gateway` with the refreshed token, which has `aud mcp-gateway` and `azp agent-scheduler` (`Token_A`).
+2. Step 1 decrypts and refreshes the offline token, then performs Hop 1 RFC 8693 token exchange (`exchange_token_for_audience`) to narrow `aud` from `["mcp-gateway", "agent-scheduler"]` to singleton `["mcp-gateway"]`. A failure sets the grant to `INVALIDATED` and the run to `FAILED`.
+3. The workflow calls `mcp-gateway` with the singleton-audience `Token_A` (`aud: ["mcp-gateway"]`, `azp: "agent-scheduler"`).
 4. The gateway applies `JwtAuthRule`, then `UnattendedCeilingRule`:
    - RFC 7662 introspection must report `active` (kill-switch effective on the next call);
-   - the tool must be in the action allowlist;
+   - the grant's action is resolved server-side via `GET /internal/v1/grants/{grant_id}/action` (client action spoofing is rejected), and the tool must be in that action's allowlist;
    - `create`/`delete` are always denied;
    - `issue_refund` is allowed only through HITL.
 5. Then the rate limit (`mcp_rate_limit_unattended`) and the usual v1 rules.
-6. Hops 2 and 3 are plain access-token exchanges (`26.7.x`) with the same `sid`.
+6. Hop 2 uses plain `RequestedTokenType.ACCESS_TOKEN` exchange (`Keycloak 26.7.x` preserves `sid` across all hops on both interactive and offline chains, whereas `REFRESH_TOKEN` is rejected for offline sessions).
 7. Each ticket is one DBOS step with idempotency key `run_id:step:ticket_id`. Limits: `scheduler.max_tickets_per_run`, `scheduler.max_tool_calls_per_run`. After `scheduler.failure_pause_threshold` consecutive failed runs the schedule moves to `PAUSED_ERRORS`.
 
 **Refund proposal:** `issue_refund(ticket, amount, reason)` with `_meta.approval_window_seconds` → `HITL_REQUIRED(approval_id)` → durable poll (`HITL_AWAITING_DECISION`) → a distinct manager approves in the UI inbox → the next poll resumes with `approval_id` only → `X-HITL-Assertion` with `trigger_type=scheduled`, `grant_sid` → `tickets-api` checks the invariants and consumes the `jti` once.

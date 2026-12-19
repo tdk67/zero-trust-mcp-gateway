@@ -9,19 +9,15 @@ from typing import Any
 
 import httpx
 import pytest
-from bs4 import BeautifulSoup
 
 from src.shared.config import AppConfig
 from tests.support.oidc_harness import (
     REFRESH_TOKEN_TYPE,
     KeycloakAdminClient,
-    cookie_header,
+    complete_mailpit_self_registration,
     decode_unverified,
-    headless_pkce_attempt_login,
     headless_pkce_login,
-    merge_kc_cookies,
     mint_chain,
-    start_authorize,
     token_exchange,
 )
 
@@ -62,72 +58,17 @@ def test_t_auth_2_mailpit_self_reg_and_unverified_token_403(
     mcp_gateway_base_url: str,
 ) -> None:
     """T-AUTH-2: Mailpit self-reg blocks pre-verify login -> verify -> customer; unverified token gets 403."""
-    base = app_cfg.oidc.front_url
-    mailpit = app_cfg.testing.mailpit_front_url
     pw = client_secrets["user_password"]
     new_email = f"tauth2.{secrets.token_hex(4)}@support.local"
 
     try:
-        with httpx.Client(timeout=float(app_cfg.timeouts.http_seconds), follow_redirects=False) as client:
-            auth_r, jar, _, _ = start_authorize(client, app_cfg, scope="openid aud-web-app")
-            soup = BeautifulSoup(auth_r.text, "html.parser")
-            reg_link = soup.find("a", href=lambda h: h and "registration" in h)
-            assert reg_link is not None
-            reg_url = reg_link["href"]
-            if reg_url.startswith("/"):
-                reg_url = base + reg_url
-
-            reg_page = client.get(reg_url, headers=cookie_header(jar))
-            merge_kc_cookies(jar, reg_page)
-            reg_form = BeautifulSoup(reg_page.text, "html.parser").find("form", id="kc-register-form")
-            assert reg_form is not None
-            submit_r = client.post(
-                reg_form["action"],
-                headers=cookie_header(jar),
-                data={
-                    "firstName": "Self",
-                    "lastName": "Registered",
-                    "email": new_email,
-                    "username": new_email,
-                    "password": pw,
-                    "password-confirm": pw,
-                },
-            )
-            merge_kc_cookies(jar, submit_r)
-            assert submit_r.status_code in (200, 302)
-            if submit_r.status_code == 302:
-                req_act = client.get(submit_r.headers["location"], headers=cookie_header(jar))
-                merge_kc_cookies(jar, req_act)
-
-            # Before verification: login blocked
-            pre_r, _, _ = headless_pkce_attempt_login(app_cfg, new_email, pw)
-            assert "code=" not in pre_r.headers.get("location", "")
-
-            # Poll Mailpit & click verification link
-            verify_link = None
-            for _ in range(app_cfg.testing.mailpit_poll_attempts):
-                msgs = httpx.get(
-                    f"{mailpit}/messages", timeout=app_cfg.testing.mailpit_http_seconds
-                ).json().get("messages", [])
-                for m in msgs:
-                    if any(new_email in (t.get("Address") or "") for t in m.get("To", [])):
-                        detail = httpx.get(
-                            f"{mailpit}/message/{m['ID']}",
-                            timeout=app_cfg.testing.mailpit_http_seconds,
-                        ).json()
-                        msoup = BeautifulSoup(detail.get("HTML") or detail.get("Text") or "", "html.parser")
-                        a = msoup.find("a", href=lambda h: h and "action-token" in h)
-                        if a:
-                            verify_link = a["href"]
-                            break
-                if verify_link:
-                    break
-                time.sleep(app_cfg.testing.mailpit_poll_interval_seconds)
-            assert verify_link is not None
-            vr = client.get(verify_link, headers=cookie_header(jar), follow_redirects=False)
-            if vr.status_code in (302, 303) and vr.headers.get("location", "").startswith(base):
-                vr = client.get(vr.headers["location"], headers=cookie_header(jar), follow_redirects=False)
-            assert vr.status_code in (200, 302, 303)
+        complete_mailpit_self_registration(
+            app_cfg,
+            email=new_email,
+            password=pw,
+            first_name="Self",
+            last_name="Registered",
+        )
 
         tok = headless_pkce_login(app_cfg, client_secrets["web-app"], new_email, pw)
         claims = decode_unverified(tok["access_token"])
@@ -235,7 +176,11 @@ def test_t_crud_1_role_matrix_and_5_fixtures_plus_nfr6_reset(
         "T-003",
         "T-004",
     }
-    cr = alice.post(f"{bff_base_url}/api/tickets", json={"subject": "CRUD test", "body": "Body"})
+    cr = alice.post(
+        f"{bff_base_url}/api/tickets",
+        json={"subject": "CRUD test", "body": "Body"},
+        headers={"Idempotency-Key": f"crud-create-{secrets.token_hex(6)}"},
+    )
     assert cr.status_code == 201
     created_id = cr.json()["ticket"]["ticket_id"]
     assert alice.get(f"{bff_base_url}/api/tickets").status_code == 403
@@ -260,6 +205,7 @@ def test_t_crud_1_role_matrix_and_5_fixtures_plus_nfr6_reset(
     tri = diana.post(
         f"{bff_base_url}/api/tickets/{created_id}/triage",
         json={"category": "BUG", "internal_note": "Investigated", "draft_reply": "Checking now."},
+        headers={"Idempotency-Key": f"crud-triage-{secrets.token_hex(6)}"},
     )
     assert tri.status_code == 200
     assert tri.json()["ticket"]["status"] == "TRIAGED"
@@ -276,10 +222,17 @@ def test_t_crud_1_role_matrix_and_5_fixtures_plus_nfr6_reset(
     ref = bob.post(
         f"{bff_base_url}/api/tickets/T-002/refund",
         json={"amount_cents": 4000, "reason": "Manual manager refund"},
+        headers={"Idempotency-Key": f"crud-refund-{secrets.token_hex(6)}"},
     )
     assert ref.status_code == 200
     assert ref.json()["ticket"]["status"] == "REFUNDED"
-    assert bob.delete(f"{bff_base_url}/api/tickets/T-005").status_code == 204
+    assert (
+        bob.delete(
+            f"{bff_base_url}/api/tickets/T-005",
+            headers={"Idempotency-Key": f"crud-delete-{secrets.token_hex(6)}"},
+        ).status_code
+        == 204
+    )
 
     # NFR-6 reset completes in <= 2s and restores exact 5 fixtures
     t0 = time.monotonic()

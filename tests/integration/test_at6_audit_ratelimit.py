@@ -84,9 +84,9 @@ def test_at_6a_telemetry_links_human_and_agent_without_secrets(
         e for e in events if e["source_layer"] == "mcp-gateway" and e["tool_or_route"] == LIST_MINE
     )
     assert call_ev["agent_client_id"] == app_cfg.oidc.client_ids.ai_agent
-    summary = call_ev["token_summary"]  # Token_A as presented to the gateway
-    assert summary["azp"] == app_cfg.oidc.client_ids.ai_agent
-    assert app_cfg.oidc.client_ids.mcp_gateway in summary["aud"]
+    summary = call_ev["token_summary"]  # Hop 2 Token_G summary proving zero passthrough
+    assert summary["azp"] == app_cfg.oidc.client_ids.mcp_gateway
+    assert app_cfg.oidc.client_ids.tickets_mcp_server in summary["aud"]
     assert "tickets:read_own" in summary["scope"]
     feed = json.dumps(events)
     assert "eyJ" not in feed and "access_token" not in feed  # no raw JWTs

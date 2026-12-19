@@ -12,13 +12,13 @@ import httpx
 
 from src.agent_scheduler.adapters.scripted_decision import (
     DecisionAnswers,
+    DecisionHandler,
     ScriptedDecisionAdapter,
+    build_default_lab_decision_handler,
 )
 from src.shared.config import AppConfig, DecisionConfig, validate_required_env
 from src.shared.errors import DependencyUnavailable, LLMTimeoutError
 from src.shared.ports import DecisionPort
-
-DECISION_API_KEY_ENV = "EXTERNAL_LLM_API_KEY"
 
 _CODE_FENCE_RE = re.compile(
     r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$",
@@ -143,12 +143,13 @@ class JevDecisionAdapter:
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self._cfg = cfg
+        key_env = cfg.api_key_env
         if api_key is not None:
             if not api_key.strip():
-                raise ValueError(f"{DECISION_API_KEY_ENV} must not be empty")
+                raise ValueError(f"{key_env} must not be empty")
             self._api_key = api_key.strip()
         else:
-            self._api_key = validate_required_env([DECISION_API_KEY_ENV], env)[DECISION_API_KEY_ENV]
+            self._api_key = validate_required_env([key_env], env)[key_env]
 
         if client is not None:
             self._client = client
@@ -231,28 +232,35 @@ class JevDecisionAdapter:
 def build_decision_adapter(
     cfg: AppConfig,
     *,
-    use_live: bool = False,
+    use_live: bool | None = None,
     env: Mapping[str, str] | None = None,
     by_ticket: Mapping[str, DecisionAnswers] | None = None,
     default_answers: DecisionAnswers | None = None,
+    handler: DecisionHandler | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> DecisionPort:
-    """Select JevDecisionAdapter (when use_live=True) or ScriptedDecisionAdapter."""
-    if use_live:
+    """Select JevDecisionAdapter (when live enabled) or ScriptedDecisionAdapter."""
+    resolved_live = cfg.decision.live_enabled if use_live is None else use_live
+    if resolved_live:
         return JevDecisionAdapter(
             cfg.decision,
             env=env,
             timeout_seconds=float(cfg.timeouts.http_seconds),
             client=client,
         )
+    resolved_handler = handler
+    if resolved_handler is None and by_ticket is None and default_answers is None:
+        resolved_handler = build_default_lab_decision_handler(
+            cfg.mcp_gateway.injection_marker_patterns
+        )
     return ScriptedDecisionAdapter(
         by_ticket=by_ticket,
         default_answers=default_answers,
+        handler=resolved_handler,
     )
 
 
 __all__ = [
-    "DECISION_API_KEY_ENV",
     "JevDecisionAdapter",
     "build_decision_adapter",
 ]

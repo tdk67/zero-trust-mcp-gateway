@@ -159,6 +159,7 @@ class _RecordingUpstream:
         bearer_token: str,
         correlation_id: str,
         hitl_assertion: str | None = None,
+        meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         self.calls.append(
             {
@@ -168,6 +169,7 @@ class _RecordingUpstream:
                 "bearer_token": bearer_token,
                 "correlation_id": correlation_id,
                 "hitl_assertion": hitl_assertion,
+                "meta": meta,
             }
         )
         if self.fail_mode == "exception":
@@ -283,6 +285,7 @@ def _build_gateway_bundle() -> tuple[Any, InMemoryHitlRepository, _RealEs256Tran
     audit = _InMemoryAudit()
     app = create_gateway_app(
         rate_limiter=UnlimitedRateLimiter(),
+        unattended_rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=idp,
@@ -559,6 +562,7 @@ def test_hitl_execution_failures_and_fail_closed_audit_503_guards() -> None:
     upstream2 = _RecordingUpstream()
     app2 = create_gateway_app(
         rate_limiter=UnlimitedRateLimiter(),
+        unattended_rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=idp,
@@ -580,7 +584,9 @@ def test_hitl_execution_failures_and_fail_closed_audit_503_guards() -> None:
             bearer_token: str,
             correlation_id: str,
             hitl_assertion: str | None = None,
+            meta: dict[str, Any] | None = None,
         ) -> dict[str, Any]:
+            del meta
             res = await super().call_tool(
                 server_id, tool_name, arguments, bearer_token, correlation_id, hitl_assertion
             )
@@ -589,6 +595,7 @@ def test_hitl_execution_failures_and_fail_closed_audit_503_guards() -> None:
 
     app2_flip = create_gateway_app(
         rate_limiter=UnlimitedRateLimiter(),
+        unattended_rate_limiter=UnlimitedRateLimiter(),
         cfg=cfg,
         clock=clock,
         idp=idp,

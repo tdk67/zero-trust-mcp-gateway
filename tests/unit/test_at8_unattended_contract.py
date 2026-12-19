@@ -301,14 +301,20 @@ def test_at8_1_replay_after_revocation() -> None:
     oidc = _FakeOidcClient()
     active_runs: dict[str, list[str]] = {}
     cancelled_runs: list[str] = []
+    async def _find_active(gid: str) -> list[str]:
+        return list(active_runs.get(gid, []))
+
+    async def _cancel(rid: str) -> None:
+        cancelled_runs.append(rid)
+
     service = GrantService(
         cfg=CFG,
         repository=InMemoryGrantRepository(),
         cipher=InMemoryGrantCipher(),
         oidc_client=oidc,
         clock=clock,
-        active_run_finder=lambda gid: list(active_runs.get(gid, [])),
-        workflow_canceller=lambda rid: cancelled_runs.append(rid),
+        active_run_finder=_find_active,
+        workflow_canceller=_cancel,
     )
     offline_rt = _make_jwt({"sub": "diana", "sid": "sid-rev-1", "typ": "Offline"})
     grant = _seed_active_grant(service, oidc, sub="diana", sid="sid-rev-1", refresh_raw=offline_rt)
@@ -357,29 +363,31 @@ def test_at8_2_role_downgrade_drift() -> None:
         cfg=CFG, repository=grant_repo, cipher=InMemoryGrantCipher(), oidc_client=oidc, clock=clock
     )
     grant = _seed_active_grant(service, oidc, sub="diana", sid="sid-drift-1")
-    sched_repo.create_schedule(
-        ScheduleRecord(
-            schedule_id="sch-drift",
-            grant_id=grant.grant_id,
-            interval_seconds=60,
-            approval_window_seconds=5,
-            next_due_at=T0 + timedelta(seconds=60),
+    asyncio.run(
+        sched_repo.create_schedule(
+            ScheduleRecord(
+                schedule_id="sch-drift",
+                grant_id=grant.grant_id,
+                interval_seconds=60,
+                approval_window_seconds=5,
+                next_due_at=T0 + timedelta(seconds=60),
+            )
         )
     )
 
     oidc.next_refresh = GrantRefreshFailedError("invalid_grant: not_allowed")
     with pytest.raises(GrantRefreshFailedError):
         asyncio.run(service.refresh_grant_token(grant.grant_id))
-    stored_grant = grant_repo.get_by_id(grant.grant_id)
+    stored_grant = asyncio.run(grant_repo.get_by_id(grant.grant_id))
     assert stored_grant is not None and stored_grant.status == GrantStatus.INVALIDATED
 
     dispatcher = Dispatcher(
         cfg=CFG, repo=sched_repo, grant_repo=grant_repo, clock=clock, run_launcher=launcher, started_at=T0
     )
     clock.advance(60)
-    assert dispatcher.tick() == []
+    assert asyncio.run(dispatcher.tick()) == []
     assert launcher.calls == []
-    stored_sched = sched_repo.get_schedule("sch-drift")
+    stored_sched = asyncio.run(sched_repo.get_schedule("sch-drift"))
     assert stored_sched is not None and stored_sched.status == ScheduleStatus.ENDED
 
 
@@ -729,12 +737,12 @@ def test_at8_8_duplicate_effects_and_idempotency() -> None:
 # AT-8.9: Schedule semantics
 # ---------------------------------------------------------------------------
 def test_at8_9_schedule_semantics() -> None:
-    def _setup(started_at: datetime) -> tuple[Dispatcher, InMemoryScheduleRunRepository, _RecordingLauncher, FrozenClock]:
+    async def _setup(started_at: datetime) -> tuple[Dispatcher, InMemoryScheduleRunRepository, _RecordingLauncher, FrozenClock]:
         clock = FrozenClock(started_at)
         grant_repo = InMemoryGrantRepository()
         sched_repo = InMemoryScheduleRunRepository(grant_repo=grant_repo)
         launcher = _RecordingLauncher()
-        grant = grant_repo.create_grant(
+        grant = await grant_repo.create_grant(
             GrantRecord(
                 grant_id="gr-1", owner_sub="diana", action="triage_new_open_tickets",
                 scopes=("tickets:read_all", "tickets:triage"), offline_sid="sid-1",
@@ -742,7 +750,7 @@ def test_at8_9_schedule_semantics() -> None:
                 created_at=T0, expires_at=started_at + timedelta(seconds=3600),
             )
         )
-        sched_repo.create_schedule(
+        await sched_repo.create_schedule(
             ScheduleRecord(
                 schedule_id="sch-1", grant_id=grant.grant_id, interval_seconds=60,
                 approval_window_seconds=5, next_due_at=T0 + timedelta(seconds=60),
@@ -754,19 +762,22 @@ def test_at8_9_schedule_semantics() -> None:
         )
         return disp, sched_repo, launcher, clock
 
-    # 1. Overlap while dispatcher is alive -> SKIPPED_OVERLAP.
-    disp_ov, sched_repo_ov, launcher_ov, clock_ov = _setup(T0)
-    clock_ov.advance(60)
-    assert len(disp_ov.tick()) == 1
-    clock_ov.advance(60)
-    assert disp_ov.tick() == []
-    assert len(launcher_ov.calls) == 1
-    skip_run = sched_repo_ov.get_run(f"sch-1:{(T0 + timedelta(seconds=120)).isoformat()}")
-    assert skip_run is not None and skip_run.outcome == RunOutcome.SKIPPED_OVERLAP
+    async def _run() -> None:
+        # 1. Overlap while dispatcher is alive -> SKIPPED_OVERLAP.
+        disp_ov, sched_repo_ov, launcher_ov, clock_ov = await _setup(T0)
+        clock_ov.advance(60)
+        assert len(await disp_ov.tick()) == 1
+        clock_ov.advance(60)
+        assert await disp_ov.tick() == []
+        assert len(launcher_ov.calls) == 1
+        skip_run = await sched_repo_ov.get_run(f"sch-1:{(T0 + timedelta(seconds=120)).isoformat()}")
+        assert skip_run is not None and skip_run.outcome == RunOutcome.SKIPPED_OVERLAP
 
-    # 2. Downtime with >= 2 missed slots -> 1 late run, coalesced >= 2.
-    disp_dt, _sched_repo_dt, launcher_dt, _clock_dt = _setup(T0 + timedelta(seconds=185))
-    assert len(disp_dt.tick()) == 1
-    assert len(launcher_dt.calls) == 1
-    assert launcher_dt.calls[0]["late"] is True
-    assert launcher_dt.calls[0]["coalesced"] >= 2
+        # 2. Downtime with >= 2 missed slots -> 1 late run, coalesced >= 2.
+        disp_dt, _sched_repo_dt, launcher_dt, _clock_dt = await _setup(T0 + timedelta(seconds=185))
+        assert len(await disp_dt.tick()) == 1
+        assert len(launcher_dt.calls) == 1
+        assert launcher_dt.calls[0]["late"] is True
+        assert launcher_dt.calls[0]["coalesced"] >= 2
+
+    asyncio.run(_run())

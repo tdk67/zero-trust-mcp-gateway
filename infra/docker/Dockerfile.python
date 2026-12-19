@@ -46,7 +46,7 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-install-project \
     && chown -R appuser:appuser /tmp/uv-cache
 
-COPY config.json ./
+COPY config.json .gitignore ./
 COPY src/ ./src/
 COPY scripts/ ./scripts/
 COPY migrations/ ./migrations/

@@ -1,15 +1,17 @@
 """Decision adapters for agent-scheduler."""
 
 from src.agent_scheduler.adapters.jev_decision import (
-    DECISION_API_KEY_ENV,
     JevDecisionAdapter,
     build_decision_adapter,
 )
-from src.agent_scheduler.adapters.scripted_decision import ScriptedDecisionAdapter
+from src.agent_scheduler.adapters.scripted_decision import (
+    ScriptedDecisionAdapter,
+    build_default_lab_decision_handler,
+)
 
 __all__ = [
-    "DECISION_API_KEY_ENV",
     "JevDecisionAdapter",
     "ScriptedDecisionAdapter",
     "build_decision_adapter",
+    "build_default_lab_decision_handler",
 ]

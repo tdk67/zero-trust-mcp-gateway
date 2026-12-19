@@ -11,7 +11,6 @@ import pytest
 from pydantic import ValidationError
 
 from src.agent_scheduler.adapters import (
-    DECISION_API_KEY_ENV,
     JevDecisionAdapter,
     ScriptedDecisionAdapter,
     build_decision_adapter,
@@ -147,7 +146,7 @@ def test_missing_api_key_fails_fast() -> None:
     with pytest.raises(ValidationError):
         JevDecisionAdapter(cfg.decision, env={}, timeout_seconds=5.0)
 
-    with pytest.raises(ValueError, match=DECISION_API_KEY_ENV):
+    with pytest.raises(ValueError, match=cfg.decision.api_key_env):
         JevDecisionAdapter(cfg.decision, api_key="   ", timeout_seconds=5.0)
 
 
@@ -246,7 +245,7 @@ def test_build_decision_adapter_selects_scripted_vs_live() -> None:
     live = build_decision_adapter(
         cfg,
         use_live=True,
-        env={DECISION_API_KEY_ENV: "test-key-abc"},
+        env={cfg.decision.api_key_env: "test-key-abc"},
     )
     assert isinstance(live, JevDecisionAdapter)
     asyncio.run(live.aclose())

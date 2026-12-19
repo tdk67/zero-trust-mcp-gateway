@@ -52,9 +52,9 @@ def _slot_run_id(schedule_id: str, slot: datetime) -> str:
 
 
 class RunLauncher(Protocol):
-    """Port for launching a scheduler run workflow."""
+    """Async port for launching a scheduler run workflow."""
 
-    def __call__(
+    async def __call__(
         self,
         *,
         run_id: str,
@@ -96,24 +96,24 @@ class Dispatcher:
             cursor = cursor + step
         return slots
 
-    def tick(self) -> list[str]:
+    async def tick(self) -> list[str]:
         """Evaluate all due ACTIVE schedules and launch eligible runs."""
         now = self._clock.now()
         launched: list[str] = []
-        for schedule in self._repo.list_due_schedules(now):
-            run_id = self._process_schedule(schedule, now)
+        for schedule in await self._repo.list_due_schedules(now):
+            run_id = await self._process_schedule(schedule, now)
             if run_id is not None:
                 launched.append(run_id)
         return launched
 
-    def _process_schedule(self, schedule: ScheduleRecord, now: datetime) -> str | None:
-        grant = self._grant_repo.get_by_id(schedule.grant_id)
+    async def _process_schedule(self, schedule: ScheduleRecord, now: datetime) -> str | None:
+        grant = await self._grant_repo.get_by_id(schedule.grant_id)
         if (
             grant is None
             or grant.status != GrantStatus.ACTIVE
             or grant.expires_at <= now
         ):
-            self._repo.update_schedule(
+            await self._repo.update_schedule(
                 schedule.schedule_id,
                 status=ScheduleStatus.ENDED,
                 pending_late=False,
@@ -123,7 +123,7 @@ class Dispatcher:
         slots = self._compute_due_slots(schedule, now)
         if not slots:
             if schedule.pending_late and schedule.active_run_id is None:
-                return self._launch_run(
+                return await self._launch_run(
                     schedule=schedule,
                     grant=grant,
                     slot=schedule.next_due_at - timedelta(seconds=schedule.interval_seconds),
@@ -141,8 +141,8 @@ class Dispatcher:
         if schedule.active_run_id is not None:
             for slot in after_start:
                 skip_id = _slot_run_id(schedule.schedule_id, slot)
-                if self._repo.get_run(skip_id) is None:
-                    self._repo.create_run(
+                if await self._repo.get_run(skip_id) is None:
+                    await self._repo.create_run(
                         RunRecord(
                             run_id=skip_id,
                             schedule_id=schedule.schedule_id,
@@ -157,7 +157,7 @@ class Dispatcher:
                             report={"reason": "overlap", "active_run_id": schedule.active_run_id},
                         )
                     )
-            self._repo.update_schedule(
+            await self._repo.update_schedule(
                 schedule.schedule_id,
                 next_due_at=next_due_at,
                 pending_late=schedule.pending_late or bool(before_start),
@@ -165,7 +165,7 @@ class Dispatcher:
             return None
 
         if before_start or schedule.pending_late:
-            return self._launch_run(
+            return await self._launch_run(
                 schedule=schedule,
                 grant=grant,
                 slot=slots[-1],
@@ -175,7 +175,7 @@ class Dispatcher:
                 now=now,
             )
 
-        return self._launch_run(
+        return await self._launch_run(
             schedule=schedule,
             grant=grant,
             slot=after_start[-1],
@@ -185,7 +185,7 @@ class Dispatcher:
             now=now,
         )
 
-    def _launch_run(
+    async def _launch_run(
         self,
         *,
         schedule: ScheduleRecord,
@@ -197,15 +197,15 @@ class Dispatcher:
         now: datetime,
     ) -> str | None:
         run_id = _slot_run_id(schedule.schedule_id, slot)
-        if self._repo.get_run(run_id) is not None:
-            self._repo.update_schedule(
+        if await self._repo.get_run(run_id) is not None:
+            await self._repo.update_schedule(
                 schedule.schedule_id,
                 next_due_at=next_due_at,
                 pending_late=False,
             )
             return None
 
-        self._repo.create_run(
+        await self._repo.create_run(
             RunRecord(
                 run_id=run_id,
                 schedule_id=schedule.schedule_id,
@@ -220,13 +220,13 @@ class Dispatcher:
                 report=None,
             )
         )
-        updated_schedule = self._repo.update_schedule(
+        updated_schedule = await self._repo.update_schedule(
             schedule.schedule_id,
             active_run_id=run_id,
             next_due_at=next_due_at,
             pending_late=False,
         )
-        self._run_launcher(
+        await self._run_launcher(
             run_id=run_id,
             schedule=updated_schedule,
             grant=grant,
@@ -237,7 +237,7 @@ class Dispatcher:
         )
         return run_id
 
-    def record_run_finished(
+    async def record_run_finished(
         self,
         run_id: str,
         outcome: RunOutcome,
@@ -245,12 +245,12 @@ class Dispatcher:
     ) -> RunRecord:
         """Record terminal run outcome, clear active_run_id, and apply failure-pause rule."""
         _assert_no_token_material(report)
-        existing = self._repo.get_run(run_id)
+        existing = await self._repo.get_run(run_id)
         if existing is None:
             raise NotFoundError(f"Run {run_id!r} not found")
 
         finished_at = self._clock.now()
-        updated_run = self._repo.update_run(
+        updated_run = await self._repo.update_run(
             run_id,
             outcome=outcome,
             finished_at=finished_at,
@@ -258,7 +258,7 @@ class Dispatcher:
         )
 
         if existing.schedule_id is not None:
-            schedule = self._repo.get_schedule(existing.schedule_id)
+            schedule = await self._repo.get_schedule(existing.schedule_id)
             if schedule is not None:
                 updates: dict[str, Any] = {}
                 if schedule.active_run_id == run_id:
@@ -274,6 +274,6 @@ class Dispatcher:
                 elif outcome == RunOutcome.EXECUTED:
                     updates["consecutive_failures"] = 0
                 if updates:
-                    self._repo.update_schedule(schedule.schedule_id, **updates)
+                    await self._repo.update_schedule(schedule.schedule_id, **updates)
 
         return updated_run

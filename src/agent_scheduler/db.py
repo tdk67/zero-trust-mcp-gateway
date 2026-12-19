@@ -7,11 +7,14 @@ import threading
 from collections.abc import Callable
 from typing import Any
 
+import httpx
 import psycopg
 import sqlalchemy as sa
 from dbos import DBOSConfig
 
 from src.shared.config import AppConfig
+from src.shared.errors import SecretsUnavailable
+from src.shared.openbao_client import OpenBaoClient
 from src.shared.schemas import DbLease
 
 log = logging.getLogger(__name__)
@@ -99,6 +102,63 @@ class DynamicDbCredentialProvider:
                     type(exc).__name__,
                 )
         raise RuntimeError("unreachable")
+
+
+def build_sync_openbao_db_refresher(
+    cfg: AppConfig, bao: OpenBaoClient, role: str
+) -> Callable[[], DbLease]:
+    """Build a deadlock-free synchronous OpenBao DB lease refresher (never awaits event loop)."""
+    base_url = cfg.openbao.url.rstrip("/")
+    db_mount = cfg.openbao.database_mount.strip("/")
+    timeout = float(cfg.timeouts.http_seconds)
+    endpoint = f"{base_url}/v1/{db_mount}/creds/{role}"
+
+    def _refresh() -> DbLease:
+        token = bao.current_token_snapshot()
+        if not token:
+            raise SecretsUnavailable(
+                "OpenBao token unavailable for synchronous DB lease refresh",
+                log_context={"role": role},
+            )
+        try:
+            resp = httpx.get(
+                endpoint,
+                headers={"X-Vault-Token": token},
+                timeout=timeout,
+            )
+        except httpx.HTTPError as exc:
+            raise SecretsUnavailable(
+                f"OpenBao DB lease refresh request failed: {exc}",
+                log_context={"role": role},
+            ) from exc
+        if resp.status_code != 200:
+            raise SecretsUnavailable(
+                f"OpenBao DB lease refresh returned HTTP {resp.status_code}",
+                log_context={"role": role, "status_code": resp.status_code},
+            )
+        body = resp.json()
+        data = body.get("data") if isinstance(body, dict) else None
+        lease_id = body.get("lease_id") if isinstance(body, dict) else None
+        lease_duration = body.get("lease_duration") if isinstance(body, dict) else None
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("username"), str)
+            or not isinstance(data.get("password"), str)
+            or not isinstance(lease_id, str)
+            or not isinstance(lease_duration, (int, float))
+        ):
+            raise SecretsUnavailable(
+                "OpenBao DB lease response missing required fields",
+                log_context={"role": role},
+            )
+        return DbLease(
+            lease_id=lease_id,
+            username=data["username"],
+            password=data["password"],
+            ttl_seconds=int(lease_duration),
+        )
+
+    return _refresh
 
 
 def build_dbos_engine(

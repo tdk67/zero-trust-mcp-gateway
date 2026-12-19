@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -19,7 +20,13 @@ from src.shared.errors import (
     UnprocessableEntityError,
 )
 from src.shared.ports import ClockPort
-from src.shared.schemas import IdempotencyRecord, TicketCategory, TicketRecord, TicketStatus
+from src.shared.schemas import (
+    IdempotencyRecord,
+    IdempotencyStatus,
+    TicketCategory,
+    TicketRecord,
+    TicketStatus,
+)
 from src.tickets_api.seed import build_seed_tickets
 
 _SELECT_COLUMNS = (
@@ -65,6 +72,27 @@ class PostgresTicketRepository:
         self._pool = pool
         self._cfg = cfg
         self._clock = clock
+        self._tx_conn: ContextVar[asyncpg.Connection | None] = ContextVar(
+            "tickets_repo_tx_conn", default=None
+        )
+
+    async def _fetch(self, query: str, *args: Any, idempotent: bool = False) -> list[Any]:
+        conn = self._tx_conn.get()
+        if conn is not None:
+            return list(await conn.fetch(query, *args))
+        return list(await self._pool.fetch(query, *args, idempotent=idempotent))
+
+    async def _fetchrow(self, query: str, *args: Any, idempotent: bool = False) -> Any:
+        conn = self._tx_conn.get()
+        if conn is not None:
+            return await conn.fetchrow(query, *args)
+        return await self._pool.fetchrow(query, *args, idempotent=idempotent)
+
+    async def _execute(self, query: str, *args: Any, idempotent: bool = False) -> str:
+        conn = self._tx_conn.get()
+        if conn is not None:
+            return str(await conn.execute(query, *args))
+        return str(await self._pool.execute(query, *args, idempotent=idempotent))
 
     def _resolve_pagination(self, limit: int | None, offset: int) -> tuple[int, int]:
         """Apply the configured default page size; bounds are validated by the service."""
@@ -121,7 +149,7 @@ class PostgresTicketRepository:
     ) -> TicketRecord:
         ticket_id = f"T-{uuid.uuid4().hex[:8].upper()}"
         created_at = self._clock.now()
-        row = await self._pool.fetchrow(
+        row = await self._fetchrow(
             "INSERT INTO tickets ("
             "ticket_id, owner_sub, owner_email, subject, body, status, created_at"
             f") VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING {_SELECT_COLUMNS}",
@@ -144,7 +172,7 @@ class PostgresTicketRepository:
         internal_note: str,
         draft_reply: str,
     ) -> TicketRecord | None:
-        row = await self._pool.fetchrow(
+        row = await self._fetchrow(
             "UPDATE tickets "
             "SET status = $2, category = $3, internal_note = $4, draft_reply = $5 "
             f"WHERE ticket_id = $1 RETURNING {_SELECT_COLUMNS}",
@@ -233,6 +261,16 @@ class PostgresTicketRepository:
         refunded_by_sub: str,
         now: datetime,
     ) -> TicketRecord:
+        active_conn = self._tx_conn.get()
+        if active_conn is not None:
+            return await self._refund_tx(
+                active_conn,
+                ticket_id=ticket_id,
+                amount_cents=amount_cents,
+                refunded_by_sub=refunded_by_sub,
+                now=now,
+                consumed_jti=None,
+            )
         return await self._pool.run_in_transaction(
             lambda conn: self._refund_tx(
                 conn,
@@ -252,6 +290,16 @@ class PostgresTicketRepository:
         now: datetime,
         consumed_jti: str,
     ) -> TicketRecord:
+        active_conn = self._tx_conn.get()
+        if active_conn is not None:
+            return await self._refund_tx(
+                active_conn,
+                ticket_id=ticket_id,
+                amount_cents=amount_cents,
+                refunded_by_sub=refunded_by_sub,
+                now=now,
+                consumed_jti=consumed_jti,
+            )
         return await self._pool.run_in_transaction(
             lambda conn: self._refund_tx(
                 conn,
@@ -264,34 +312,14 @@ class PostgresTicketRepository:
         )
 
     async def delete_ticket(self, ticket_id: str) -> bool:
-        result = await self._pool.execute(
+        result = await self._execute(
             "DELETE FROM tickets WHERE ticket_id = $1",
             ticket_id,
         )
         return result == "DELETE 1"
 
-    async def get_idempotency_record(
-        self,
-        *,
-        key: str,
-        principal_sub: str,
-        azp: str,
-        now: datetime,
-        retention_seconds: int,
-    ) -> IdempotencyRecord | None:
-        cutoff = now - timedelta(seconds=retention_seconds)
-        row = await self._pool.fetchrow(
-            "SELECT key, principal_sub, azp, request_sha256, status_code, response_body, created_at "
-            "FROM idempotency_keys "
-            "WHERE key = $1 AND principal_sub = $2 AND azp = $3 AND created_at >= $4",
-            key,
-            principal_sub,
-            azp,
-            cutoff,
-            idempotent=True,
-        )
-        if row is None:
-            return None
+    @staticmethod
+    def _row_to_idempotency(row: Mapping[str, Any]) -> IdempotencyRecord:
         raw_body = row["response_body"]
         parsed_body: dict[str, Any] | None
         if raw_body is None:
@@ -305,32 +333,193 @@ class PostgresTicketRepository:
             principal_sub=str(row["principal_sub"]),
             azp=str(row["azp"]),
             request_sha256=str(row["request_sha256"]),
-            status_code=int(row["status_code"]),
+            status=IdempotencyStatus(str(row["status"])),
+            status_code=(
+                int(row["status_code"]) if row["status_code"] is not None else None
+            ),
             response_body=parsed_body,
             created_at=row["created_at"],
         )
 
-    async def store_idempotency_record(self, record: IdempotencyRecord) -> None:
-        encoded_body = (
-            json.dumps(record.response_body) if record.response_body is not None else None
-        )
-        await self._pool.execute(
-            "INSERT INTO idempotency_keys ("
-            "key, principal_sub, azp, request_sha256, status_code, response_body, created_at"
-            ") VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7) "
-            "ON CONFLICT (key, principal_sub, azp) DO UPDATE SET "
-            "request_sha256 = EXCLUDED.request_sha256, "
-            "status_code = EXCLUDED.status_code, "
-            "response_body = EXCLUDED.response_body, "
-            "created_at = EXCLUDED.created_at",
-            record.key,
-            record.principal_sub,
-            record.azp,
-            record.request_sha256,
-            record.status_code,
+    async def reserve_idempotency_key(
+        self,
+        *,
+        key: str,
+        principal_sub: str,
+        azp: str,
+        request_sha256: str,
+        now: datetime,
+        retention_seconds: int,
+    ) -> tuple[bool, IdempotencyRecord | None]:
+        cutoff = now - timedelta(seconds=retention_seconds)
+
+        async def _reserve(
+            conn: asyncpg.Connection,
+        ) -> tuple[bool, IdempotencyRecord | None]:
+            await conn.execute(
+                "DELETE FROM idempotency_keys "
+                "WHERE key = $1 AND principal_sub = $2 AND azp = $3 AND created_at < $4",
+                key,
+                principal_sub,
+                azp,
+                cutoff,
+            )
+            inserted = await conn.fetchrow(
+                "INSERT INTO idempotency_keys ("
+                "key, principal_sub, azp, request_sha256, status, status_code, response_body, created_at"
+                ") VALUES ($1, $2, $3, $4, $5, NULL, NULL, $6) "
+                "ON CONFLICT (key, principal_sub, azp) DO NOTHING "
+                "RETURNING key",
+                key,
+                principal_sub,
+                azp,
+                request_sha256,
+                IdempotencyStatus.IN_PROGRESS.value,
+                now,
+            )
+            if inserted is not None:
+                return True, None
+            row = await conn.fetchrow(
+                "SELECT key, principal_sub, azp, request_sha256, status, status_code, response_body, created_at "
+                "FROM idempotency_keys "
+                "WHERE key = $1 AND principal_sub = $2 AND azp = $3",
+                key,
+                principal_sub,
+                azp,
+            )
+            if row is None:
+                return False, None
+            return False, self._row_to_idempotency(row)
+
+        return await self._pool.run_in_transaction(_reserve)
+
+    async def _finalize_on_conn(
+        self,
+        conn: asyncpg.Connection,
+        *,
+        key: str,
+        principal_sub: str,
+        azp: str,
+        request_sha256: str,
+        status_code: int,
+        response_body: dict[str, Any] | None,
+        now: datetime,
+    ) -> None:
+        encoded_body = json.dumps(response_body) if response_body is not None else None
+        status = await conn.execute(
+            "UPDATE idempotency_keys "
+            "SET status = $4, status_code = $5, response_body = $6::jsonb "
+            "WHERE key = $1 AND principal_sub = $2 AND azp = $3 AND status = $7",
+            key,
+            principal_sub,
+            azp,
+            IdempotencyStatus.COMPLETED.value,
+            status_code,
             encoded_body,
-            record.created_at,
+            IdempotencyStatus.IN_PROGRESS.value,
         )
+        if status == "UPDATE 0":
+            # Handles admin_reset clearing idempotency_keys inside the same transaction.
+            await conn.execute(
+                "INSERT INTO idempotency_keys ("
+                "key, principal_sub, azp, request_sha256, status, status_code, response_body, created_at"
+                ") VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8) "
+                "ON CONFLICT (key, principal_sub, azp) DO NOTHING",
+                key,
+                principal_sub,
+                azp,
+                request_sha256,
+                IdempotencyStatus.COMPLETED.value,
+                status_code,
+                encoded_body,
+                now,
+            )
+
+    async def complete_idempotency_key(
+        self,
+        *,
+        key: str,
+        principal_sub: str,
+        azp: str,
+        status_code: int,
+        response_body: dict[str, Any] | None,
+    ) -> None:
+        encoded_body = json.dumps(response_body) if response_body is not None else None
+        await self._execute(
+            "UPDATE idempotency_keys "
+            "SET status = $4, status_code = $5, response_body = $6::jsonb "
+            "WHERE key = $1 AND principal_sub = $2 AND azp = $3 AND status = $7",
+            key,
+            principal_sub,
+            azp,
+            IdempotencyStatus.COMPLETED.value,
+            status_code,
+            encoded_body,
+            IdempotencyStatus.IN_PROGRESS.value,
+        )
+
+    async def release_idempotency_key(
+        self,
+        *,
+        key: str,
+        principal_sub: str,
+        azp: str,
+    ) -> None:
+        await self._execute(
+            "DELETE FROM idempotency_keys "
+            "WHERE key = $1 AND principal_sub = $2 AND azp = $3 AND status = $4",
+            key,
+            principal_sub,
+            azp,
+            IdempotencyStatus.IN_PROGRESS.value,
+        )
+
+    async def run_in_idempotent_transaction(
+        self,
+        *,
+        key: str,
+        principal_sub: str,
+        azp: str,
+        request_sha256: str,
+        now: datetime,
+        action: Callable[[], Awaitable[tuple[int, dict[str, Any] | None]]],
+    ) -> tuple[int, dict[str, Any] | None]:
+        async def _tx(conn: asyncpg.Connection) -> tuple[int, dict[str, Any] | None]:
+            token = self._tx_conn.set(conn)
+            try:
+                status_code, response_body = await action()
+                await self._finalize_on_conn(
+                    conn,
+                    key=key,
+                    principal_sub=principal_sub,
+                    azp=azp,
+                    request_sha256=request_sha256,
+                    status_code=status_code,
+                    response_body=response_body,
+                    now=now,
+                )
+                return status_code, response_body
+            finally:
+                self._tx_conn.reset(token)
+
+        return await self._pool.run_in_transaction(_tx)
+
+    async def prune_expired_idempotency_keys(
+        self,
+        *,
+        now: datetime,
+        retention_seconds: int,
+    ) -> int:
+        cutoff = now - timedelta(seconds=retention_seconds)
+        result = await self._pool.execute(
+            "DELETE FROM idempotency_keys WHERE created_at < $1",
+            cutoff,
+            idempotent=True,
+        )
+        parts = str(result).split()
+        if len(parts) == 2 and parts[0] == "DELETE" and parts[1].isdigit():
+            return int(parts[1])
+        return 0
 
     async def reset_fixtures(self) -> None:
         fixtures = build_seed_tickets(self._cfg)
@@ -354,7 +543,11 @@ class PostgresTicketRepository:
                     t.created_at,
                 )
 
-        await self._pool.run_in_transaction(_reset, idempotent=True)
+        active_conn = self._tx_conn.get()
+        if active_conn is not None:
+            await _reset(active_conn)
+        else:
+            await self._pool.run_in_transaction(_reset, idempotent=True)
 
     async def seed_if_empty(self) -> None:
         fixtures = build_seed_tickets(self._cfg)
