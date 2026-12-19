@@ -317,9 +317,7 @@ flowchart TD
 
 ### Milestone C — Audit Telemetry, Rate Limiting, Dynamic Secrets, Web UI & NFRs
 
-> **Status (post-`review_14` remediation):** `T-12`, `T-13a`, `T-13b` and the unit-tier parts of
-> `T-15` pass in `uv run pytest`. `T-14` and the live parts of `T-15` (cold boot, 3 same-stack runs,
-> UI refresh on the real stack) are written but **not yet verified on live Compose**.
+> **Status (`review_15` verified on live Compose):** `T-12`–`T-15` are **verified on live Compose** (see `tests/integration/RESULTS.md` for exact digests, cold boot timing, and 3 consecutive unfiltered `NFR-2` runs).
 >
 > **Scope decision:** `LiveLLMAdapter` includes tool calling (v1). The default live provider is
 > OpenRouter (OpenAI-compatible dialect); Ollama is the optional local dialect.
@@ -371,17 +369,18 @@ flowchart TD
 
 ---
 
-### Milestone D — Scheduled / Unattended Delegated Agent Actions (Implemented — `T-17a`–`T-19d`)
+### Milestone D — Scheduled / Unattended Delegated Agent Actions (Implemented & Live-Verified — `T-17a`–`T-19d`)
 
 > [!NOTE]
-> **Status (Honest Ledger — `P7`):** Phase 1 (`T-16a`–`T-16c`) and Phase 2 (`T-17a`–`T-19d`) are **implemented**.
-> - **Verified green:** `uv run pytest -q` → **`337 passed in 48.72s`**; `uv run pytest tests/integration/test_at8_unattended_delegation.py -v` → **`9 passed in 4.26s`** (`AT-8.1`–`AT-8.9` deterministic); `scripts/generate_infra.py --check` (`5 file(s) up to date`), `scripts/secret_scan.py` (`0` hits), `ruff check .` (`All checks passed!`), `docker compose config --quiet` (`exit 0`).
+> **Status (Honest Ledger — `P7`, post-`review_15`):** Phase 1 (`T-16a`–`T-16c`) and Phase 2 (`T-17a`–`T-19d`) are **implemented and verified on live Compose** (`tests/integration/RESULTS.md` is the single source of truth for exact test counts, image digests, and timings).
+> - **Verified green:** `uv run pytest -q` (`358 passed in 52.11s`); 3 consecutive unfiltered live Compose runs of `tests/integration/` (`48 passed, 1 skipped, 0 failed` each, `0%` flakiness, incl. live `AT-8` end-to-end); clean cold boot `86.67s` (`74.91s` prior build, `<= 120s` `NFR-3`); `NFR-6` resets `0.037s`–`0.397s` (`<= 2s`); `generate_infra.py --check`, `pin_tools.py --check`, `secret_scan.py`, and `ruff check .` all exit `0`.
 > - **Key Keycloak `26.7.5` findings:**
 >   1. `offline_access` is granted via the **`/staff-offline` group** (not a composite role on `support_agent`/`support_manager`) to avoid the `26.7.5` composite-role scope-bypass bug discovered in `T-17a`.
->   2. Plain access-token exchanges on `26.7.5` preserve `sid` across the full 4-hop chain (`SAME_SESSION` no longer required).
->   3. Mailpit self-registration verification in `26.7.5` sets `requiredActions=['UPDATE_PASSWORD']` and rejects the initial password on subsequent login (`2` live integration tests affected; see `tests/spikes/RESULTS.md` and `LIMITATIONS.md`).
-> - **Pre-existing live Compose mismatch (unrelated to Milestone D):** `web-bff` `/auth/callback` returns `303 See Other`, while `tests/integration/conftest.py:228` and `tests/integration/test_walking_skeleton.py:48` still assert `== 200` (`14/16` failures in the `T-17a` live run).
-> - **Still pending / opt-in:** live full-stack `AT-8` Compose soak (3 consecutive runs against live Keycloak `26.7.5` + Postgres + OpenBao) and opt-in real-Jev `tests/live/test_live_decision_provider.py` (`-m live_decision`).
+>   2. Refreshing `agent-scheduler`'s offline token returns multi-audience `aud: ['mcp-gateway', 'agent-scheduler']`, so `GrantService.refresh_grant_token()` performs a Hop 1 RFC 8693 token exchange (`exchange_token_for_audience`) to narrow `aud` to singleton `['mcp-gateway']` (`Token_A`).
+>   3. Plain access-token exchanges on `26.7.5` preserve `sid` across the full 4-hop chain; `mcp-gateway` Hop 2 uses `RequestedTokenType.ACCESS_TOKEN` (Keycloak `26.7.5` rejects `REFRESH_TOKEN` on offline sessions).
+>   4. Mailpit self-registration in `26.7.5` defaults to email-first (`kc-register-form` omits password fields) followed by `UPDATE_PASSWORD` (`kc-passwd-update-form`) after verification; handled cleanly by shared `complete_mailpit_self_registration(...)` in `tests/support/oidc_harness.py`.
+> - **Correction to earlier `T-17a` note:** The 14 `303 vs 200` failures recorded in the earlier `T-17a` live run were caused by a stale `tester` image rather than `conftest.py` / `test_walking_skeleton.py`.
+> - **Opt-in external checks:** `tests/live` (`-m live_llm`) and `tests/live/test_live_decision_provider.py` (`-m live_decision`) require `EXTERNAL_LLM_API_KEY` and remain manual.
 
 **Phase 1 — Design (done):**
 - `T-16a` (done) — Spikes `0D` (Keycloak offline delegation, both Keycloak versions) and `0E` (DBOS durable runs, lease rotation, dispatcher semantics, durable approval wait).
@@ -405,10 +404,10 @@ flowchart TD
 | `T-18g` | 3h | Done | `JevDecisionAdapter` (OpenRouter, pinned model, verify endpoint), fuzzy-min gating, `tests/live/test_live_decision_provider.py` (`live_decision`) | `tests/unit/test_jev_decision.py` (opt-in live check pending) |
 | `T-19a` | 4h | Done | `web-bff`: `Scheduler_API_Token` exchange, `src/web_bff/scheduler_routes.py` (`/api/grants`, `/api/schedules`, `/api/runs`, `/grants/callback`), CSRF | `tests/unit/test_web_bff.py` |
 | `T-19b` | 4h | Done | UI: schedule form, grants list + Revoke, run history/report, approval inbox with expiry warning; Inspector shows `trigger_type` | `tests/unit/test_ui_static_hygiene.py`, `test_web_bff.py` |
-| `T-19c` | 4h | Done (det.) | `AT-8.1`–`AT-8.9` integration suite (`tests/integration/test_at8_unattended_delegation.py`, deterministic) | `uv run pytest tests/integration/test_at8_unattended_delegation.py -v` (`9 passed in 4.26s`); live Compose soak pending |
-| `T-19d` | 2h | Done | `README.md`, `LIMITATIONS.md`, `demo/index.html`, `IMPLEMENTATION_PLAN.md` traceability & honest ledger | `generate_infra.py --check`, `secret_scan.py`, `ruff check .`, `pytest -q` (`337 passed`), `docker compose config --quiet` |
+| `T-19c` | 4h | Done | `AT-8.1`–`AT-8.9` contract (`tests/unit/test_at8_unattended_contract.py`) and live Compose (`tests/integration/test_at8_live_unattended.py`) suites | Verified across 3 consecutive live Compose runs (`tests/integration/RESULTS.md`) |
+| `T-19d` | 2h | Done | `PRD.md`, `DESIGN.md`, `README.md`, `LIMITATIONS.md`, `IMPLEMENTATION_PLAN.md`, `tests/integration/RESULTS.md` single-source traceability & honest ledger | `generate_infra.py --check`, `pin_tools.py --check`, `secret_scan.py`, `ruff check .`, `pytest -q` (`358 passed in 52.11s`) |
 
-**Definition of Done:** Deterministic `AT-8.1`–`AT-8.9` and all `337` unit tests pass on Keycloak `26.7.5` config; `FR-12` traceable from PRD to tests. *Open follow-up before declaring live-stack DoD:* resolve `303` vs `200` in `conftest.py`/`test_walking_skeleton.py` and the `26.7.5` Mailpit `UPDATE_PASSWORD` flow, then run 3 consecutive full-stack Compose runs (incl. live `AT-8`).
+**Definition of Done:** `AT-8.1`–`AT-8.9` contract tests, live Compose `AT-8` end-to-end test, and full `tests/integration/` suite pass across 3 consecutive same-stack runs on Keycloak `26.7.5` (`0%` flakiness); `FR-12` traceable from PRD to live tests (see `tests/integration/RESULTS.md`).
 
 ### Milestone E — Durable Persistence & Restart Safety (Planned — Design First)
 - **Goal:** Grants, schedules, pending approvals, in-flight runs, audit and tickets survive `docker compose down`/`up` and a host reboot. In-flight runs continue from their last checkpoint.

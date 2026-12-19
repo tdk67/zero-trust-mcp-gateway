@@ -179,3 +179,43 @@ wsl -d Ubuntu-24.04 -- docker compose -f docker-compose.yml -f docker-compose.te
 
 - **14 / 16 failures (pre-existing Milestone C mismatch, unrelated to Keycloak `26.7.5`):** `web-bff` `/auth/callback` returns `303 See Other`, while `tests/integration/conftest.py:228` and `tests/integration/test_walking_skeleton.py:48` still assert `== 200` (`test_at_1_1..1_3`, `test_at_2_3`, `test_at_3_1..3_4`, `test_at_4_1/4_3/4_6`, `test_t_auth_1`, `test_t_crud_1`, `test_t_disc_1`, `test_alice_4hop_walking_skeleton_via_web_bff`).
 - **2 / 16 failures (Keycloak `26.7.5` self-registration change):** `test_pkce_login_and_mailpit_self_registration_smoke` and `test_t_auth_2_mailpit_self_reg_and_unverified_token_403` fail after email verification because `26.7.5` sets `requiredActions=['UPDATE_PASSWORD']` and rejects the initial password on subsequent login (`Invalid username or password.`). See `tests/spikes/RESULTS.md` for full diagnostics.
+
+> **Correction (`review_15`):** The `14 / 16` `303 vs 200` failures recorded in `T-17a` above were caused by running a stale `ztmcp-python-tester:local` image rather than `conftest.py` or `test_walking_skeleton.py`. Both files passed without edits once `tester` was rebuilt.
+
+---
+
+## `review_15` Remediation & Full Milestones A–D Live Verification
+
+**Recorded:** 2026-12-19
+**Environment:** Windows 11 + WSL2 (`Ubuntu-24.04`, Docker Engine `29.1.4`), full `test`-profile Compose stack (`docker-compose.yml` + `docker-compose.test.yml`, 16 networks, Keycloak `26.7.5`, OpenBao `2.1.0`, Apache APISIX `3.11.0`, PostgreSQL `16` on `tmpfs`, Mailpit `1.21.8`)
+
+### Image Digests
+
+| Image | Digest |
+|---|---|
+| `ztmcp-python:local` | `sha256:85c376cc77ea157a0c98ff7de72e585415465af9818b08fce5cfc193e43577ac` |
+| `ztmcp-python-tester:local` | `sha256:5715b4a1534128a356c90b5d59644b6c5f4daa7db9cf199d0057ca0afda1ed00` |
+
+### Summary
+
+| Check | Result | Timing / Evidence |
+|---|---|---|
+| Clean cold boot (`up -d --wait`, pre-built images) | **Passed (`<= 120s` `NFR-3`)** | **`86.67s`** (fresh Run 1 stack; prior boot on same images `74.91s`); all services healthy, `db-migrate` and `openbao-init` exited `0` |
+| Pre-reset (`scripts/reset_lab.py --profile test`) | **Passed (`<= 2s` `NFR-6`)** | `lab_run_id=2` in **`0.397s`** |
+| **Live Integration Run 1** (unfiltered, all 49 items) | **48 passed, 1 skipped, 0 failed** | **`441.43s` (`0:07:21`)** (`CONFORMANCE_WHOAMI_STUB` skipped against real `tickets-api`; includes intentional `> 2 * 180s` `AT-7.2b` AppRole renewal soak) |
+| Reset 1 (`scripts/reset_lab.py --profile test`) | **Passed (`<= 2s` `NFR-6`)** | `lab_run_id=24` in **`0.037s`** |
+| **Live Integration Run 2** (unfiltered, same stack) | **48 passed, 1 skipped, 0 failed** | **`446.31s` (`0:07:26`)** |
+| Reset 2 (`scripts/reset_lab.py --profile test`) | **Passed (`<= 2s` `NFR-6`)** | `lab_run_id=46` in **`0.043s`** |
+| **Live Integration Run 3** (unfiltered, same stack) | **48 passed, 1 skipped, 0 failed** | **`450.68s` (`0:07:30`)** — **`0%` flakiness across 3 consecutive runs (`NFR-2`)** |
+| Host unit test suite (`uv run pytest -q`) | **358 passed, 0 failed** | **`52.11s`** (includes `tests/unit/test_at8_unattended_contract.py`, `test_nfr_benchmarks.py`, `test_pii_scanner.py`) |
+| Static hygiene (`ruff check .`, `secret_scan.py`, `generate_infra.py --check`, `pin_tools.py --check`) | **Passed (`0` findings)** | `5` infra files + `12` tool pins up to date |
+
+### Live Bugs Found & Fixed During Verification
+
+1. **Alembic `version_num VARCHAR(32)` overflow:** Shortened `0002_milestone_d_idempotency_and_charge` (39 chars) → `0002_idempotency_and_charge` and `0002_nullable_inflight_run_outcome` (34 chars) → `0002_nullable_run_outcome`.
+2. **Keycloak `26.7.5` email-first self-registration:** Added shared `complete_mailpit_self_registration(...)` helper in `tests/support/oidc_harness.py` handling `kc-register-form` without password inputs followed by `UPDATE_PASSWORD` (`kc-passwd-update-form`).
+3. **Unattended Hop 1 & Hop 2 audience/token-type chain:** Added `KeycloakOfflineOidcClient.exchange_token_for_audience(...)` called by `GrantService.refresh_grant_token()` to narrow refreshed `agent-scheduler` tokens to singleton `aud: ["mcp-gateway"]`, and switched `mcp-gateway` Hop 2 (`src/mcp_gateway/proxy.py`) from `REFRESH_TOKEN` to `ACCESS_TOKEN` (supported on `26.7.5` across both interactive and offline chains).
+4. **MCP `structuredContent` unwrapping in `agent-scheduler`:** Added `_unwrap_mcp_payload(...)` in `src/agent_scheduler/actions.py` so `extract_tickets` and `_interpret_refund_response` handle real MCP `CallToolResult` envelopes.
+5. **Idempotency-Key propagation:** Defaulted `_meta.idempotency_key` to `hitl:{approval_id}` in `src/mcp_gateway/hitl_executor.py`, and added `Idempotency-Key` headers to mutating calls in `scripts/reset_lab.py` and integration tests (`conftest.py`, `test_auth_and_crud.py`, `test_at1_privilege_ceiling.py`, `test_at4_hitl.py`).
+6. **OpenBao `2.1.0` `tester-policy` & async lease cascade:** Added `sudo` on `lab_only` lease/revoke paths in `scripts/openbao_policies.py`, switched `AT-7.1`/`7.2a`/`7.2c` and `test_postgres_database_isolation_and_dynamic_roles` to `fresh_openbao_login`, and added a `5s` bounded wait in `_assert_revoked(...)` (observed termination at `0.53s`).
+7. **Test-profile rate-limit headroom & `.gitignore` in `tester` image:** Increased `profiles.test.rate_limits.mcp_gateway.count` and `mcp_rate_limit_unattended.requests_per_window` from `5` to `10` in `config.json`, updated `test_at_3_1` / `test_at_6a` stale assertions, and copied `.gitignore` into the `tester` stage of `infra/docker/Dockerfile.python`.

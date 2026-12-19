@@ -139,8 +139,9 @@ class _StubUpstream:
         bearer_token: str,
         correlation_id: str,
         hitl_assertion: str | None = None,
+        meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        del server_id, tool_name, bearer_token, correlation_id, hitl_assertion
+        del server_id, tool_name, bearer_token, correlation_id, hitl_assertion, meta
         self.received_arguments.append(dict(arguments))
         res = self._payloads[self._idx]
         self._idx += 1
